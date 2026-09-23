@@ -22,6 +22,7 @@ LOG_MODULE_REGISTER(wallabmc, LOG_LEVEL_INF);
 #include "https_cert.h"
 #include "power.h"
 #include "rtc.h"
+#include "host_ctrl_i2c.h"
 #include "sensors.h"
 #include "muxes.h"
 #include "jtag.h"
@@ -514,6 +515,13 @@ int main(void)
 	LOG_DBG("Console logger init");
 	if (console_logger_init() < 0) {
 		LOG_ERR("Console logger init failed");
+		fail_status = true;
+	}
+
+	/* Requires blocking workqueue and power subsystem to be up */
+	LOG_DBG("Host control I2C init");
+	if (host_ctrl_i2c_init() < 0) {
+		LOG_ERR("Host control I2C init failed");
 		fail_status = true;
 	}
 

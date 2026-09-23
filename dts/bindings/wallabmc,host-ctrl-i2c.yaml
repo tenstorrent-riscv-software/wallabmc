@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  This describes the target host control I2C device, used
+  to provide a control and status channel to the BMC for
+  the host processor.
+
+  Example:
+
+    host_ctrl_i2c: host-ctrl-i2c@20 {
+        compatible = "wallabmc,host-ctrl-i2c";
+        reg = <0x20>;
+    };
+
+compatible: "wallabmc,host-ctrl-i2c"
+
+include: i2c-device.yaml
+
+properties:
+  reg:
+    required: true
+    description: I2C target address.
