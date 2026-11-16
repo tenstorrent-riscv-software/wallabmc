@@ -224,6 +224,15 @@ static void handle_client(struct jtag *jtag, int client_fd)
 				LOG_WRN("Reset unsupported");
 				break; // Unsupported
 
+			/* Sleep, only with "remote_bitbang use_remote_sleep on" */
+			case 'Z':
+			case 'D': /* pre-release spelling of 'Z' */
+				k_busy_wait(1000);
+				break;
+			case 'z':
+				k_busy_wait(1);
+				break;
+
 			/* SWD: answer its read so OpenOCD fails instead of hanging */
 			case 'c':
 				replies[nreplies++] = '0';
