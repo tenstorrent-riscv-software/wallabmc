@@ -588,7 +588,7 @@ if JTAG
 
 config JTAG_DAEMON_STACK_SIZE
 	int "JTAG daemon stack size"
-	default 1024
+	default 2048
 
 config JTAG_DAEMON_PRIORITY
 	int "JTAG daemon priority"
