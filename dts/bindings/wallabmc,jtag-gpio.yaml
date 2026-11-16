@@ -16,6 +16,7 @@ description: |
         tms-gpios = <&gpiog 9 GPIO_ACTIVE_HIGH>;
         tdi-gpios = <&gpiog 11 GPIO_ACTIVE_HIGH>;
         tdo-gpios = <&gpiog 12 GPIO_PULL_UP>;
+        trst-gpios = <&gpiog 13 GPIO_ACTIVE_LOW>;
     };
 
 compatible: "wallabmc,jtag-gpio"
@@ -46,3 +47,11 @@ properties:
     type: phandle-array
     required: true
     description: GPIO reading TDO.
+
+  trst-gpios:
+    type: phandle-array
+    description: |
+      GPIO driving TRST, active when asserted (so an active-low TRST#
+      line carries GPIO_ACTIVE_LOW). Driven by the remote_bitbang reset
+      commands; without it they are ignored. SRST is never driven by the
+      daemon: the host reset belongs to the power sequencer.

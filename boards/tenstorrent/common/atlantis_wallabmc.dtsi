@@ -19,6 +19,7 @@
 		tms-gpios = <&gpiof 11 GPIO_ACTIVE_HIGH>;
 		tdi-gpios = <&gpiof 13 GPIO_ACTIVE_HIGH>;
 		tdo-gpios = <&gpiof 14 GPIO_PULL_UP>;
+		trst-gpios = <&gpiof 15 GPIO_ACTIVE_LOW>;
 	};
 
 	/*

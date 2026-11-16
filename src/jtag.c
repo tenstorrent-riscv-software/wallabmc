@@ -30,9 +30,11 @@ struct jtag {
 	struct gpio_dt_spec tms;
 	struct gpio_dt_spec tdi;
 	struct gpio_dt_spec tdo;
+	struct gpio_dt_spec trst;	/* port NULL without a trst line */
 	int tck_prev;
 	int tms_prev;
 	int tdi_prev;
+	bool srst_warned;
 	bool swd_warned;
 	struct k_thread thread;
 	char thread_name[24];
@@ -48,6 +50,7 @@ struct jtag {
 		.tms = GPIO_DT_SPEC_GET(node, tms_gpios),			\
 		.tdi = GPIO_DT_SPEC_GET(node, tdi_gpios),			\
 		.tdo = GPIO_DT_SPEC_GET(node, tdo_gpios),			\
+		.trst = GPIO_DT_SPEC_GET_OR(node, trst_gpios, { 0 }),		\
 	},
 
 static struct jtag jtags[] = {
@@ -93,20 +96,27 @@ static void jtag_pins_disable(struct jtag *jtag)
 	gpio_pin_configure_dt(&jtag->tms, GPIO_INPUT);
 	gpio_pin_configure_dt(&jtag->tdi, GPIO_INPUT);
 	gpio_pin_configure_dt(&jtag->tdo, GPIO_INPUT);
+	if (jtag->trst.port != NULL) {
+		gpio_pin_configure_dt(&jtag->trst, GPIO_INPUT);
+	}
 }
 
+/* Drive TCK and TDI low, TMS high and release TRST */
 static void jtag_pins_enable(struct jtag *jtag)
 {
-	/* Drive TCK, TDI low and TMS high */
 	gpio_pin_configure_dt(&jtag->tck, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&jtag->tms, GPIO_OUTPUT_ACTIVE);
 	gpio_pin_configure_dt(&jtag->tdi, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&jtag->tdo, GPIO_INPUT);
+	if (jtag->trst.port != NULL) {
+		gpio_pin_configure_dt(&jtag->trst, GPIO_OUTPUT_INACTIVE);
+	}
 
 	/* Reset cached pin states */
 	jtag->tck_prev = -1;
 	jtag->tms_prev = -1;
 	jtag->tdi_prev = -1;
+	jtag->srst_warned = false;
 	jtag->swd_warned = false;
 }
 
@@ -115,7 +125,8 @@ static bool jtag_pins_ready(struct jtag *jtag)
 	bool ready = device_is_ready(jtag->tck.port) &&
 		     device_is_ready(jtag->tms.port) &&
 		     device_is_ready(jtag->tdi.port) &&
-		     device_is_ready(jtag->tdo.port);
+		     device_is_ready(jtag->tdo.port) &&
+		     (jtag->trst.port == NULL || device_is_ready(jtag->trst.port));
 
 	return ready;
 }
@@ -216,13 +227,24 @@ static void handle_client(struct jtag *jtag, int client_fd)
 				finished = true;
 				break;
 
-			/* Reset */
+			/* Reset: bit 1 TRST, bit 0 SRST, 1 = asserted */
 			case 'r':
 			case 's':
 			case 't':
-			case 'u':
-				LOG_WRN("Reset unsupported");
-				break; // Unsupported
+			case 'u': {
+				int trst = (cmd - 'r') & 0x02;
+				int srst = (cmd - 'r') & 0x01;
+
+				if (jtag->trst.port != NULL) {
+					gpio_pin_set_dt(&jtag->trst, trst ? 1 : 0);
+				}
+				if (srst && !jtag->srst_warned) {
+					LOG_WRN("%s: SRST unsupported, use the power and reset commands",
+						jtag->name);
+					jtag->srst_warned = true;
+				}
+				break;
+			}
 
 			/* Sleep, only with "remote_bitbang use_remote_sleep on" */
 			case 'Z':

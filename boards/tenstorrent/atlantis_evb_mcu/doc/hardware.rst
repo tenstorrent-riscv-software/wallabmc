@@ -217,8 +217,8 @@ Implemented in WallaBMC
      - ``tj_max``, ``fault`` of ``power_sequencer``
      - SoC junction over-temperature output through U103; a rising edge
        while the host runs powers it off (see Power)
-   * - PF12/PF11/PF13/PF14
-     - STM32_JTAG0_TCK/TMS/TDI/TDO
+   * - PF12/PF11/PF13/PF14/PF15
+     - STM32_JTAG0_TCK/TMS/TDI/TDO/TRST
      - ``jtag_rcpu``
      - RCPU JTAG bit-bang (TCP port 7777), needs mux select 01
    * - PA1,PA2,PA7,PB0,PB1,PB11-PB13,PC1-PC5,PE2
@@ -321,8 +321,8 @@ Not connected or spare
 PA0, PB15 and PD4 reach header J86 pins 3, 4 and 7 and are free. PB3 and
 PB5 are no-connects. PE9 (POWER_5V_EN) and PG6 (PWR_GOOD_5V) carry labels
 that go nowhere: P5V is an ATX rail. PA15 and PB4 have 4.7K pull-ups only.
-PE4 (ETH_MII_INTR), PF15 (STM32_JTAG0_TRST) and the JTAG1 pins PG9 to PG13
-are wired but not in the DTS (see JTAG).
+PE4 (ETH_MII_INTR) and the JTAG1 pins PG9 to PG13 are wired but not in the
+DTS (see JTAG).
 
 Ethernet
 ========
