@@ -33,6 +33,7 @@ struct jtag {
 	int tck_prev;
 	int tms_prev;
 	int tdi_prev;
+	bool swd_warned;
 	struct k_thread thread;
 	char thread_name[24];
 };
@@ -106,6 +107,7 @@ static void jtag_pins_enable(struct jtag *jtag)
 	jtag->tck_prev = -1;
 	jtag->tms_prev = -1;
 	jtag->tdi_prev = -1;
+	jtag->swd_warned = false;
 }
 
 static bool jtag_pins_ready(struct jtag *jtag)
@@ -137,7 +139,8 @@ static int jtag_send_all(int fd, const char *buf, size_t len)
  * Serve one client. OpenOCD writes commands in bursts and reads the
  * replies to its 'R' commands afterwards, so replies are collected and
  * sent once per received chunk. Every command is one byte and the only
- * bytes ever sent back are the '0' or '1' answers to 'R'.
+ * bytes ever sent back are the '0' or '1' answers to 'R' and the '0'
+ * that refuses an SWD read.
  */
 static void handle_client(struct jtag *jtag, int client_fd)
 {
@@ -221,16 +224,21 @@ static void handle_client(struct jtag *jtag, int client_fd)
 				LOG_WRN("Reset unsupported");
 				break; // Unsupported
 
-			/* SWD */
+			/* SWD: answer its read so OpenOCD fails instead of hanging */
+			case 'c':
+				replies[nreplies++] = '0';
+				__fallthrough;
 			case 'O':
 			case 'o':
-			case 'c':
 			case 'd':
 			case 'e':
 			case 'f':
 			case 'g':
-				LOG_WRN("SWD unsupported");
-				break; // Unsupported
+				if (!jtag->swd_warned) {
+					LOG_WRN("%s: SWD unsupported", jtag->name);
+					jtag->swd_warned = true;
+				}
+				break;
 
 			default:
 				LOG_WRN("%s: unknown command: 0x%02x", jtag->name, cmd);
