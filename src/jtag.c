@@ -208,6 +208,14 @@ static void handle_client(struct jtag *jtag, int client_fd)
 		LOG_WRN("%s: failed to set TCP_NODELAY: %d", jtag->name, errno);
 	}
 
+	/*
+	 * A peer that vanishes without closing would otherwise hold the
+	 * chain and the mux for ever. prj.conf has the probe times.
+	 */
+	if (setsockopt(client_fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt)) < 0) {
+		LOG_WRN("%s: failed to set SO_KEEPALIVE: %d", jtag->name, errno);
+	}
+
 	LOG_INF("%s: client connected", jtag->name);
 
 	jtag_pins_enable(jtag);
