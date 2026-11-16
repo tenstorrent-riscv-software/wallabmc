@@ -21,6 +21,7 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 #include <sys/socket.h>
 
 #define JTAG_PORT 7777
+#define JTAG_CMD_BUF 64
 
 struct jtag {
 	const char *name;
@@ -117,6 +118,27 @@ static bool jtag_pins_ready(struct jtag *jtag)
 	return ready;
 }
 
+static int jtag_send_all(int fd, const char *buf, size_t len)
+{
+	while (len > 0) {
+		int rc = send(fd, buf, len, 0);
+
+		if (rc <= 0) {
+			return -1;
+		}
+		buf += rc;
+		len -= rc;
+	}
+
+	return 0;
+}
+
+/*
+ * Serve one client. OpenOCD writes commands in bursts and reads the
+ * replies to its 'R' commands afterwards, so replies are collected and
+ * sent once per received chunk. Every command is one byte and the only
+ * bytes ever sent back are the '0' or '1' answers to 'R'.
+ */
 static void handle_client(struct jtag *jtag, int client_fd)
 {
 	/*
@@ -133,88 +155,92 @@ static void handle_client(struct jtag *jtag, int client_fd)
 
 	bool finished = false;
 	while (!finished) {
-		unsigned char cmd_buf;
+		unsigned char cmds[JTAG_CMD_BUF];
+		char replies[JTAG_CMD_BUF];
+		size_t nreplies = 0;
 		int rc;
 
-		rc = recv(client_fd, &cmd_buf, 1, 0);
+		rc = recv(client_fd, cmds, sizeof(cmds), 0);
 		if (rc <= 0) {
 			if (rc == 0) {
 				LOG_INF("%s: client disconnected", jtag->name);
 			} else {
 				LOG_WRN("%s: client recv() error: %d", jtag->name, errno);
 			}
-			finished = true;
 			break;
 		}
 
-		switch (cmd_buf) {
-		/* Blink, ignore */
-		case 'b':
-		case 'B':
-			break;
+		for (int n = 0; n < rc && !finished; n++) {
+			unsigned char cmd = cmds[n];
 
-		/* Write */
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-			/*
-			 * We may be able to remove the lock, or perhaps change
-			 * our priority to K_PRIO_COOP()
-			 */
-			unsigned int key = irq_lock();
-			set_tms(jtag, cmd_buf & 0x02);
-			set_tdi(jtag, cmd_buf & 0x01);
-			/* Write tck last */
-			set_tck(jtag, cmd_buf & 0x04);
-			irq_unlock(key);
-			break;
+			switch (cmd) {
+			/* Blink, ignore */
+			case 'b':
+			case 'B':
+				break;
 
-		/* Read */
-		case 'R': {
-			int tdo_val = get_tdo(jtag);
+			/* Write: bit 2 TCK, bit 1 TMS, bit 0 TDI */
+			case '0':
+			case '1':
+			case '2':
+			case '3':
+			case '4':
+			case '5':
+			case '6':
+			case '7': {
+				/*
+				 * We may be able to remove the lock, or
+				 * perhaps change our priority to K_PRIO_COOP()
+				 */
+				unsigned int key = irq_lock();
 
-			char resp = tdo_val ? '1' : '0';
-			rc = send(client_fd, &resp, 1, 0);
-			if (rc <= 0) {
-				LOG_WRN("%s: client send() error: %d", jtag->name, errno);
-				finished = true;
+				set_tms(jtag, cmd & 0x02);
+				set_tdi(jtag, cmd & 0x01);
+				/* Write tck last */
+				set_tck(jtag, cmd & 0x04);
+				irq_unlock(key);
+				break;
 			}
-			break;
+
+			/* Read */
+			case 'R':
+				replies[nreplies++] = get_tdo(jtag) ? '1' : '0';
+				break;
+
+			/* Quit */
+			case 'Q':
+				LOG_INF("%s: client quit", jtag->name);
+				finished = true;
+				break;
+
+			/* Reset */
+			case 'r':
+			case 's':
+			case 't':
+			case 'u':
+				LOG_WRN("Reset unsupported");
+				break; // Unsupported
+
+			/* SWD */
+			case 'O':
+			case 'o':
+			case 'c':
+			case 'd':
+			case 'e':
+			case 'f':
+			case 'g':
+				LOG_WRN("SWD unsupported");
+				break; // Unsupported
+
+			default:
+				LOG_WRN("%s: unknown command: 0x%02x", jtag->name, cmd);
+				break; /* Unknown command, don't disconnect */
+			}
 		}
 
-		/* Quit */
-		case 'Q':
-			LOG_INF("%s: client quit", jtag->name);
+		if (nreplies > 0 && jtag_send_all(client_fd, replies, nreplies) < 0) {
+			LOG_WRN("%s: client send() error: %d", jtag->name, errno);
 			finished = true;
-			break;
-
-		/* Reset */
-		case 'r':
-		case 's':
-		case 't':
-		case 'u':
-			LOG_WRN("Reset unsupported");
-			break; // Unsupported
-
-		/* SWD */
-		case 'O':
-		case 'o':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f':
-		case 'g':
-			LOG_WRN("SWD unsupported");
-			break; // Unsupported
-
-		default:
-			LOG_WRN("%s: unknown command: 0x%02x", jtag->name, cmd_buf);
-			break; // Unknown command, don't disconnect
 		}
 	}
 
