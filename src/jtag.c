@@ -5,7 +5,8 @@
  * OpenOCD remote_bitbang servers, one per wallabmc,jtag-gpio node. Each
  * chain has its own thread and TCP port: JTAG_PORT for the first node in
  * the devicetree, the next port for the next node. Its pins float until
- * a client connects.
+ * a client connects, and the board mux, when the node has one, points
+ * the chain at the MCU only for the length of the connection.
  */
 #include <zephyr/kernel.h>
 
@@ -21,6 +22,7 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 #include <sys/socket.h>
 
 #define JTAG_PORT 7777
+#define JTAG_MAX_SELECT 4
 #define JTAG_CMD_BUF 64
 
 struct jtag {
@@ -31,6 +33,10 @@ struct jtag {
 	struct gpio_dt_spec tdi;
 	struct gpio_dt_spec tdo;
 	struct gpio_dt_spec trst;	/* port NULL without a trst line */
+	struct gpio_dt_spec select[JTAG_MAX_SELECT];
+	uint8_t nselect;
+	uint8_t select_mcu;
+	int8_t select_idle;		/* -1 leaves the lines as inputs */
 	int tck_prev;
 	int tms_prev;
 	int tdi_prev;
@@ -41,6 +47,11 @@ struct jtag {
 };
 
 #define NODE_NAME(node) DT_PROP_OR(node, label, DT_NODE_FULL_NAME(node))
+#define JTAG_SELECT(node, prop, idx)						\
+	GPIO_DT_SPEC_GET(DT_PHANDLE_BY_IDX(node, prop, idx), gpios),
+#define JTAG_SELECTS(node)							\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, select),				\
+		    (DT_FOREACH_PROP_ELEM(node, select, JTAG_SELECT)), ())
 
 /* wallabmc,jtag-gpio nodes; jtag_init() gives each its port */
 #define JTAG_DEFINE(node)							\
@@ -51,7 +62,20 @@ struct jtag {
 		.tdi = GPIO_DT_SPEC_GET(node, tdi_gpios),			\
 		.tdo = GPIO_DT_SPEC_GET(node, tdo_gpios),			\
 		.trst = GPIO_DT_SPEC_GET_OR(node, trst_gpios, { 0 }),		\
+		.select = { JTAG_SELECTS(node) },				\
+		.nselect = DT_PROP_LEN_OR(node, select, 0),			\
+		.select_mcu = DT_PROP_OR(node, select_mcu, 0),			\
+		.select_idle = DT_PROP_OR(node, select_idle, -1),		\
 	},
+
+#define JTAG_CHECK(node)							\
+	BUILD_ASSERT(DT_PROP_LEN_OR(node, select, 0) <= JTAG_MAX_SELECT,	\
+		     "too many select lines");					\
+	BUILD_ASSERT(!DT_NODE_HAS_PROP(node, select) ||				\
+		     DT_NODE_HAS_PROP(node, select_mcu),			\
+		     "select needs select-mcu");
+
+DT_FOREACH_STATUS_OKAY(wallabmc_jtag_gpio, JTAG_CHECK)
 
 static struct jtag jtags[] = {
 	DT_FOREACH_STATUS_OKAY(wallabmc_jtag_gpio, JTAG_DEFINE)
@@ -87,6 +111,23 @@ static inline void set_tdi(struct jtag *jtag, int state)
 static inline int get_tdo(struct jtag *jtag)
 {
 	return gpio_pin_get_dt(&jtag->tdo);
+}
+
+/*
+ * Point the mux at the MCU (value = select_mcu) or back to its idle
+ * source; a negative value leaves the lines as inputs.
+ */
+static void jtag_select(struct jtag *jtag, int value)
+{
+	for (int i = 0; i < jtag->nselect; i++) {
+		gpio_flags_t flags = GPIO_INPUT;
+
+		if (value >= 0) {
+			flags = (value >> i) & 1 ? GPIO_OUTPUT_ACTIVE :
+						   GPIO_OUTPUT_INACTIVE;
+		}
+		gpio_pin_configure_dt(&jtag->select[i], flags);
+	}
 }
 
 /* Make the JTAG pins high impedance */
@@ -128,6 +169,10 @@ static bool jtag_pins_ready(struct jtag *jtag)
 		     device_is_ready(jtag->tdo.port) &&
 		     (jtag->trst.port == NULL || device_is_ready(jtag->trst.port));
 
+	for (int i = 0; i < jtag->nselect; i++) {
+		ready = ready && device_is_ready(jtag->select[i].port);
+	}
+
 	return ready;
 }
 
@@ -166,6 +211,7 @@ static void handle_client(struct jtag *jtag, int client_fd)
 	LOG_INF("%s: client connected", jtag->name);
 
 	jtag_pins_enable(jtag);
+	jtag_select(jtag, jtag->select_mcu);
 
 	bool finished = false;
 	while (!finished) {
@@ -283,6 +329,7 @@ static void handle_client(struct jtag *jtag, int client_fd)
 		}
 	}
 
+	jtag_select(jtag, jtag->select_idle);
 	jtag_pins_disable(jtag);
 }
 
@@ -292,8 +339,9 @@ static void jtag_daemon_thread(void *a, void *b, void *c)
 	int server_fd;
 	struct sockaddr_in server_addr;
 
-	/* JTAG pins are high impedance until someone connects to the TCP port */
+	/* Pins float and the mux idles until someone connects */
 	jtag_pins_disable(jtag);
+	jtag_select(jtag, jtag->select_idle);
 
 	server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (server_fd < 0) {

@@ -20,6 +20,8 @@
 		tdi-gpios = <&gpiof 13 GPIO_ACTIVE_HIGH>;
 		tdo-gpios = <&gpiof 14 GPIO_PULL_UP>;
 		trst-gpios = <&gpiof 15 GPIO_ACTIVE_LOW>;
+		select = <&sys_jtag0_sel0 &sys_jtag0_sel1>;
+		select-mcu = <1>;
 	};
 
 	/*

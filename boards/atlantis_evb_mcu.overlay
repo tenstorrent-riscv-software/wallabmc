@@ -69,6 +69,10 @@
 	};
 };
 
+&jtag_rcpu {
+	select-idle = <0>;
+};
+
 &gpioc {
 	m2_vcc_en_hog: m2_vcc_en_hog {
 		gpio-hog;

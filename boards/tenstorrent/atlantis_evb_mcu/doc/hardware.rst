@@ -126,7 +126,8 @@ Implemented in WallaBMC
    * - PA5, PA6, PA11, PA12
      - SYS_JTAG0_SEL0/1, SYS_JTAG1_SEL0/1
      - ``sys_jtag*_sel*`` + gpio-hogs
-     - JTAG mux selects, held at 00 (USB bridge U73)
+     - JTAG mux selects, held at 00 (USB bridge U73); ``jtag_rcpu``
+       drives the JTAG0 pair to 01 (MCU) while a client is connected
    * - PG15
      - LED DS4
      - ``green_led`` / ``status-led``
@@ -663,11 +664,9 @@ Two SoC TAPs, each behind SN74CB3Q3253 muxes with the UART mux encoding
 The selects have 4.7K pull-ups to P3V3 and no switch (the 499R pull-downs
 are not fitted), so with the MCU idle both TAPs are unreachable. WallaBMC
 hogs all four selects low (00), which keeps the USB JTAG path through U73
-working as on an SLT with its switches ON. ``jtag.c`` does not drive the
-selects yet and nothing on the board can override the hog, so the BMC's
-own bit-bang JTAG is unreachable on the EVB until it does; a test image
-can change ``sys_jtag0_sel0_hog`` to ``output-high`` (01), which cuts the
-USB path through U73 while it runs.
+working as on an SLT with its switches ON. The ``jtag_rcpu`` daemon
+drives the JTAG0 selects to 01 while a client is connected and parks
+them at 00 again when it goes away (``select-idle`` in the overlay).
 
 Boot flash and SD muxes
 =======================
@@ -926,8 +925,6 @@ Feature work
    no delays between them; only step 1 has an off delay.
 #. Re-assert PB10 after a warm BMC reset if the host was on, which needs
    the host power state persisted across BMC reboots.
-#. Drive the JTAG mux selects from the JTAG daemon (01 on connect, back to
-   00 on disconnect).
 #. Boot-mode control through ``soc_btm*`` once the encoding is known.
 #. TMP117 and EEPROM support on ``i2c2`` (board temperature, identity);
    use the board ID straps to tell EVB and SLT apart if one image serves

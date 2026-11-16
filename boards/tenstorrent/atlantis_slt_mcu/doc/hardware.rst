@@ -182,6 +182,11 @@ Implemented in WallaBMC
      - STM32_JTAG0_TCK/TMS/TDI/TDO/TRST
      - ``jtag_rcpu``
      - RCPU JTAG bit-bang (TCP port 7777), needs mux select 01
+   * - PA5 / PA6
+     - SYS_JTAG0_SEL0 / SEL1
+     - ``sys_jtag0_sel*``, ``select`` of ``jtag_rcpu``
+     - RCPU JTAG mux select: 01 (MCU) while a client is connected,
+       input otherwise so SW2 decides
    * - PA1,PA2,PA7,PB0,PB1,PB11-PB13,PC1-PC5,PE2
      - ETH_MII_* / ETH_MDC / ETH_MII_MDIO
      - ``mac``, ``mdio``
@@ -224,11 +229,6 @@ Defined in the DTS, not yet used
      - Bidir
      - SoC GPIO_DATA[2/8/11/12] through auto-direction shifters. GPIO11/12
        also on header J53 pins 3/1
-   * - PA5 / PA6
-     - SYS_JTAG0_SEL0 / SEL1
-     - ``sys_jtag0_sel*``
-     - Out
-     - RCPU JTAG mux select
    * - PA11 / PA12
      - SYS_JTAG1_SEL0 / SEL1
      - ``sys_jtag1_sel*``
@@ -592,12 +592,19 @@ encoding as the UART mux (SEL1:SEL0 00 FT4232 U73, 01 MCU, 10 header,
      - J73
 
 WallaBMC's ``jtag_rcpu`` node serves
-JTAG0. The select lines are not driven by the firmware yet. With both SW2
-sections OFF the selects idle at 11 and no source reaches the SoC, so until
-``jtag.c`` drives PA6 low and PA5 high on client connect, give JTAG0 to the
-MCU by hand: SW2 section on SEL1 ON, section on SEL0 OFF. Hogging the
-selects was avoided because it would cut the USB JTAG path that bring-up
-relies on.
+JTAG0. The daemon leaves its select lines as inputs until a client
+connects, so SW2 chooses the source between sessions; it then drives
+the selects to 01 and releases them when the client goes away.
+
+Each switch section grounds its select line through 499R (R626/R627 for
+JTAG0, R636/R637 for JTAG1) against a 4.7K pull-up (R607/R608,
+R634/R635), so the MCU overrides either position with at most 6.6 mA
+per line while a client is connected. Leave the switches all ON
+unless a probe sits on J40/J73 (section 1 ON, section 2 OFF): with
+both sections OFF the selects read 11, the mux outputs float into the
+level shifters U64/U77 and the SoC's JTAG inputs are
+undefined, whereas 00 parks the chain on the FT4232, whose pull-ups
+hold every line high.
 
 Boot mode
 =========
@@ -728,7 +735,8 @@ Jumpers and switches
    * - SW2 / SW3 / SW4
      - JTAG0 / JTAG1 / UART mux selects
      - One section per SEL line; ON grounds it (0), OFF pulls it up (1).
-       Both ON = FT4232, both OFF = no source; the MCU overrides either
+       Both ON = FT4232, 1 OFF / 2 ON = MCU, 1 ON / 2 OFF = header, both
+       OFF = no source; the MCU overrides either when it drives a line
    * - B1
      - 12 V eFuse disable
      - board power cycle
@@ -881,7 +889,6 @@ Feature work
    100 ms P5V off delay.
 #. Persist the host power state across BMC reboots so the host can be
    brought back after a BMC reset, which powers it off.
-#. Drive the JTAG mux selects from the JTAG daemon.
 #. TMP117 and EEPROM support on ``i2c2`` (board temperature, identity).
 #. PMBus telemetry over ``i2c4`` when J67/J68 give the bus to the MCU.
 #. QSPI flash programming and SD slot S2 access through the muxes.

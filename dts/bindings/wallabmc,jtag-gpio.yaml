@@ -5,7 +5,8 @@ description: |
   A JTAG chain the BMC bit-bangs on GPIOs for OpenOCD's remote_bitbang
   driver. src/jtag.c runs one TCP server per node: on port 7777 for the
   first node in the devicetree, 7778 for the next and so on. The pins
-  float until a client connects.
+  float until a client connects, and a board mux (select) is pointed at
+  the MCU only for the length of the connection.
 
   Example:
 
@@ -17,6 +18,9 @@ description: |
         tdi-gpios = <&gpiog 11 GPIO_ACTIVE_HIGH>;
         tdo-gpios = <&gpiog 12 GPIO_PULL_UP>;
         trst-gpios = <&gpiog 13 GPIO_ACTIVE_LOW>;
+        select = <&sys_jtag1_sel0 &sys_jtag1_sel1>;
+        select-mcu = <1>;
+        select-idle = <0>;
     };
 
 compatible: "wallabmc,jtag-gpio"
@@ -55,3 +59,24 @@ properties:
       line carries GPIO_ACTIVE_LOW). Driven by the remote_bitbang reset
       commands; without it they are ignored. SRST is never driven by the
       daemon: the host reset belongs to the power sequencer.
+
+  select:
+    type: phandles
+    description: |
+      Nodes with a gpios property for the mux select lines, bit 0 first,
+      that route the chain between the MCU and other sources. Driven to
+      select-mcu while a client is connected and to select-idle, or left
+      as inputs, otherwise.
+
+  select-mcu:
+    type: int
+    description: |
+      Value written to the select lines while a client is connected:
+      bit i sets line i active. Required with select.
+
+  select-idle:
+    type: int
+    description: |
+      Value written to the select lines while no client is connected.
+      Without it the lines are left as inputs so the board's pull
+      resistors or switches decide.
