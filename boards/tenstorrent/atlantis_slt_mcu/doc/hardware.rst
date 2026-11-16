@@ -604,12 +604,15 @@ TCP port each, counted from 7777 in the order of the
    * - Chain
      - Node
      - TCP port
+     - OpenOCD config
    * - JTAG1 (Ascalon)
      - ``jtag_ascalon``
      - 7777
+     - ``boards/tenstorrent/common/openocd/ascalon-bmc.cfg``
    * - JTAG0 (RCPU)
      - ``jtag_rcpu``
      - 7778
+     - ``boards/tenstorrent/common/openocd/rcpu-bmc.cfg``
 
 The Ascalon CPU is the default chain and keeps the port the daemon has
 always used. Each daemon leaves its TCK/TMS/TDI/TDO/TRST pins and its
@@ -621,6 +624,7 @@ SRST is not wired to the daemon, the host reset belongs to the
 sequencer (see SoC reset). The bridge has no TRST on the Ascalon chain
 (U80 1B1 carries only pull-up R694), so the USB path cannot assert it;
 the BMC (01) and header J73 (10) can.
+``boards/tenstorrent/common/openocd/README.md`` covers the host side.
 
 Each switch section grounds its select line through 499R (R626/R627 for
 JTAG0, R636/R637 for JTAG1) against a 4.7K pull-up (R607/R608,
