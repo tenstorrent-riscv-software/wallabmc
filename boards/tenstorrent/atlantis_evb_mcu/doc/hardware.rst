@@ -123,11 +123,6 @@ Implemented in WallaBMC
      - SYS_UART_SEL1
      - ``sys_uart_sel1`` + gpio-hog
      - UART mux S1, held low
-   * - PA5, PA6, PA11, PA12
-     - SYS_JTAG0_SEL0/1, SYS_JTAG1_SEL0/1
-     - ``sys_jtag*_sel*`` + gpio-hogs
-     - JTAG mux selects, held at 00 (USB bridge U73); ``jtag_rcpu``
-       drives the JTAG0 pair to 01 (MCU) while a client is connected
    * - PG15
      - LED DS4
      - ``green_led`` / ``status-led``
@@ -218,10 +213,23 @@ Implemented in WallaBMC
      - ``tj_max``, ``fault`` of ``power_sequencer``
      - SoC junction over-temperature output through U103; a rising edge
        while the host runs powers it off (see Power)
+   * - PG10/PG9/PG11/PG12/PG13
+     - STM32_JTAG1_TCK/TMS/TDI/TDO/TRST
+     - ``jtag_ascalon``
+     - Ascalon JTAG bit-bang, TCP port 7777, the default chain (see JTAG)
+   * - PA11 / PA12
+     - SYS_JTAG1_SEL0 / SEL1
+     - ``sys_jtag1_sel*`` + gpio-hogs, ``select`` of ``jtag_ascalon``
+     - Ascalon JTAG mux select: hogged to 00 (FT4232 U73), 01 (MCU) while
+       a client is connected
    * - PF12/PF11/PF13/PF14/PF15
      - STM32_JTAG0_TCK/TMS/TDI/TDO/TRST
      - ``jtag_rcpu``
-     - RCPU JTAG bit-bang (TCP port 7777), needs mux select 01
+     - RCPU JTAG bit-bang, TCP port 7778
+   * - PA5 / PA6
+     - SYS_JTAG0_SEL0 / SEL1
+     - ``sys_jtag0_sel*`` + gpio-hogs, ``select`` of ``jtag_rcpu``
+     - RCPU JTAG mux select, same scheme
    * - PA1,PA2,PA7,PB0,PB1,PB11-PB13,PC1-PC5,PE2
      - ETH_MII_* / ETH_MDC / ETH_MII_MDIO
      - ``mac``, ``mdio``
@@ -322,8 +330,7 @@ Not connected or spare
 PA0, PB15 and PD4 reach header J86 pins 3, 4 and 7 and are free. PB3 and
 PB5 are no-connects. PE9 (POWER_5V_EN) and PG6 (PWR_GOOD_5V) carry labels
 that go nowhere: P5V is an ATX rail. PA15 and PB4 have 4.7K pull-ups only.
-PE4 (ETH_MII_INTR) and the JTAG1 pins PG9 to PG13 are wired but not in the
-DTS (see JTAG).
+PE4 (ETH_MII_INTR) is wired but not in the DTS.
 
 Ethernet
 ========
@@ -661,12 +668,39 @@ Two SoC TAPs, each behind SN74CB3Q3253 muxes with the UART mux encoding
      - PA11 (SEL0), PA12 (SEL1)
      - J73
 
-The selects have 4.7K pull-ups to P3V3 and no switch (the 499R pull-downs
-are not fitted), so with the MCU idle both TAPs are unreachable. WallaBMC
-hogs all four selects low (00), which keeps the USB JTAG path through U73
-working as on an SLT with its switches ON. The ``jtag_rcpu`` daemon
-drives the JTAG0 selects to 01 while a client is connected and parks
-them at 00 again when it goes away (``select-idle`` in the overlay).
+WallaBMC serves both chains to OpenOCD's ``remote_bitbang`` driver, one
+TCP port each, counted from 7777 in the order of the
+``wallabmc,jtag-gpio`` nodes in
+``boards/tenstorrent/common/atlantis_wallabmc.dtsi``:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Chain
+     - Node
+     - TCP port
+   * - JTAG1 (Ascalon)
+     - ``jtag_ascalon``
+     - 7777
+   * - JTAG0 (RCPU)
+     - ``jtag_rcpu``
+     - 7778
+
+The Ascalon CPU is the default chain and keeps the port the daemon has
+always used. The selects have 4.7K pull-ups to P3V3 and no switch (the
+499R R626/R627 and R636/R637 are not fitted), so gpio-hogs hold all
+four low from MCUboot onward and the daemons park them there between
+sessions (``select-idle`` in the overlay): the USB path through U73
+works whenever no BMC JTAG session is open, and unlike 11 that leaves
+the SoC's JTAG inputs defined, since at 11 the mux outputs float into
+the level shifters U64/U77. Each daemon leaves its
+TCK/TMS/TDI/TDO/TRST pins as inputs until a client connects; it then
+drives TCK and TDI low and TMS high, releases TRST, drives the selects
+to 01, and undoes both when the client goes away. The ``remote_bitbang``
+reset commands drive TRST; SRST is not wired to the daemon, the host
+reset belongs to the sequencer (see SoC reset). The bridge has no TRST
+on the Ascalon chain (U80 1B1 carries only pull-up R694), so the USB
+path cannot assert it; the BMC (01) and header J73 (10) can.
 
 Boot flash and SD muxes
 =======================

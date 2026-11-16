@@ -11,7 +11,27 @@
 		zephyr,code-partition = &slot0_partition;
 	};
 
-	/* RCPU JTAG, reaches the SoC when SYS_JTAG0_SEL1:SEL0 = 01 */
+	/*
+	 * One remote_bitbang server per SoC JTAG chain, on TCP ports 7777
+	 * and up in the order of the nodes. The Ascalon CPU (SoC port
+	 * JTAG1) is the default: it comes first and so takes the port
+	 * OpenOCD users already know, and the RCPU (JTAG0) follows on
+	 * 7778. Each daemon drives its mux selects to 01 (MCU) only while
+	 * a client is connected; between sessions the SLT leaves them to
+	 * SW2/SW3 and the EVB overlay parks them at 00 (FT4232 U73).
+	 */
+	jtag_ascalon: jtag-ascalon {
+		compatible = "wallabmc,jtag-gpio";
+		label = "Ascalon";
+		tck-gpios = <&gpiog 10 GPIO_ACTIVE_HIGH>;
+		tms-gpios = <&gpiog 9 GPIO_ACTIVE_HIGH>;
+		tdi-gpios = <&gpiog 11 GPIO_ACTIVE_HIGH>;
+		tdo-gpios = <&gpiog 12 GPIO_PULL_UP>;
+		trst-gpios = <&gpiog 13 GPIO_ACTIVE_LOW>;
+		select = <&sys_jtag1_sel0 &sys_jtag1_sel1>;
+		select-mcu = <1>;
+	};
+
 	jtag_rcpu: jtag-rcpu {
 		compatible = "wallabmc,jtag-gpio";
 		label = "RCPU";
