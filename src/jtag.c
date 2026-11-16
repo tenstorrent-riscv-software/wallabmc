@@ -1,6 +1,11 @@
 /*
  * SPDX-FileCopyrightText: © 2025-2026 Tenstorrent USA, Inc.
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * OpenOCD remote_bitbang servers, one per wallabmc,jtag-gpio node. Each
+ * chain has its own thread and TCP port: JTAG_PORT for the first node in
+ * the devicetree, the next port for the next node. Its pins float until
+ * a client connects.
  */
 #include <zephyr/kernel.h>
 
@@ -11,117 +16,120 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/net/socket.h>
 #include <errno.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <sys/socket.h>
 
 #define JTAG_PORT 7777
-#define JTAG_DAEMON_STACK_SIZE K_THREAD_STACK_SIZEOF(jtag_stack_area)
-#define JTAG_DAEMON_PRIORITY   CONFIG_JTAG_DAEMON_PRIORITY
 
-K_THREAD_STACK_DEFINE(jtag_stack_area, CONFIG_JTAG_DAEMON_STACK_SIZE);
-static struct k_thread jtag_thread_data;
+struct jtag {
+	const char *name;
+	uint16_t port;
+	struct gpio_dt_spec tck;
+	struct gpio_dt_spec tms;
+	struct gpio_dt_spec tdi;
+	struct gpio_dt_spec tdo;
+	int tck_prev;
+	int tms_prev;
+	int tdi_prev;
+	struct k_thread thread;
+	char thread_name[24];
+};
 
-#define JTAG_TCK_NODE  DT_ALIAS(jtagtck)
-#define JTAG_TMS_NODE  DT_ALIAS(jtagtms)
-#define JTAG_TDI_NODE  DT_ALIAS(jtagtdi)
-#define JTAG_TDO_NODE  DT_ALIAS(jtagtdo)
+#define NODE_NAME(node) DT_PROP_OR(node, label, DT_NODE_FULL_NAME(node))
 
-BUILD_ASSERT(DT_NODE_EXISTS(JTAG_TCK_NODE), "alias jtagtck missing");
-BUILD_ASSERT(DT_NODE_EXISTS(JTAG_TMS_NODE), "alias jtagtms missing");
-BUILD_ASSERT(DT_NODE_EXISTS(JTAG_TDI_NODE), "alias jtagtdi missing");
-BUILD_ASSERT(DT_NODE_EXISTS(JTAG_TDO_NODE), "alias jtagtdo missing");
+/* wallabmc,jtag-gpio nodes; jtag_init() gives each its port */
+#define JTAG_DEFINE(node)							\
+	{									\
+		.name = NODE_NAME(node),					\
+		.tck = GPIO_DT_SPEC_GET(node, tck_gpios),			\
+		.tms = GPIO_DT_SPEC_GET(node, tms_gpios),			\
+		.tdi = GPIO_DT_SPEC_GET(node, tdi_gpios),			\
+		.tdo = GPIO_DT_SPEC_GET(node, tdo_gpios),			\
+	},
 
-static const struct gpio_dt_spec tck = GPIO_DT_SPEC_GET(JTAG_TCK_NODE, gpios);
-static const struct gpio_dt_spec tms = GPIO_DT_SPEC_GET(JTAG_TMS_NODE, gpios);
-static const struct gpio_dt_spec tdi = GPIO_DT_SPEC_GET(JTAG_TDI_NODE, gpios);
-static const struct gpio_dt_spec tdo = GPIO_DT_SPEC_GET(JTAG_TDO_NODE, gpios);
+static struct jtag jtags[] = {
+	DT_FOREACH_STATUS_OKAY(wallabmc_jtag_gpio, JTAG_DEFINE)
+};
 
-static int tck_prev = -1;
-static inline void set_tck(int state)
+#define NJTAG DT_NUM_INST_STATUS_OKAY(wallabmc_jtag_gpio)
+K_THREAD_STACK_ARRAY_DEFINE(jtag_stacks, NJTAG, CONFIG_JTAG_DAEMON_STACK_SIZE);
+
+static inline void set_tck(struct jtag *jtag, int state)
 {
-	if (tck_prev != state) {
-		gpio_pin_set_dt(&tck, state);
-		tck_prev = state;
+	if (jtag->tck_prev != state) {
+		gpio_pin_set_dt(&jtag->tck, state);
+		jtag->tck_prev = state;
 	}
 }
 
-static int tms_prev = -1;
-static inline void set_tms(int state)
+static inline void set_tms(struct jtag *jtag, int state)
 {
-	if (tms_prev != state) {
-		gpio_pin_set_dt(&tms, state);
-		tms_prev = state;
+	if (jtag->tms_prev != state) {
+		gpio_pin_set_dt(&jtag->tms, state);
+		jtag->tms_prev = state;
 	}
 }
 
-static int tdi_prev = -1;
-static inline void set_tdi(int state)
+static inline void set_tdi(struct jtag *jtag, int state)
 {
-	if (tdi_prev != state) {
-		gpio_pin_set_dt(&tdi, state);
-		tdi_prev = state;
+	if (jtag->tdi_prev != state) {
+		gpio_pin_set_dt(&jtag->tdi, state);
+		jtag->tdi_prev = state;
 	}
 }
 
-static inline int get_tdo(void)
+static inline int get_tdo(struct jtag *jtag)
 {
-	return gpio_pin_get_dt(&tdo);
+	return gpio_pin_get_dt(&jtag->tdo);
 }
 
-static void jtag_pins_disable(void)
+/* Make the JTAG pins high impedance */
+static void jtag_pins_disable(struct jtag *jtag)
 {
-	/* Make JTAG pins high impedance */
-	gpio_pin_configure_dt(&tck, GPIO_INPUT);
-	gpio_pin_configure_dt(&tms, GPIO_INPUT);
-	gpio_pin_configure_dt(&tdi, GPIO_INPUT);
-	gpio_pin_configure_dt(&tdo, GPIO_INPUT);
-
-	LOG_INF("JTAG GPIOs disabled");
+	gpio_pin_configure_dt(&jtag->tck, GPIO_INPUT);
+	gpio_pin_configure_dt(&jtag->tms, GPIO_INPUT);
+	gpio_pin_configure_dt(&jtag->tdi, GPIO_INPUT);
+	gpio_pin_configure_dt(&jtag->tdo, GPIO_INPUT);
 }
 
-static void jtag_pins_enable(void)
+static void jtag_pins_enable(struct jtag *jtag)
 {
 	/* Drive TCK, TDI low and TMS high */
-	gpio_pin_configure_dt(&tck, GPIO_OUTPUT_INACTIVE);
-	gpio_pin_configure_dt(&tms, GPIO_OUTPUT_ACTIVE);
-	gpio_pin_configure_dt(&tdi, GPIO_OUTPUT_INACTIVE);
-	gpio_pin_configure_dt(&tdo, GPIO_INPUT);
+	gpio_pin_configure_dt(&jtag->tck, GPIO_OUTPUT_INACTIVE);
+	gpio_pin_configure_dt(&jtag->tms, GPIO_OUTPUT_ACTIVE);
+	gpio_pin_configure_dt(&jtag->tdi, GPIO_OUTPUT_INACTIVE);
+	gpio_pin_configure_dt(&jtag->tdo, GPIO_INPUT);
 
 	/* Reset cached pin states */
-	tck_prev = -1;
-	tms_prev = -1;
-	tdi_prev = -1;
-
-	LOG_INF("JTAG GPIOs enabled");
+	jtag->tck_prev = -1;
+	jtag->tms_prev = -1;
+	jtag->tdi_prev = -1;
 }
 
-static int jtag_pins_init(void)
+static bool jtag_pins_ready(struct jtag *jtag)
 {
-	if (!device_is_ready(tck.port) || !device_is_ready(tms.port) ||
-	    !device_is_ready(tdi.port) || !device_is_ready(tdo.port)) {
-		LOG_ERR("JTAG GPIO devices not ready!");
-		return -ENODEV;
-	}
+	bool ready = device_is_ready(jtag->tck.port) &&
+		     device_is_ready(jtag->tms.port) &&
+		     device_is_ready(jtag->tdi.port) &&
+		     device_is_ready(jtag->tdo.port);
 
-	/* JTAG pins are high impedance until someone connects to the TCP port */
-	jtag_pins_disable();
-
-	return 0;
+	return ready;
 }
 
-static void handle_client(int client_fd)
+static void handle_client(struct jtag *jtag, int client_fd)
 {
 	/*
 	 * Improve performance by enabling TCP_NODELAY (ie disabling Nagle)
 	 */
 	int opt = 1;
 	if (setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("Failed to set TCP_NODELAY: %d", errno);
+		LOG_WRN("%s: failed to set TCP_NODELAY: %d", jtag->name, errno);
 	}
 
-	LOG_INF("Client connected, TCP_NODELAY enabled.");
+	LOG_INF("%s: client connected", jtag->name);
 
-	jtag_pins_enable();
+	jtag_pins_enable(jtag);
 
 	bool finished = false;
 	while (!finished) {
@@ -131,9 +139,9 @@ static void handle_client(int client_fd)
 		rc = recv(client_fd, &cmd_buf, 1, 0);
 		if (rc <= 0) {
 			if (rc == 0) {
-				LOG_INF("Client disconnected gracefully.");
+				LOG_INF("%s: client disconnected", jtag->name);
 			} else {
-				LOG_WRN("Client recv() error: %d", errno);
+				LOG_WRN("%s: client recv() error: %d", jtag->name, errno);
 			}
 			finished = true;
 			break;
@@ -159,21 +167,21 @@ static void handle_client(int client_fd)
 			 * our priority to K_PRIO_COOP()
 			 */
 			unsigned int key = irq_lock();
-			set_tms(cmd_buf & 0x02);
-			set_tdi(cmd_buf & 0x01);
+			set_tms(jtag, cmd_buf & 0x02);
+			set_tdi(jtag, cmd_buf & 0x01);
 			/* Write tck last */
-			set_tck(cmd_buf & 0x04);
+			set_tck(jtag, cmd_buf & 0x04);
 			irq_unlock(key);
 			break;
 
 		/* Read */
 		case 'R': {
-			int tdo_val = get_tdo();
+			int tdo_val = get_tdo(jtag);
 
 			char resp = tdo_val ? '1' : '0';
 			rc = send(client_fd, &resp, 1, 0);
 			if (rc <= 0) {
-				LOG_WRN("Client send() error: %d", errno);
+				LOG_WRN("%s: client send() error: %d", jtag->name, errno);
 				finished = true;
 			}
 			break;
@@ -181,7 +189,7 @@ static void handle_client(int client_fd)
 
 		/* Quit */
 		case 'Q':
-			LOG_INF("Received 'Q' (Quit) command.");
+			LOG_INF("%s: client quit", jtag->name);
 			finished = true;
 			break;
 
@@ -205,48 +213,47 @@ static void handle_client(int client_fd)
 			break; // Unsupported
 
 		default:
-			LOG_WRN("Unknown command: 0x%02x", cmd_buf);
+			LOG_WRN("%s: unknown command: 0x%02x", jtag->name, cmd_buf);
 			break; // Unknown command, don't disconnect
 		}
 	}
 
-	jtag_pins_disable();
+	jtag_pins_disable(jtag);
 }
 
 static void jtag_daemon_thread(void *a, void *b, void *c)
 {
+	struct jtag *jtag = a;
 	int server_fd;
 	struct sockaddr_in server_addr;
 
-	if (jtag_pins_init() != 0) {
-		LOG_ERR("Failed to initialize JTAG pins. Halting daemon.");
-		return;
-	}
+	/* JTAG pins are high impedance until someone connects to the TCP port */
+	jtag_pins_disable(jtag);
 
 	server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (server_fd < 0) {
-		LOG_ERR("socket() failed: %d", errno);
+		LOG_ERR("%s: socket() failed: %d", jtag->name, errno);
 		return;
 	}
 
 	memset(&server_addr, 0, sizeof(server_addr));
 	server_addr.sin_family = AF_INET;
-	server_addr.sin_port = htons(JTAG_PORT);
+	server_addr.sin_port = htons(jtag->port);
 	server_addr.sin_addr.s_addr = INADDR_ANY;
 
 	if (bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-		LOG_ERR("bind() failed: %d", errno);
+		LOG_ERR("%s: bind() failed: %d", jtag->name, errno);
 		close(server_fd);
 		return;
 	}
 
 	if (listen(server_fd, 1) < 0) {
-		LOG_ERR("listen() failed: %d", errno);
+		LOG_ERR("%s: listen() failed: %d", jtag->name, errno);
 		close(server_fd);
 		return;
 	}
 
-	LOG_INF("JTAG daemon listening on port %d...", JTAG_PORT);
+	LOG_INF("%s: JTAG daemon listening on port %u", jtag->name, jtag->port);
 
 	while (1) {
 		struct sockaddr_in client_addr;
@@ -256,32 +263,35 @@ static void jtag_daemon_thread(void *a, void *b, void *c)
 		client_fd = accept(server_fd, (struct sockaddr *)&client_addr,
 				   &client_addr_len);
 		if (client_fd < 0) {
-			LOG_ERR("accept() failed: %d", errno);
+			LOG_ERR("%s: accept() failed: %d", jtag->name, errno);
 			continue;
 		}
 
-		handle_client(client_fd);
+		handle_client(jtag, client_fd);
 
 		close(client_fd);
-		LOG_INF("Client disconnected. Waiting for new connection...");
 	}
-
-	/* Unreachable */
-	close(server_fd);
 }
 
 int jtag_init(void)
 {
-	LOG_INF("Starting OpenOCD JTAG Daemon...");
+	for (size_t i = 0; i < NJTAG; i++) {
+		struct jtag *jtag = &jtags[i];
 
-	/* Start the JTAG daemon thread */
-	k_thread_create(&jtag_thread_data, jtag_stack_area,
-			JTAG_DAEMON_STACK_SIZE,
-			jtag_daemon_thread,
-			NULL, NULL, NULL,
-			JTAG_DAEMON_PRIORITY, 0, K_NO_WAIT);
+		jtag->port = JTAG_PORT + i;
 
-	k_thread_name_set(&jtag_thread_data, "jtag_daemon");
+		if (!jtag_pins_ready(jtag)) {
+			LOG_ERR("%s: JTAG GPIO devices not ready, chain not served", jtag->name);
+			continue;
+		}
+
+		snprintf(jtag->thread_name, sizeof(jtag->thread_name), "jtag %s", jtag->name);
+		k_thread_create(&jtag->thread, jtag_stacks[i],
+				K_THREAD_STACK_SIZEOF(jtag_stacks[i]),
+				jtag_daemon_thread, jtag, NULL, NULL,
+				CONFIG_JTAG_DAEMON_PRIORITY, 0, K_NO_WAIT);
+		k_thread_name_set(&jtag->thread, jtag->thread_name);
+	}
 
 	return 0;
 }

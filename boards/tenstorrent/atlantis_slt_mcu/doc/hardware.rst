@@ -180,7 +180,7 @@ Implemented in WallaBMC
        while the host runs powers it off (see Power)
    * - PF12/PF11/PF13/PF14
      - STM32_JTAG0_TCK/TMS/TDI/TDO
-     - ``jtag0_*`` / ``jtagtck`` etc.
+     - ``jtag_rcpu``
      - RCPU JTAG bit-bang (TCP port 7777), needs mux select 01
    * - PA1,PA2,PA7,PB0,PB1,PB11-PB13,PC1-PC5,PE2
      - ETH_MII_* / ETH_MDC / ETH_MII_MDIO
@@ -591,7 +591,7 @@ encoding as the UART mux (SEL1:SEL0 00 FT4232 U73, 01 MCU, 10 header,
      - SW3
      - J73
 
-WallaBMC's ``jtagtck``/``jtagtms``/``jtagtdi``/``jtagtdo`` aliases point at
+WallaBMC's ``jtag_rcpu`` node serves
 JTAG0. The select lines are not driven by the firmware yet. With both SW2
 sections OFF the selects idle at 11 and no source reaches the SoC, so until
 ``jtag.c`` drives PA6 low and PA5 high on client connect, give JTAG0 to the

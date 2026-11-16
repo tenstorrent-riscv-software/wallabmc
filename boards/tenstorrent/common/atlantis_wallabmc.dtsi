@@ -12,22 +12,13 @@
 	};
 
 	/* RCPU JTAG, reaches the SoC when SYS_JTAG0_SEL1:SEL0 = 01 */
-	jtag {
-		// What is a better setting for this?
-		compatible = "gpio-leds";
-
-		jtag0_tck: jtag0_tck {
-			gpios = <&gpiof 12 GPIO_ACTIVE_HIGH>;
-		};
-		jtag0_tms: jtag0_tms {
-			gpios = <&gpiof 11 GPIO_ACTIVE_HIGH>;
-		};
-		jtag0_tdi: jtag0_tdi {
-			gpios = <&gpiof 13 GPIO_ACTIVE_HIGH>;
-		};
-		jtag0_tdo: jtag0_tdo {
-			gpios = <&gpiof 14 GPIO_PULL_UP>;
-		};
+	jtag_rcpu: jtag-rcpu {
+		compatible = "wallabmc,jtag-gpio";
+		label = "RCPU";
+		tck-gpios = <&gpiof 12 GPIO_ACTIVE_HIGH>;
+		tms-gpios = <&gpiof 11 GPIO_ACTIVE_HIGH>;
+		tdi-gpios = <&gpiof 13 GPIO_ACTIVE_HIGH>;
+		tdo-gpios = <&gpiof 14 GPIO_PULL_UP>;
 	};
 
 	/*
@@ -97,11 +88,6 @@
 	};
 
 	aliases {
-		jtagtck = &jtag0_tck;
-		jtagtms = &jtag0_tms;
-		jtagtdi = &jtag0_tdi;
-		jtagtdo = &jtag0_tdo;
-
 		reset-gpio-1 = &sys_rstn;
 		status-led = &green_led;
 

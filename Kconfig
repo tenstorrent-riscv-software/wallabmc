@@ -581,13 +581,13 @@ config DEFAULT_WIFI_PASSWORD
 
 config JTAG
 	bool "JTAG support"
-	depends on $(dt_path_enabled,/jtag)
+	depends on DT_HAS_WALLABMC_JTAG_GPIO_ENABLED
 	default y
 
 if JTAG
 
 config JTAG_DAEMON_STACK_SIZE
-	int "JTAG daemon stack size"
+	int "JTAG daemon stack size, per chain"
 	default 2048
 
 config JTAG_DAEMON_PRIORITY
