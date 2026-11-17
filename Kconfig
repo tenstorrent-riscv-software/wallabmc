@@ -639,7 +639,7 @@ if CONSOLE_BRIDGE
 
 config CONSOLE_BRIDGE_STACK_SIZE
 	int "Console bridge daemon stack size"
-	default 1024
+	default 2048
 
 config CONSOLE_BRIDGE_PRIORITY
 	int "Console bridge daemon priority"
