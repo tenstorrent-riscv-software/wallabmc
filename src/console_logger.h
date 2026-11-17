@@ -56,6 +56,9 @@ int console_logger_init(void);
 ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos);
 int console_seek_end(struct console *c, uint64_t *ppos);
 ssize_t console_write(struct console *c, const uint8_t *buf, size_t size);
+
+/* The path of the console's websocket, with APP_WEB_TERMINAL_HOST_SERIAL */
+const char *console_ws_path(const struct console *c);
 #else
 static inline int console_logger_init(void) { return 0; }
 #endif

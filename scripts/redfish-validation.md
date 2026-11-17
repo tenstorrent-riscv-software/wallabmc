@@ -53,9 +53,9 @@ The run prints a per-resource summary and a final table:
 +--------------+--------------+--------------+--------------+
 ```
 
-WallaBMC currently has one known WARN (see OEM properties) and one known
-FAIL (see Write-only password) below; anything beyond those is a
-regression.
+WallaBMC currently has one known WARN for each OEM object (see OEM
+properties) and one known FAIL (see Write-only password) below; anything
+beyond those is a regression.
 
 - **FAIL** — a schema violation that should be fixed. `rf_service_validator`
   exits non-zero when there are any failures.
@@ -71,18 +71,22 @@ resource.
 
 ### OEM properties
 
-WallaBMC exposes an OEM object under `Managers/bmc`:
+WallaBMC exposes an OEM object under `Managers/bmc`, and one under each
+member of `Managers/bmc/SerialInterfaces`, where it carries the websocket
+path of that host console:
 
 ```
 WARN - /Oem/WallaBMC ([Object]): Schema Error: Unable to locate the
 schema definition for the 'WallaBMC.v1_0_0.WallaBMC' type.
+WARN - /Oem/WallaBMC ([Object]): Schema Error: Unable to locate the
+schema definition for the 'WallaBMC.v1_0_0.SerialInterface' type.
 ```
 
-This is expected. Redfish requires an OEM object to carry an
-`@odata.type`, but that type is a WallaBMC-specific extension with no
-published schema, so the validator cannot resolve it. We deliberately do
+These are expected. Redfish requires an OEM object to carry an
+`@odata.type`, but these types are WallaBMC-specific extensions with no
+published schema, so the validator cannot resolve them. We deliberately do
 not ship an OEM schema. Pass `--nooemcheck` to skip OEM validation and
-silence this warning:
+silence these warnings:
 
 ```bash
 scripts/.venv/bin/rf_service_validator \

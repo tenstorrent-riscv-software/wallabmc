@@ -143,6 +143,7 @@ jsonpath "$.Id" == "bmc"
 jsonpath "$.DateTime" exists
 jsonpath "$.FirmwareVersion" exists
 jsonpath "$.Oem.WallaBMC['@odata.type']" == "#WallaBMC.v1_0_0.WallaBMC"
+jsonpath "$.SerialInterfaces['@odata.id']" == "/redfish/v1/Managers/bmc/SerialInterfaces"
 
 GET {{base}}/redfish/v1/Managers/bmc/EthernetInterfaces
 HTTP 200
@@ -168,6 +169,13 @@ header "Content-Type" == "application/json"
 jsonpath "$['@odata.type']" == "#ManagerNetworkProtocol.v1_9_0.ManagerNetworkProtocol"
 jsonpath "$.Id" == "NetworkProtocol"
 
+GET {{base}}/redfish/v1/Managers/bmc/SerialInterfaces
+HTTP 200
+[Asserts]
+header "Content-Type" == "application/json"
+jsonpath "$['@odata.id']" == "/redfish/v1/Managers/bmc/SerialInterfaces"
+jsonpath "$['@odata.type']" == "#SerialInterfaceCollection.SerialInterfaceCollection"
+
 GET {{base}}/redfish/v1/Chassis
 HTTP 200
 [Asserts]
@@ -191,6 +199,19 @@ HTTP 200
 header "Content-Type" == "application/json"
 jsonpath "$['@odata.id']" == "/redfish/v1/Chassis/1/Sensors"
 jsonpath "$['@odata.type']" == "#SensorCollection.SensorCollection"
+
+# Requires a host console and its websocket (absent on builds without a
+# console node or with CONFIG_APP_WEB_TERMINAL_HOST_SERIAL=n).
+GET {{base}}/redfish/v1/Managers/bmc/SerialInterfaces/Host
+HTTP 200
+[Asserts]
+header "Content-Type" == "application/json"
+jsonpath "$['@odata.id']" == "/redfish/v1/Managers/bmc/SerialInterfaces/Host"
+jsonpath "$['@odata.type']" == "#SerialInterface.v1_3_0.SerialInterface"
+jsonpath "$.Id" == "Host"
+jsonpath "$.InterfaceEnabled" == true
+jsonpath "$.Oem.WallaBMC['@odata.type']" == "#WallaBMC.v1_0_0.SerialInterface"
+jsonpath "$.Oem.WallaBMC.WebSocketUri" == "/console/host"
 
 # Requires CONFIG_APP_SENSORS (absent on builds without sensor support).
 GET {{base}}/redfish/v1/Chassis/1/Sensors/TempBmc

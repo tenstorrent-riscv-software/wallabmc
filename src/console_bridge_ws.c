@@ -334,6 +334,11 @@ static struct host_websocket *const wss[NCONSOLE] = {
 
 static K_THREAD_STACK_ARRAY_DEFINE(ws_stacks, NCONSOLE, CONFIG_CONSOLE_BRIDGE_WS_STACK_SIZE);
 
+const char *console_ws_path(const struct console *c)
+{
+	return wss[c - consoles]->path;
+}
+
 int console_bridge_ws_init(void)
 {
 	int i;
