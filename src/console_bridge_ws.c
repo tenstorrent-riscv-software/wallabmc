@@ -21,8 +21,10 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 #include <string.h>
 
 #include "console_logger.h"
-#include "synch.h"
 #include "http.h"
+
+/* The console this bridge serves */
+static struct console *const host = &consoles[0];
 
 /*
  * Receive buffer size.
@@ -163,7 +165,7 @@ static void socket_send_thread(void *a, void *b, void *c)
 		k_mutex_lock(&ws_lock, K_FOREVER);
 		if (ws->fds[0].fd == -1) {
 			k_mutex_unlock(&ws_lock);
-			k_event_wait_safe(&events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
+			k_event_wait_safe(&host->events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
 			continue;
 		}
 
@@ -172,14 +174,14 @@ static void socket_send_thread(void *a, void *b, void *c)
 			pos = 0;
 		}
 
-		ret = host_console_read(buf, sizeof(buf), &pos);
+		ret = console_read(host, buf, sizeof(buf), &pos);
 		if (ret < 0) {
 			k_mutex_unlock(&ws_lock);
 			continue;
 		}
 		if (ret == 0) {
 			k_mutex_unlock(&ws_lock);
-			k_event_wait_safe(&events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
+			k_event_wait_safe(&host->events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
 			continue;
 		}
 
@@ -230,7 +232,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 
 	/* Not under the lock: the write waits for the UART */
 	if (ret > 0)
-		host_console_write(ws_recv_buf, ret);
+		console_write(host, ws_recv_buf, ret);
 }
 
 static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
@@ -270,7 +272,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	k_mutex_unlock(&ws_lock);
 
 	LOG_INF("%s connected client", __func__);
-	k_event_post(&events, CONSOLE_EVENT_CLIENT_WS);
+	k_event_post(&host->events, CONSOLE_EVENT_CLIENT_WS);
 
 	return 0;
 
@@ -309,7 +311,7 @@ ALL_HTTP_RESOURCE_DEFINE(host_console_ws, "/console/host",
 
 int console_bridge_ws_init(void)
 {
-	if (!host_console_available())
+	if (!host->ready)
 		return -ENODEV;
 
 	LOG_INF("Starting host console websocket");

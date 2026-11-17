@@ -8,13 +8,11 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 
-#include <zephyr/spinlock.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/drivers/gpio.h>
 #include <errno.h>
 #include <string.h>
 
-#include "synch.h"
 #include "console_logger.h"
 
 #define UART_NODE DT_ALIAS(host_console_uart)
@@ -24,34 +22,13 @@ BUILD_ASSERT(DT_NODE_EXISTS(UART_NODE), "host-console-uart node missing");
 /* UART mux select GPIO from device tree */
 #define UARTMUXSEL_NODE DT_ALIAS(host_console_uart_muxsel)
 
-struct console {
-	const struct device *uart;
-	uint32_t baud;
-	struct gpio_dt_spec mux;	/* .port NULL without a mux select */
-	bool ready;
-	uint64_t received;
-	int size;
-	struct k_spinlock rx_lock;
-
-	/* TX is serialized by tx_mutex; tx_done is given by the IRQ when
-	 * the pending buffer has been fully pushed to the FIFO.
-	 */
-	struct k_mutex tx_mutex;
-	struct k_sem tx_done;
-	const uint8_t *tx_buf;
-	size_t tx_len;
-	size_t tx_pos;
-
-	uint8_t *buf;
-
-	struct k_work_delayable rx_work;
-};
-
-static struct console host_console = {
-	.uart = DEVICE_DT_GET(UART_NODE),
-	.baud = 115200,
-	.mux = COND_CODE_1(DT_NODE_EXISTS(UARTMUXSEL_NODE),
-			   (GPIO_DT_SPEC_GET(UARTMUXSEL_NODE, gpios)), ({ 0 })),
+struct console consoles[NCONSOLE] = {
+	{
+		.uart = DEVICE_DT_GET(UART_NODE),
+		.baud = 115200,
+		.mux = COND_CODE_1(DT_NODE_EXISTS(UARTMUXSEL_NODE),
+				   (GPIO_DT_SPEC_GET(UARTMUXSEL_NODE, gpios)), ({ 0 })),
+	},
 };
 
 static uint8_t log_buffer[CONFIG_APP_CONSOLE_LOG_SIZE];
@@ -61,7 +38,10 @@ static uint8_t log_buffer[CONFIG_APP_CONSOLE_LOG_SIZE];
 
 static void rx_data_work_fn(struct k_work *work)
 {
-	k_event_post(&events, CONSOLE_EVENT_CLIENT_ALL);
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct console *c = CONTAINER_OF(dwork, struct console, rx_work);
+
+	k_event_post(&c->events, CONSOLE_EVENT_CLIENT_ALL);
 }
 
 static void uart_isr_cb(const struct device *dev, void *user_data)
@@ -92,7 +72,7 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 			if (RX_DELAY_TIME_MS)
 				k_work_schedule(&c->rx_work, K_MSEC(RX_DELAY_TIME_MS));
 			else
-				k_event_post(&events, CONSOLE_EVENT_CLIENT_ALL);
+				k_event_post(&c->events, CONSOLE_EVENT_CLIENT_ALL);
 		}
 
 		if (uart_irq_tx_ready(dev) > 0) {
@@ -110,7 +90,7 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 	}
 }
 
-static ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos)
+ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos)
 {
 	uint64_t pos = *ppos;
 	uint64_t start;
@@ -161,7 +141,7 @@ out:
  * forever: a UART whose TX interrupt never fires must not wedge the
  * bridge that writes to it.
  */
-static ssize_t console_write(struct console *c, const uint8_t *buf, size_t size)
+ssize_t console_write(struct console *c, const uint8_t *buf, size_t size)
 {
 	ssize_t ret = size;
 
@@ -191,15 +171,8 @@ static ssize_t console_write(struct console *c, const uint8_t *buf, size_t size)
 	return ret;
 }
 
-ssize_t host_console_read(uint8_t *buf, size_t size, uint64_t *ppos)
+int console_seek_end(struct console *c, uint64_t *ppos)
 {
-	struct console *c = &host_console;
-	return console_read(c, buf, size, ppos);
-}
-
-int host_console_seek_end(uint64_t *ppos)
-{
-	struct console *c = &host_console;
 	k_spinlock_key_t key;
 
 	if (!c->ready)
@@ -212,23 +185,9 @@ int host_console_seek_end(uint64_t *ppos)
 	return 0;
 }
 
-ssize_t host_console_write(const uint8_t *buf, size_t size)
-{
-	struct console *c = &host_console;
-
-	return console_write(c, buf, size);
-}
-
-bool host_console_available(void)
-{
-	struct console *c = &host_console;
-
-	return c->ready;
-}
-
 int console_logger_init(void)
 {
-	struct console *c = &host_console;
+	struct console *c = &consoles[0];
 	const struct uart_config cfg = {
 		.baudrate = c->baud,
 		.parity = UART_CFG_PARITY_NONE,
@@ -239,6 +198,9 @@ int console_logger_init(void)
 	int ret;
 
 	LOG_INF("Starting host console logger");
+
+	/* The websocket posts to it whether the console starts or not */
+	k_event_init(&c->events);
 
 	if (!device_is_ready(c->uart)) {
 		LOG_ERR("UART device not ready");

@@ -16,7 +16,9 @@ LOG_MODULE_REGISTER(console_bridge, LOG_LEVEL_INF);
 #include <string.h>
 
 #include "console_logger.h"
-#include "synch.h"
+
+/* The console this bridge serves */
+static struct console *const host = &consoles[0];
 
 #define CONSOLE_BRIDGE_PORT 22
 #define CONSOLE_BRIDGE_STACK_SIZE K_THREAD_STACK_SIZEOF(console_bridge_stack_area)
@@ -63,7 +65,7 @@ static void socket_send_thread(void *a, void *b, void *c)
 		k_mutex_lock(&client_lock, K_FOREVER);
 		if (active_client_fd == -1) {
 			k_mutex_unlock(&client_lock);
-			k_event_wait_safe(&events, CONSOLE_EVENT_CLIENT_TCP, false, K_FOREVER);
+			k_event_wait_safe(&host->events, CONSOLE_EVENT_CLIENT_TCP, false, K_FOREVER);
 			continue;
 		}
 
@@ -72,18 +74,18 @@ static void socket_send_thread(void *a, void *b, void *c)
 			 * Whereas websocket clients get all history, telnet
 			 * clients only send subsequent console output.
 			 */
-			host_console_seek_end(&pos);
+			console_seek_end(host, &pos);
 			new_client = false;
 		}
 
-		ret = host_console_read(buf, sizeof(buf), &pos);
+		ret = console_read(host, buf, sizeof(buf), &pos);
 		if (ret < 0) {
 			k_mutex_unlock(&client_lock);
 			continue;
 		}
 		if (ret == 0) {
 			k_mutex_unlock(&client_lock);
-			k_event_wait_safe(&events, CONSOLE_EVENT_CLIENT_TCP, false, K_FOREVER);
+			k_event_wait_safe(&host->events, CONSOLE_EVENT_CLIENT_TCP, false, K_FOREVER);
 			continue;
 		}
 
@@ -116,7 +118,7 @@ static void handle_client(int client_fd)
 	active_client_fd = client_fd;
 	new_client = true;
 	k_mutex_unlock(&client_lock);
-	k_event_post(&events, CONSOLE_EVENT_CLIENT_TCP);
+	k_event_post(&host->events, CONSOLE_EVENT_CLIENT_TCP);
 
 	uint8_t socket_buf[64];
 
@@ -134,7 +136,7 @@ static void handle_client(int client_fd)
 		}
 
 		/* XXX: error handling */
-		host_console_write(socket_buf, rc);
+		console_write(host, socket_buf, rc);
 	}
 
 	/*
@@ -209,7 +211,7 @@ static void console_bridge_daemon_thread(void *a, void *b, void *c)
 
 int console_bridge_init(void)
 {
-	if (!host_console_available())
+	if (!host->ready)
 		return -ENODEV;
 
 	LOG_INF("Starting console bridge daemon (host console UART -> TCP port %d)...", CONSOLE_BRIDGE_PORT);
