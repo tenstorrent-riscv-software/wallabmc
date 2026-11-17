@@ -217,8 +217,9 @@ websocket, ws or wss if ``CONFIG_APP_HTTPS`` (e.g.,
 next 23, and the websocket of a node is /console/ and its ``label`` in lower
 case. Redfish lists the consoles under
 ``/redfish/v1/Managers/bmc/SerialInterfaces``, each with the path of its
-websocket in ``Oem.WallaBMC.WebSocketUri``. The boards have one console,
-"Host". See [the bindings](dts/bindings/).
+websocket in ``Oem.WallaBMC.WebSocketUri``, and the web UI shows a terminal
+for each. The boards have one console, "Host". See
+[the bindings](dts/bindings/).
 
 ### HTTPS certificates
 

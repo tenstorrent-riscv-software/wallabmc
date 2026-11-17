@@ -26,12 +26,12 @@ properties:
     type: string
     required: true
     description: |
-      Name of the console as people read it, such as "Host", also in
-      log lines and thread names. As written it is the Id and Name of
-      the console's Redfish SerialInterface and ends its URL; in lower
-      case it ends the console's websocket path, /console/host. Keep to
-      letters, digits and dashes, and do not give two consoles of a
-      board labels that differ only in case.
+      Name of the console as people read it, such as "Host": the web UI
+      shows it, and log lines and thread names carry it. As written it
+      is the Id and Name of the console's Redfish SerialInterface and
+      ends its URL; in lower case it ends the console's websocket path,
+      /console/host. Keep to letters, digits and dashes, and do not give
+      two consoles of a board labels that differ only in case.
 
   uart:
     type: phandle
