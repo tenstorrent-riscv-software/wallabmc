@@ -512,12 +512,6 @@ int main(void)
 	 * generally gated by the boot_finished flag so it should not race with
 	 * auto poweron either.
 	 */
-	LOG_DBG("HTTP server init");
-	if (app_http_server_init() < 0) {
-		LOG_ERR("HTTP server init failed");
-		fail_status = true;
-	}
-
 	LOG_DBG("Console bridge init");
 	if (console_bridge_init() < 0) {
 		LOG_ERR("Console bridge init failed");
@@ -527,6 +521,17 @@ int main(void)
 	LOG_DBG("Console bridge WS init");
 	if (console_bridge_ws_init() < 0) {
 		LOG_ERR("Console bridge WS init failed");
+		fail_status = true;
+	}
+
+	/*
+	 * The HTTP server starts last: a console websocket is one of its
+	 * resources, and a client must not reach it before
+	 * console_bridge_ws_init() has set up the state behind it.
+	 */
+	LOG_DBG("HTTP server init");
+	if (app_http_server_init() < 0) {
+		LOG_ERR("HTTP server init failed");
 		fail_status = true;
 	}
 
