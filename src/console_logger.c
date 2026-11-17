@@ -220,13 +220,12 @@ int console_logger_init(void)
 			return -1;
 		}
 
-		ret = gpio_pin_configure_dt(&c->mux, GPIO_OUTPUT_INACTIVE);
+		ret = gpio_pin_configure_dt(&c->mux, GPIO_OUTPUT_ACTIVE);
 		if (ret < 0) {
 			LOG_ERR("Failed to configure host_console_uart_muxsel GPIO: %d", ret);
 			return ret;
 		}
 
-		gpio_pin_set_dt(&c->mux, 1);
 		LOG_INF("host_console_uart_muxsel GPIO set");
 	}
 
