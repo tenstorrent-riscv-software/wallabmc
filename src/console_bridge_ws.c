@@ -23,9 +23,6 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 #include "console_logger.h"
 #include "http.h"
 
-/* The console this bridge serves */
-static struct console *const host = &consoles[0];
-
 /*
  * Receive buffer size.
  * May not be much benefit to being larger than UART_TX_BUF_SIZE
@@ -38,36 +35,28 @@ static struct console *const host = &consoles[0];
  */
 #define WS_SEND_TIMEOUT_MS CONFIG_NET_SOCKET_MAX_SEND_WAIT
 
+/* One websocket endpoint per console, one client at a time */
 struct host_websocket {
+	struct console *c;
+	const struct net_socket_service_desc *svc;
 	/*
 	 * The client: its socket in fds[0].fd, or -1, and whether the
 	 * sender has yet to start on it. Whoever uses the socket or ends
-	 * the client holds ws_lock: the sender from its look at the client
-	 * to the end of its send, the socket service for a receive, the
-	 * HTTP server to put a new client in the place of the old. A
+	 * the client holds the lock: the sender from its look at the
+	 * client to the end of its send, the socket service for a receive,
+	 * the HTTP server to put a new client in the place of the old. A
 	 * descriptor is reused as soon as it is closed: this way none is
 	 * closed under a send, and nobody has an old client's.
 	 */
+	struct k_mutex lock;
         /** Array for sockets used by the websocket service. */
         struct zsock_pollfd fds[1];
 	bool new_client;
+	struct k_thread sender;
 };
 
 /*
- * Defined here, not initialised with the rest: the HTTP callback takes it
- * even when the console did not start and console_bridge_ws_init() left
- * early.
- */
-static K_MUTEX_DEFINE(ws_lock);
-
-static struct host_websocket host_websocket;
-
-static void ws_server_cb(struct net_socket_service_event *evt);
-
-NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(host_console_ws_server, ws_server_cb, 1);
-
-/*
- * Call with ws_lock held. websocket_unregister() closes the websocket,
+ * Call with ws->lock held. websocket_unregister() closes the websocket,
  * and Zephyr then sends its CLOSE frame with no time limit: the lock is
  * held for as long as a client that has stopped reading takes to go.
  */
@@ -75,13 +64,13 @@ static void ws_end_client_connection(struct host_websocket *ws)
 {
 	LOG_INF("Closing connection to #%d", ws->fds[0].fd);
 
-	(void)net_socket_service_unregister(&host_console_ws_server);
+	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
 
 	ws->fds[0].fd = -1;
 }
 
-/* Call with ws_lock held. Ends a client it cannot send to. */
+/* Call with ws->lock held. Ends a client it cannot send to. */
 static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, bool block)
 {
 	size_t copied = 0;
@@ -118,7 +107,7 @@ static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, 
 	return copied;
 }
 
-/* Call with ws_lock held, so do not block */
+/* Call with ws->lock held, so do not block */
 static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool block)
 {
 	ssize_t ret;
@@ -147,25 +136,20 @@ static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool b
 	return ret;
 }
 
-#define STACK_SIZE K_THREAD_STACK_SIZEOF(socket_send_thread_stack_area)
-#define PRIORITY   CONFIG_CONSOLE_BRIDGE_WS_PRIORITY
-
-static K_THREAD_STACK_DEFINE(socket_send_thread_stack_area, CONFIG_CONSOLE_BRIDGE_WS_STACK_SIZE);
-static struct k_thread socket_send_thread_data;
-
-static void socket_send_thread(void *a, void *b, void *c)
+static void socket_send_thread(void *a, void *unused1, void *unused2)
 {
-	struct host_websocket *ws = &host_websocket;
+	struct host_websocket *ws = a;
+	struct console *c = ws->c;
 	uint64_t pos = 0;
 	uint8_t buf[64];
 
 	while (1) {
 		ssize_t nr, ret;
 
-		k_mutex_lock(&ws_lock, K_FOREVER);
+		k_mutex_lock(&ws->lock, K_FOREVER);
 		if (ws->fds[0].fd == -1) {
-			k_mutex_unlock(&ws_lock);
-			k_event_wait_safe(&host->events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
+			k_mutex_unlock(&ws->lock);
+			k_event_wait_safe(&c->events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
 			continue;
 		}
 
@@ -174,20 +158,20 @@ static void socket_send_thread(void *a, void *b, void *c)
 			pos = 0;
 		}
 
-		ret = console_read(host, buf, sizeof(buf), &pos);
+		ret = console_read(c, buf, sizeof(buf), &pos);
 		if (ret < 0) {
-			k_mutex_unlock(&ws_lock);
+			k_mutex_unlock(&ws->lock);
 			continue;
 		}
 		if (ret == 0) {
-			k_mutex_unlock(&ws_lock);
-			k_event_wait_safe(&host->events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
+			k_mutex_unlock(&ws->lock);
+			k_event_wait_safe(&c->events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
 			continue;
 		}
 
 		nr = ret;
 		ret = ws_send(ws, buf, nr, true);
-		k_mutex_unlock(&ws_lock);
+		k_mutex_unlock(&ws->lock);
 		if (ret < nr) {
 			LOG_WRN("Socket send error: %d ret: %zd", errno, ret);
 		}
@@ -211,11 +195,11 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 				       ZSOCK_SO_ERROR, &sock_error, &optlen);
 		LOG_ERR("Websocket socket %d error (%d)", evt->event.fd, sock_error);
 
-		k_mutex_lock(&ws_lock, K_FOREVER);
+		k_mutex_lock(&ws->lock, K_FOREVER);
 		if (evt->event.fd == ws->fds[0].fd) {
 			ws_end_client_connection(ws);
 		}
-		k_mutex_unlock(&ws_lock);
+		k_mutex_unlock(&ws->lock);
 
 		return;
 	}
@@ -224,15 +208,15 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		return;
 	}
 
-	k_mutex_lock(&ws_lock, K_FOREVER);
+	k_mutex_lock(&ws->lock, K_FOREVER);
 	if (evt->event.fd == ws->fds[0].fd) {
 		ret = ws_recv(ws, ws_recv_buf, sizeof(ws_recv_buf), false);
 	}
-	k_mutex_unlock(&ws_lock);
+	k_mutex_unlock(&ws->lock);
 
 	/* Not under the lock: the write waits for the UART */
 	if (ret > 0)
-		console_write(host, ws_recv_buf, ret);
+		console_write(ws->c, ws_recv_buf, ret);
 }
 
 static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
@@ -249,10 +233,15 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	if (ret < 0)
 		return ret;
 
-	k_mutex_lock(&ws_lock, K_FOREVER);
+	if (!ctx->c->ready) {
+		LOG_ERR("Host console not running");
+		return -ENODEV;
+	}
+
+	k_mutex_lock(&ctx->lock, K_FOREVER);
 
 	if (ctx->fds[0].fd >= 0) {
-		/* There is already a websocket connection to this shell,
+		/* There is already a websocket connection to this console,
 		 * kick the previous connection out.
 		 */
 		ws_end_client_connection(ctx);
@@ -262,17 +251,17 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	ctx->fds[0].events = ZSOCK_POLLIN;
 	ctx->new_client = true;
 
-	ret = net_socket_service_register(&host_console_ws_server, ctx->fds,
+	ret = net_socket_service_register(ctx->svc, ctx->fds,
 					  ARRAY_SIZE(ctx->fds), ctx);
 	if (ret < 0) {
 		LOG_ERR("Failed to register socket service, %d", ret);
 		goto error;
 	}
 
-	k_mutex_unlock(&ws_lock);
+	k_mutex_unlock(&ctx->lock);
 
 	LOG_INF("%s connected client", __func__);
-	k_event_post(&host->events, CONSOLE_EVENT_CLIENT_WS);
+	k_event_post(&ctx->c->events, CONSOLE_EVENT_CLIENT_WS);
 
 	return 0;
 
@@ -281,7 +270,7 @@ error:
 		(void)zsock_close(ctx->fds[0].fd);
 		ctx->fds[0].fd = -1;
 	}
-	k_mutex_unlock(&ws_lock);
+	k_mutex_unlock(&ctx->lock);
 
 	return ret;
 }
@@ -292,40 +281,66 @@ error:
  * ws packets fail? Would need to test a bulk send from the client
  * end (paste into terminal or use wscat perhaps).
  */
-static uint8_t ws_recv_buf_console_service[256];
+#define WS_UPGRADE_BUF_SIZE 256
 
-struct http_resource_detail_websocket ws_res_detail_console_service = {
-	.common = {
-		.type = HTTP_RESOURCE_TYPE_WEBSOCKET,
+/*
+ * The socket service and the HTTP resource need a static definition per
+ * console; the id makes the names unique.
+ */
+#define WS_ID(what, id) UTIL_CAT(console_ws_##what##_, id)
 
-		/* We need HTTP/1.1 GET method for upgrading */
-		.bitmask_of_supported_http_methods = BIT(HTTP_GET),
-	},
-	.cb = console_ws_http_cb,
-	.data_buffer = ws_recv_buf_console_service,
-	.data_buffer_len = sizeof(ws_recv_buf_console_service),
-	.user_data = &host_websocket,
+#define CONSOLE_WS_DEFINE(id, path_)						\
+	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, 1);	\
+	static struct host_websocket WS_ID(ctx, id) = {				\
+		.svc = &WS_ID(svc, id),						\
+		.fds = { { .fd = -1 } },					\
+	};									\
+	static uint8_t WS_ID(buf, id)[WS_UPGRADE_BUF_SIZE];			\
+	static struct http_resource_detail_websocket WS_ID(detail, id) = {	\
+		.common = {							\
+			.type = HTTP_RESOURCE_TYPE_WEBSOCKET,			\
+										\
+			/* We need HTTP/1.1 GET method for upgrading */		\
+			.bitmask_of_supported_http_methods = BIT(HTTP_GET),	\
+		},								\
+		.cb = console_ws_http_cb,					\
+		.data_buffer = WS_ID(buf, id),					\
+		.data_buffer_len = sizeof(WS_ID(buf, id)),			\
+		.user_data = &WS_ID(ctx, id),					\
+	};									\
+	ALL_HTTP_RESOURCE_DEFINE(WS_ID(res, id), path_, &WS_ID(detail, id))
+
+CONSOLE_WS_DEFINE(0, "/console/host");
+
+/* In the order of consoles[] */
+static struct host_websocket *const wss[NCONSOLE] = {
+	&WS_ID(ctx, 0),
 };
-ALL_HTTP_RESOURCE_DEFINE(host_console_ws, "/console/host",
-			 &ws_res_detail_console_service);
+
+static K_THREAD_STACK_ARRAY_DEFINE(ws_stacks, NCONSOLE, CONFIG_CONSOLE_BRIDGE_WS_STACK_SIZE);
 
 int console_bridge_ws_init(void)
 {
-	if (!host->ready)
-		return -ENODEV;
+	int i;
 
-	LOG_INF("Starting host console websocket");
+	for (i = 0; i < NCONSOLE; i++) {
+		struct host_websocket *ws = wss[i];
 
-	memset(&host_websocket, 0, sizeof(host_websocket));
-	host_websocket.fds[0].fd = -1;
+		ws->c = &consoles[i];
+		k_mutex_init(&ws->lock);
+		if (!ws->c->ready)
+			continue;
 
-	k_thread_create(&socket_send_thread_data, socket_send_thread_stack_area,
-			STACK_SIZE,
-			socket_send_thread,
-			NULL, NULL, NULL,
-			CONFIG_CONSOLE_BRIDGE_WS_PRIORITY, 0, K_NO_WAIT);
+		LOG_INF("Starting host console websocket");
 
-	k_thread_name_set(&socket_send_thread_data, "websocket_send");
+		k_thread_create(&ws->sender, ws_stacks[i],
+				K_THREAD_STACK_SIZEOF(ws_stacks[i]),
+				socket_send_thread,
+				ws, NULL, NULL,
+				CONFIG_CONSOLE_BRIDGE_WS_PRIORITY, 0, K_NO_WAIT);
+
+		k_thread_name_set(&ws->sender, "websocket_send");
+	}
 
 	return 0;
 }
