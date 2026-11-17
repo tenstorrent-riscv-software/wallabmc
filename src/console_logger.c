@@ -153,8 +153,23 @@ out:
 	return copied ? copied : ret;
 }
 
+static const struct uart_config uart_cfg = {
+	.baudrate = 115200,
+	.parity = UART_CFG_PARITY_NONE,
+	.stop_bits = UART_CFG_STOP_BITS_1,
+	.data_bits = UART_CFG_DATA_BITS_8,
+	.flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
+};
+
+/*
+ * Blocks until the ISR has pushed the whole buffer to the FIFO, but not
+ * forever: a UART whose TX interrupt never fires must not wedge the
+ * bridge that writes to it.
+ */
 static ssize_t console_log_write(struct console_log *log, const uint8_t *buf, size_t size)
 {
+	ssize_t ret = size;
+
 	if (!host_console_available())
 		return -ENODEV;
 
@@ -166,14 +181,19 @@ static ssize_t console_log_write(struct console_log *log, const uint8_t *buf, si
 	k_sem_reset(&log->tx_done);
 
 	uart_irq_tx_enable(log->uart);
-	k_sem_take(&log->tx_done, K_FOREVER);
+	if (k_sem_take(&log->tx_done, K_MSEC(200 + size * 10 * 1000 / uart_cfg.baudrate)) < 0) {
+		uart_irq_tx_disable(log->uart);
+		LOG_WRN("TX timed out after %u of %u bytes",
+			(unsigned int)log->tx_pos, (unsigned int)size);
+		ret = -ETIMEDOUT;
+	}
 
 	log->tx_buf = NULL;
 	log->tx_len = 0;
 	log->tx_pos = 0;
 
 	k_mutex_unlock(&log->tx_mutex);
-	return size;
+	return ret;
 }
 
 ssize_t host_console_read(uint8_t *buf, size_t size, uint64_t *ppos)
@@ -203,14 +223,6 @@ ssize_t host_console_write(const uint8_t *buf, size_t size)
 
 	return console_log_write(log, buf, size);
 }
-
-static const struct uart_config uart_cfg = {
-	.baudrate = 115200,
-	.parity = UART_CFG_PARITY_NONE,
-	.stop_bits = UART_CFG_STOP_BITS_1,
-	.data_bits = UART_CFG_DATA_BITS_8,
-	.flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
-};
 
 bool host_console_available(void)
 {
