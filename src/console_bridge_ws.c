@@ -30,11 +30,33 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
  */
 #define WS_RX_BUF_SIZE 32
 
+/*
+ * How long a send to a client may take: as long as a send() on the raw TCP
+ * port waits. The sender holds the console's lock meanwhile.
+ */
+#define WS_SEND_TIMEOUT_MS CONFIG_NET_SOCKET_MAX_SEND_WAIT
+
 struct host_websocket {
+	/*
+	 * The client: its socket in fds[0].fd, or -1, and whether the
+	 * sender has yet to start on it. Whoever uses the socket or ends
+	 * the client holds ws_lock: the sender from its look at the client
+	 * to the end of its send, the socket service for a receive, the
+	 * HTTP server to put a new client in the place of the old. A
+	 * descriptor is reused as soon as it is closed: this way none is
+	 * closed under a send, and nobody has an old client's.
+	 */
         /** Array for sockets used by the websocket service. */
         struct zsock_pollfd fds[1];
 	bool new_client;
 };
+
+/*
+ * Defined here, not initialised with the rest: the HTTP callback takes it
+ * even when the console did not start and console_bridge_ws_init() left
+ * early.
+ */
+static K_MUTEX_DEFINE(ws_lock);
 
 static struct host_websocket host_websocket;
 
@@ -42,6 +64,11 @@ static void ws_server_cb(struct net_socket_service_event *evt);
 
 NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(host_console_ws_server, ws_server_cb, 1);
 
+/*
+ * Call with ws_lock held. websocket_unregister() closes the websocket,
+ * and Zephyr then sends its CLOSE frame with no time limit: the lock is
+ * held for as long as a client that has stopped reading takes to go.
+ */
 static void ws_end_client_connection(struct host_websocket *ws)
 {
 	LOG_INF("Closing connection to #%d", ws->fds[0].fd);
@@ -52,6 +79,7 @@ static void ws_end_client_connection(struct host_websocket *ws)
 	ws->fds[0].fd = -1;
 }
 
+/* Call with ws_lock held. Ends a client it cannot send to. */
 static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, bool block)
 {
 	size_t copied = 0;
@@ -68,7 +96,8 @@ static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, 
 		 * closed.
 		 */
 		ret = websocket_send_msg(ws->fds[0].fd, (uint8_t *)buf + copied, size - copied,
-					 WEBSOCKET_OPCODE_DATA_BINARY, false, true, block ? SYS_FOREVER_MS : 0);
+					 WEBSOCKET_OPCODE_DATA_BINARY, false, true,
+					 block ? WS_SEND_TIMEOUT_MS : 0);
 		if (ret < 0) {
 			if (errno == EAGAIN && !block)
 				return copied;
@@ -87,6 +116,7 @@ static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, 
 	return copied;
 }
 
+/* Call with ws_lock held, so do not block */
 static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool block)
 {
 	ssize_t ret;
@@ -129,9 +159,10 @@ static void socket_send_thread(void *a, void *b, void *c)
 
 	while (1) {
 		ssize_t nr, ret;
-		size_t copied;
 
+		k_mutex_lock(&ws_lock, K_FOREVER);
 		if (ws->fds[0].fd == -1) {
+			k_mutex_unlock(&ws_lock);
 			k_event_wait_safe(&events, EVENT_WEBSOCKET_CLIENT, false, K_FOREVER);
 			continue;
 		}
@@ -142,9 +173,12 @@ static void socket_send_thread(void *a, void *b, void *c)
 		}
 
 		ret = host_console_read(buf, sizeof(buf), &pos);
-		if (ret < 0)
+		if (ret < 0) {
+			k_mutex_unlock(&ws_lock);
 			continue;
+		}
 		if (ret == 0) {
+			k_mutex_unlock(&ws_lock);
 			k_event_wait_safe(&events,
 					EVENT_WEBSOCKET_CLIENT |
 					EVENT_CONSOLE_LOG_DATA,
@@ -153,23 +187,10 @@ static void socket_send_thread(void *a, void *b, void *c)
 		}
 
 		nr = ret;
-		copied = 0;
-again:
-		if (ws->fds[0].fd == -1)
-			continue;
-
-		ret = ws_send(ws, buf + copied, nr - copied, true);
-		if (ret < 0) {
+		ret = ws_send(ws, buf, nr, true);
+		k_mutex_unlock(&ws_lock);
+		if (ret < nr) {
 			LOG_WRN("Socket send error: %d ret: %zd", errno, ret);
-			ws_end_client_connection(ws);
-			continue;
-		}
-
-		copied += ret;
-		if (copied < nr) {
-			LOG_WRN("Socket send short: %d ret: %zd", errno, ret);
-			k_msleep(50);
-			goto again;
 		}
 	}
 }
@@ -180,6 +201,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 {
 	net_socklen_t optlen = sizeof(int);
 	struct host_websocket *ws;
+	ssize_t ret = 0;
 	int sock_error;
 
 	ws = (struct host_websocket *)evt->user_data;
@@ -190,9 +212,11 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 				       ZSOCK_SO_ERROR, &sock_error, &optlen);
 		LOG_ERR("Websocket socket %d error (%d)", evt->event.fd, sock_error);
 
+		k_mutex_lock(&ws_lock, K_FOREVER);
 		if (evt->event.fd == ws->fds[0].fd) {
-			return ws_end_client_connection(ws);
+			ws_end_client_connection(ws);
 		}
+		k_mutex_unlock(&ws_lock);
 
 		return;
 	}
@@ -201,15 +225,15 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		return;
 	}
 
+	k_mutex_lock(&ws_lock, K_FOREVER);
 	if (evt->event.fd == ws->fds[0].fd) {
-		ssize_t ret;
-
 		ret = ws_recv(ws, ws_recv_buf, sizeof(ws_recv_buf), false);
-		if (ret <= 0)
-			return;
-
-		ret = host_console_write(ws_recv_buf, ret);
 	}
+	k_mutex_unlock(&ws_lock);
+
+	/* Not under the lock: the write waits for the UART */
+	if (ret > 0)
+		host_console_write(ws_recv_buf, ret);
 }
 
 static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
@@ -225,6 +249,8 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	ret = ws_validate_auth(ws_socket, request_ctx, user_data);
 	if (ret < 0)
 		return ret;
+
+	k_mutex_lock(&ws_lock, K_FOREVER);
 
 	if (ctx->fds[0].fd >= 0) {
 		/* There is already a websocket connection to this shell,
@@ -244,6 +270,8 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		goto error;
 	}
 
+	k_mutex_unlock(&ws_lock);
+
 	LOG_INF("%s connected client", __func__);
 	k_event_post(&events, EVENT_WEBSOCKET_CLIENT);
 
@@ -254,6 +282,7 @@ error:
 		(void)zsock_close(ctx->fds[0].fd);
 		ctx->fds[0].fd = -1;
 	}
+	k_mutex_unlock(&ws_lock);
 
 	return ret;
 }
