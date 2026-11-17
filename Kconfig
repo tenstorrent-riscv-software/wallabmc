@@ -14,6 +14,9 @@ osource "$(KCONFIG_BINARY_DIR)/Kconfig.dts"
 # JTAG chains: the wallabmc,jtag-gpio nodes of the devicetree
 N_JTAGS := $(dt_compat_enabled_num,$(DT_COMPAT_WALLABMC_JTAG_GPIO))
 
+# Host consoles: the wallabmc,console-uart nodes of the devicetree
+N_CONSOLES := $(dt_compat_enabled_num,$(DT_COMPAT_WALLABMC_CONSOLE_UART))
+
 # This UUID should not be changed, it is a namespace from which
 # to generate other UUIDs for WallaBMC.
 config WALLABMC_UUID_NS
@@ -466,33 +469,37 @@ config NET_SOCKETS_SERVICE_STACK_SIZE
 	default 3072 if APP_CRYPTO
 	default 1536
 
-# Each JTAG chain has a TCP listener and one client at a time
+# Each JTAG chain has a TCP listener and one client at a time. Each host
+# console has the same for its raw TCP port, and the connection of its
+# websocket client
 config NET_MAX_CONTEXTS
 	int
 	depends on HTTP_SERVER
-	default $(add, 10, $(mul, 2, $(N_JTAGS)))
+	default $(add, 7, $(mul, 2, $(N_JTAGS)), $(mul, 3, $(N_CONSOLES)))
 
 config NET_MAX_CONN
 	int
 	depends on HTTP_SERVER
-	default $(add, 14, $(mul, 2, $(N_JTAGS)))
+	default $(add, 11, $(mul, 2, $(N_JTAGS)), $(mul, 3, $(N_CONSOLES)))
 
 config ZVFS_EVENTFD_MAX
 	int
 	depends on HTTP_SERVER
 	default 4
 
+# The socket service thread polls one entry for the websocket of each host
+# console, two for the shell's, one for the DNS resolver and its own eventfd
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER
-	default 8
+	default $(max, 8, $(add, 4, $(N_CONSOLES)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
-# The host console needs one too, and one has to stay free: a new client
+# Each host console needs one too, and one has to stay free: a new client
 # gets its websocket before it can take the place of an old one.
 config WEBSOCKET_MAX_CONTEXTS
 	int
-	default 4 if APP_WEB_TERMINAL_HOST_SERIAL
+	default $(add, 3, $(N_CONSOLES)) if APP_WEB_TERMINAL_HOST_SERIAL
 
 config PERSISTENT_STORAGE
 	bool "Persistent storage for config"
