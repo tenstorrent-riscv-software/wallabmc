@@ -31,7 +31,7 @@ struct console consoles[NCONSOLE] = {
 	},
 };
 
-static uint8_t log_buffer[CONFIG_APP_CONSOLE_LOG_SIZE];
+static uint8_t log_buffers[NCONSOLE][CONFIG_APP_CONSOLE_LOG_SIZE];
 
 /* Delay notifying console readers of new data to coalesce data */
 #define RX_DELAY_TIME_MS 5
@@ -185,68 +185,71 @@ int console_seek_end(struct console *c, uint64_t *ppos)
 	return 0;
 }
 
+/* A console that fails to start is logged and skipped; the others carry on */
 int console_logger_init(void)
 {
-	struct console *c = &consoles[0];
-	const struct uart_config cfg = {
-		.baudrate = c->baud,
-		.parity = UART_CFG_PARITY_NONE,
-		.stop_bits = UART_CFG_STOP_BITS_1,
-		.data_bits = UART_CFG_DATA_BITS_8,
-		.flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
-	};
-	int ret;
+	int i;
 
 	LOG_INF("Starting host console logger");
 
-	/* The websocket posts to it whether the console starts or not */
-	k_event_init(&c->events);
+	for (i = 0; i < NCONSOLE; i++) {
+		struct console *c = &consoles[i];
+		const struct uart_config cfg = {
+			.baudrate = c->baud,
+			.parity = UART_CFG_PARITY_NONE,
+			.stop_bits = UART_CFG_STOP_BITS_1,
+			.data_bits = UART_CFG_DATA_BITS_8,
+			.flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
+		};
+		int ret;
 
-	if (!device_is_ready(c->uart)) {
-		LOG_ERR("UART device not ready");
-		return -1;
-	}
+		c->size = CONFIG_APP_CONSOLE_LOG_SIZE;
+		k_mutex_init(&c->tx_mutex);
+		k_sem_init(&c->tx_done, 0, 1);
+		k_event_init(&c->events);
+		k_work_init_delayable(&c->rx_work, rx_data_work_fn);
+		c->buf = log_buffers[i];
 
-	c->size = sizeof(log_buffer);
-	k_mutex_init(&c->tx_mutex);
-	k_sem_init(&c->tx_done, 0, 1);
-	k_work_init_delayable(&c->rx_work, rx_data_work_fn);
-	c->buf = log_buffer;
-
-	if (c->mux.port) {
-		/* Initialize host_console_uart_muxsel GPIO */
-		if (!gpio_is_ready_dt(&c->mux)) {
-			LOG_ERR("host_console_uart_muxsel GPIO device not ready");
-			return -1;
+		if (!device_is_ready(c->uart)) {
+			LOG_ERR("UART device not ready");
+			continue;
 		}
 
-		ret = gpio_pin_configure_dt(&c->mux, GPIO_OUTPUT_ACTIVE);
+		if (c->mux.port) {
+			/* Initialize host_console_uart_muxsel GPIO */
+			if (!gpio_is_ready_dt(&c->mux)) {
+				LOG_ERR("host_console_uart_muxsel GPIO device not ready");
+				continue;
+			}
+
+			ret = gpio_pin_configure_dt(&c->mux, GPIO_OUTPUT_ACTIVE);
+			if (ret < 0) {
+				LOG_ERR("Failed to configure host_console_uart_muxsel GPIO: %d", ret);
+				continue;
+			}
+
+			LOG_INF("host_console_uart_muxsel GPIO set");
+		}
+
+		/* A driver without runtime configuration already runs at the devicetree's speed */
+		ret = uart_configure(c->uart, &cfg);
+		if (ret < 0 && ret != -ENOSYS && ret != -ENOTSUP) {
+			LOG_ERR("UART configure failed: %d", ret);
+			continue;
+		}
+
+		ret = uart_irq_callback_user_data_set(c->uart, uart_isr_cb, c);
 		if (ret < 0) {
-			LOG_ERR("Failed to configure host_console_uart_muxsel GPIO: %d", ret);
-			return ret;
+			LOG_ERR("Failed to set UART IRQ callback: %d", ret);
+			continue;
 		}
 
-		LOG_INF("host_console_uart_muxsel GPIO set");
+		uart_irq_rx_enable(c->uart);
+
+		c->ready = true;
+
+		LOG_INF("UART IRQ configured for console logger");
 	}
-
-	/* A driver without runtime configuration already runs at the devicetree's speed */
-	ret = uart_configure(c->uart, &cfg);
-	if (ret < 0 && ret != -ENOSYS && ret != -ENOTSUP) {
-		LOG_ERR("UART configure failed: %d", ret);
-		return -1;
-	}
-
-	ret = uart_irq_callback_user_data_set(c->uart, uart_isr_cb, c);
-	if (ret < 0) {
-		LOG_ERR("Failed to set UART IRQ callback: %d", ret);
-		return ret;
-	}
-
-	uart_irq_rx_enable(c->uart);
-
-	c->ready = true;
-
-	LOG_INF("UART IRQ configured for console logger");
 
 	return 0;
 }
