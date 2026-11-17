@@ -17,7 +17,7 @@ WallaBMC is designed for embedded systems requiring BMC capabilities without the
 * **BMC Console**: Management console accessible via serial or web interface
 * **Persistent Configuration**: Settings stored across reboots
 * **Host Power Control**: Power on/off management for host systems
-* **Host Console**: Serial console access
+* **Host Consoles**: Serial console access
 
 ### Hardware Support
 
@@ -208,7 +208,7 @@ console, so by default the shell is available over the network. Build with
 ``CONFIG_APP_WEB_TERMINAL_BMC_SHELL=n`` to keep it off the network. See
 [Where the shell is available](docs/https-certificates.md#where-the-shell-is-available).
 
-### Host serial console
+### Host serial consoles
 
 Each ``wallabmc,console-uart`` devicetree node is a host UART the BMC logs
 into a ring buffer and serves raw on a TCP port (``nc <bmc> 22``) and on a
@@ -218,7 +218,9 @@ next 23, and the websocket of a node is /console/ and its ``label`` in lower
 case. Redfish lists the consoles under
 ``/redfish/v1/Managers/bmc/SerialInterfaces``, each with the path of its
 websocket in ``Oem.WallaBMC.WebSocketUri``, and the web UI shows a terminal
-for each. The boards have one console, "Host". See
+for each. Boards with one console have "Host", on port 22 and
+/console/host; the Atlantis boards add "RCPU", on port 23 and
+/console/rcpu. See
 [the bindings](dts/bindings/).
 
 ### HTTPS certificates

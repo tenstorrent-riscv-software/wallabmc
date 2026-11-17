@@ -10,7 +10,9 @@ layout on the Nucleo hardware.
 
 It is still a Nucleo: the pins, console, Ethernet PHY, LEDs and button are
 those of the Nucleo, and there are no Atlantis GPIOs, sensors or EEPROM.
-See [nucleo_f7.md](nucleo_f7.md) for the consoles.
+See [nucleo_f7.md](nucleo_f7.md) for the consoles. The variant has a second
+host console, as Atlantis has: "RCPU" on USART2 (PD5 TX, PD6 RX), on TCP
+port 23 and at `/console/rcpu`.
 
 ### Building
 ```
@@ -66,7 +68,7 @@ this variant does not cover them:
 - F767 peripherals that Zephyr has no devicetree node for (CAN3 for example)
   are still in the silicon. Nothing in the build can enable them.
 - Board wiring: console on USART3 (Atlantis UART8), host console on USART6
-  (Atlantis USART2), RMII LAN8742 PHY (Atlantis MII DP83826E), HSE from the
+  (Atlantis USART3), RMII LAN8742 PHY (Atlantis MII DP83826E), HSE from the
   ST-Link in bypass mode (Atlantis has a crystal).
 
 The clock tree (216 MHz), RTC on LSI, ADC and the WallaBMC Kconfig options
