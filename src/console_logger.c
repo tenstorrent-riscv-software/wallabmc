@@ -18,18 +18,16 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 #include "console_logger.h"
 
 #define UART_NODE DT_ALIAS(host_console_uart)
-static const struct device *uart_dev = DEVICE_DT_GET(UART_NODE);
 
 BUILD_ASSERT(DT_NODE_EXISTS(UART_NODE), "host-console-uart node missing");
 
 /* UART mux select GPIO from device tree */
 #define UARTMUXSEL_NODE DT_ALIAS(host_console_uart_muxsel)
-#if DT_NODE_EXISTS(UARTMUXSEL_NODE)
-static const struct gpio_dt_spec host_console_uart_muxsel_gpio = GPIO_DT_SPEC_GET(UARTMUXSEL_NODE, gpios);
-#endif
 
 struct console {
 	const struct device *uart;
+	uint32_t baud;
+	struct gpio_dt_spec mux;	/* .port NULL without a mux select */
 	bool ready;
 	uint64_t received;
 	int size;
@@ -45,9 +43,16 @@ struct console {
 	size_t tx_pos;
 
 	uint8_t *buf;
+
+	struct k_work_delayable rx_work;
 };
 
-static struct console host_console;
+static struct console host_console = {
+	.uart = DEVICE_DT_GET(UART_NODE),
+	.baud = 115200,
+	.mux = COND_CODE_1(DT_NODE_EXISTS(UARTMUXSEL_NODE),
+			   (GPIO_DT_SPEC_GET(UARTMUXSEL_NODE, gpios)), ({ 0 })),
+};
 
 static uint8_t log_buffer[CONFIG_APP_CONSOLE_LOG_SIZE];
 
@@ -58,8 +63,6 @@ static void rx_data_work_fn(struct k_work *work)
 {
 	k_event_post(&events, CONSOLE_EVENT_CLIENT_ALL);
 }
-
-static K_WORK_DELAYABLE_DEFINE(rx_data_work, rx_data_work_fn);
 
 static void uart_isr_cb(const struct device *dev, void *user_data)
 {
@@ -87,7 +90,7 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 					break;
 			}
 			if (RX_DELAY_TIME_MS)
-				k_work_schedule(&rx_data_work, K_MSEC(RX_DELAY_TIME_MS));
+				k_work_schedule(&c->rx_work, K_MSEC(RX_DELAY_TIME_MS));
 			else
 				k_event_post(&events, CONSOLE_EVENT_CLIENT_ALL);
 		}
@@ -116,7 +119,7 @@ static ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64
 	ssize_t ret = 0;
 	size_t copied = 0;
 
-	if (!host_console_available())
+	if (!c->ready)
 		return -ENODEV;
 
 	key = k_spin_lock(&c->rx_lock);
@@ -153,14 +156,6 @@ out:
 	return copied ? copied : ret;
 }
 
-static const struct uart_config uart_cfg = {
-	.baudrate = 115200,
-	.parity = UART_CFG_PARITY_NONE,
-	.stop_bits = UART_CFG_STOP_BITS_1,
-	.data_bits = UART_CFG_DATA_BITS_8,
-	.flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
-};
-
 /*
  * Blocks until the ISR has pushed the whole buffer to the FIFO, but not
  * forever: a UART whose TX interrupt never fires must not wedge the
@@ -170,7 +165,7 @@ static ssize_t console_write(struct console *c, const uint8_t *buf, size_t size)
 {
 	ssize_t ret = size;
 
-	if (!host_console_available())
+	if (!c->ready)
 		return -ENODEV;
 
 	k_mutex_lock(&c->tx_mutex, K_FOREVER);
@@ -181,7 +176,7 @@ static ssize_t console_write(struct console *c, const uint8_t *buf, size_t size)
 	k_sem_reset(&c->tx_done);
 
 	uart_irq_tx_enable(c->uart);
-	if (k_sem_take(&c->tx_done, K_MSEC(200 + size * 10 * 1000 / uart_cfg.baudrate)) < 0) {
+	if (k_sem_take(&c->tx_done, K_MSEC(200 + size * 10 * 1000 / c->baud)) < 0) {
 		uart_irq_tx_disable(c->uart);
 		LOG_WRN("TX timed out after %u of %u bytes",
 			(unsigned int)c->tx_pos, (unsigned int)size);
@@ -207,7 +202,7 @@ int host_console_seek_end(uint64_t *ppos)
 	struct console *c = &host_console;
 	k_spinlock_key_t key;
 
-	if (!host_console_available())
+	if (!c->ready)
 		return -ENODEV;
 
 	key = k_spin_lock(&c->rx_lock);
@@ -234,52 +229,59 @@ bool host_console_available(void)
 int console_logger_init(void)
 {
 	struct console *c = &host_console;
+	const struct uart_config cfg = {
+		.baudrate = c->baud,
+		.parity = UART_CFG_PARITY_NONE,
+		.stop_bits = UART_CFG_STOP_BITS_1,
+		.data_bits = UART_CFG_DATA_BITS_8,
+		.flow_ctrl = UART_CFG_FLOW_CTRL_NONE,
+	};
 	int ret;
 
 	LOG_INF("Starting host console logger");
 
-	if (!device_is_ready(uart_dev)) {
+	if (!device_is_ready(c->uart)) {
 		LOG_ERR("UART device not ready");
 		return -1;
 	}
 
-	c->uart = uart_dev;
 	c->size = sizeof(log_buffer);
 	k_mutex_init(&c->tx_mutex);
 	k_sem_init(&c->tx_done, 0, 1);
+	k_work_init_delayable(&c->rx_work, rx_data_work_fn);
 	c->buf = log_buffer;
 
-#if DT_NODE_EXISTS(UARTMUXSEL_NODE)
-	/* Initialize host_console_uart_muxsel GPIO */
-	if (!gpio_is_ready_dt(&host_console_uart_muxsel_gpio)) {
-		LOG_ERR("host_console_uart_muxsel GPIO device not ready");
-		return -1;
-	}
+	if (c->mux.port) {
+		/* Initialize host_console_uart_muxsel GPIO */
+		if (!gpio_is_ready_dt(&c->mux)) {
+			LOG_ERR("host_console_uart_muxsel GPIO device not ready");
+			return -1;
+		}
 
-	ret = gpio_pin_configure_dt(&host_console_uart_muxsel_gpio, GPIO_OUTPUT_INACTIVE);
-	if (ret < 0) {
-		LOG_ERR("Failed to configure host_console_uart_muxsel GPIO: %d", ret);
-		return ret;
-	}
+		ret = gpio_pin_configure_dt(&c->mux, GPIO_OUTPUT_INACTIVE);
+		if (ret < 0) {
+			LOG_ERR("Failed to configure host_console_uart_muxsel GPIO: %d", ret);
+			return ret;
+		}
 
-	gpio_pin_set_dt(&host_console_uart_muxsel_gpio, 1);
-	LOG_INF("host_console_uart_muxsel GPIO set");
-#endif
+		gpio_pin_set_dt(&c->mux, 1);
+		LOG_INF("host_console_uart_muxsel GPIO set");
+	}
 
 	/* A driver without runtime configuration already runs at the devicetree's speed */
-	ret = uart_configure(uart_dev, &uart_cfg);
+	ret = uart_configure(c->uart, &cfg);
 	if (ret < 0 && ret != -ENOSYS && ret != -ENOTSUP) {
 		LOG_ERR("UART configure failed: %d", ret);
 		return -1;
 	}
 
-	ret = uart_irq_callback_user_data_set(uart_dev, uart_isr_cb, c);
+	ret = uart_irq_callback_user_data_set(c->uart, uart_isr_cb, c);
 	if (ret < 0) {
 		LOG_ERR("Failed to set UART IRQ callback: %d", ret);
 		return ret;
 	}
 
-	uart_irq_rx_enable(uart_dev);
+	uart_irq_rx_enable(c->uart);
 
 	c->ready = true;
 
