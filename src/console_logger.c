@@ -28,9 +28,9 @@ BUILD_ASSERT(DT_NODE_EXISTS(UART_NODE), "host-console-uart node missing");
 static const struct gpio_dt_spec host_console_uart_muxsel_gpio = GPIO_DT_SPEC_GET(UARTMUXSEL_NODE, gpios);
 #endif
 
-struct console_log {
+struct console {
 	const struct device *uart;
-	bool enabled;
+	bool ready;
 	uint64_t received;
 	int size;
 	struct k_spinlock rx_lock;
@@ -44,10 +44,10 @@ struct console_log {
 	size_t tx_len;
 	size_t tx_pos;
 
-	uint8_t *log_buffer;
+	uint8_t *buf;
 };
 
-static struct console_log host_console_log;
+static struct console host_console;
 
 static uint8_t log_buffer[CONFIG_APP_CONSOLE_LOG_SIZE];
 
@@ -63,7 +63,7 @@ static K_WORK_DELAYABLE_DEFINE(rx_data_work, rx_data_work_fn);
 
 static void uart_isr_cb(const struct device *dev, void *user_data)
 {
-	struct console_log *log = user_data;
+	struct console *c = user_data;
 
 	for(;;) {
 		uart_irq_update(dev);
@@ -76,13 +76,13 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 			 * uart_irq_rx_ready() returns true.
 			 */
 			for (;;) {
-				k_spinlock_key_t key = k_spin_lock(&log->rx_lock);
-				size_t off = log->received % log->size;
-				size_t size = log->size - off;
-				int nr = uart_fifo_read(dev, log->log_buffer + off, size);
+				k_spinlock_key_t key = k_spin_lock(&c->rx_lock);
+				size_t off = c->received % c->size;
+				size_t size = c->size - off;
+				int nr = uart_fifo_read(dev, c->buf + off, size);
 				if (nr > 0)
-					log->received += (size_t)nr;
-				k_spin_unlock(&log->rx_lock, key);
+					c->received += (size_t)nr;
+				k_spin_unlock(&c->rx_lock, key);
 				if (nr < 0 || (size_t)nr < size) /* short/zero reads and -ve errors */
 					break;
 			}
@@ -93,21 +93,21 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 		}
 
 		if (uart_irq_tx_ready(dev) > 0) {
-			if (log->tx_pos < log->tx_len) {
-				int nr = uart_fifo_fill(dev, log->tx_buf + log->tx_pos,
-							log->tx_len - log->tx_pos);
+			if (c->tx_pos < c->tx_len) {
+				int nr = uart_fifo_fill(dev, c->tx_buf + c->tx_pos,
+							c->tx_len - c->tx_pos);
 				if (nr > 0)
-					log->tx_pos += nr;
+					c->tx_pos += nr;
 			}
-			if (log->tx_pos >= log->tx_len) {
+			if (c->tx_pos >= c->tx_len) {
 				uart_irq_tx_disable(dev);
-				k_sem_give(&log->tx_done);
+				k_sem_give(&c->tx_done);
 			}
 		}
 	}
 }
 
-static ssize_t console_log_read(struct console_log *log, uint8_t *buf, size_t size, uint64_t *ppos)
+static ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos)
 {
 	uint64_t pos = *ppos;
 	uint64_t start;
@@ -119,34 +119,34 @@ static ssize_t console_log_read(struct console_log *log, uint8_t *buf, size_t si
 	if (!host_console_available())
 		return -ENODEV;
 
-	key = k_spin_lock(&log->rx_lock);
-	if (pos > log->received) {
+	key = k_spin_lock(&c->rx_lock);
+	if (pos > c->received) {
 		ret = -EINVAL;
 		goto out;
 	}
 
-	if (log->received < log->size) {
+	if (c->received < c->size) {
 		start = 0;
 	} else {
-		start = log->received - log->size;
+		start = c->received - c->size;
 	}
 
 	if (start > pos)
 		pos = start; /* lost characters, advance pos */
 
 	while (copied < size) {
-		off = pos % log->size;
-		len = MIN(log->received - pos, log->size - off);
+		off = pos % c->size;
+		len = MIN(c->received - pos, c->size - off);
 		len = MIN(len, size - copied);
 		if (len == 0)
 			break;
-		memcpy(buf + copied, log->log_buffer + off, len);
+		memcpy(buf + copied, c->buf + off, len);
 		pos += len;
 		copied += len;
 	}
 
 out:
-	k_spin_unlock(&log->rx_lock, key);
+	k_spin_unlock(&c->rx_lock, key);
 
 	*ppos = pos;
 
@@ -166,74 +166,74 @@ static const struct uart_config uart_cfg = {
  * forever: a UART whose TX interrupt never fires must not wedge the
  * bridge that writes to it.
  */
-static ssize_t console_log_write(struct console_log *log, const uint8_t *buf, size_t size)
+static ssize_t console_write(struct console *c, const uint8_t *buf, size_t size)
 {
 	ssize_t ret = size;
 
 	if (!host_console_available())
 		return -ENODEV;
 
-	k_mutex_lock(&log->tx_mutex, K_FOREVER);
+	k_mutex_lock(&c->tx_mutex, K_FOREVER);
 
-	log->tx_buf = buf;
-	log->tx_len = size;
-	log->tx_pos = 0;
-	k_sem_reset(&log->tx_done);
+	c->tx_buf = buf;
+	c->tx_len = size;
+	c->tx_pos = 0;
+	k_sem_reset(&c->tx_done);
 
-	uart_irq_tx_enable(log->uart);
-	if (k_sem_take(&log->tx_done, K_MSEC(200 + size * 10 * 1000 / uart_cfg.baudrate)) < 0) {
-		uart_irq_tx_disable(log->uart);
+	uart_irq_tx_enable(c->uart);
+	if (k_sem_take(&c->tx_done, K_MSEC(200 + size * 10 * 1000 / uart_cfg.baudrate)) < 0) {
+		uart_irq_tx_disable(c->uart);
 		LOG_WRN("TX timed out after %u of %u bytes",
-			(unsigned int)log->tx_pos, (unsigned int)size);
+			(unsigned int)c->tx_pos, (unsigned int)size);
 		ret = -ETIMEDOUT;
 	}
 
-	log->tx_buf = NULL;
-	log->tx_len = 0;
-	log->tx_pos = 0;
+	c->tx_buf = NULL;
+	c->tx_len = 0;
+	c->tx_pos = 0;
 
-	k_mutex_unlock(&log->tx_mutex);
+	k_mutex_unlock(&c->tx_mutex);
 	return ret;
 }
 
 ssize_t host_console_read(uint8_t *buf, size_t size, uint64_t *ppos)
 {
-	struct console_log *log = &host_console_log;
-	return console_log_read(log, buf, size, ppos);
+	struct console *c = &host_console;
+	return console_read(c, buf, size, ppos);
 }
 
 int host_console_seek_end(uint64_t *ppos)
 {
-	struct console_log *log = &host_console_log;
+	struct console *c = &host_console;
 	k_spinlock_key_t key;
 
 	if (!host_console_available())
 		return -ENODEV;
 
-	key = k_spin_lock(&log->rx_lock);
-	*ppos = log->received;
-	k_spin_unlock(&log->rx_lock, key);
+	key = k_spin_lock(&c->rx_lock);
+	*ppos = c->received;
+	k_spin_unlock(&c->rx_lock, key);
 
 	return 0;
 }
 
 ssize_t host_console_write(const uint8_t *buf, size_t size)
 {
-	struct console_log *log = &host_console_log;
+	struct console *c = &host_console;
 
-	return console_log_write(log, buf, size);
+	return console_write(c, buf, size);
 }
 
 bool host_console_available(void)
 {
-	struct console_log *log = &host_console_log;
+	struct console *c = &host_console;
 
-	return log->enabled;
+	return c->ready;
 }
 
 int console_logger_init(void)
 {
-	struct console_log *log = &host_console_log;
+	struct console *c = &host_console;
 	int ret;
 
 	LOG_INF("Starting host console logger");
@@ -243,11 +243,11 @@ int console_logger_init(void)
 		return -1;
 	}
 
-	log->uart = uart_dev;
-	log->size = sizeof(log_buffer);
-	k_mutex_init(&log->tx_mutex);
-	k_sem_init(&log->tx_done, 0, 1);
-	log->log_buffer = log_buffer;
+	c->uart = uart_dev;
+	c->size = sizeof(log_buffer);
+	k_mutex_init(&c->tx_mutex);
+	k_sem_init(&c->tx_done, 0, 1);
+	c->buf = log_buffer;
 
 #if DT_NODE_EXISTS(UARTMUXSEL_NODE)
 	/* Initialize host_console_uart_muxsel GPIO */
@@ -273,7 +273,7 @@ int console_logger_init(void)
 		return -1;
 	}
 
-	ret = uart_irq_callback_user_data_set(uart_dev, uart_isr_cb, log);
+	ret = uart_irq_callback_user_data_set(uart_dev, uart_isr_cb, c);
 	if (ret < 0) {
 		LOG_ERR("Failed to set UART IRQ callback: %d", ret);
 		return ret;
@@ -281,7 +281,7 @@ int console_logger_init(void)
 
 	uart_irq_rx_enable(uart_dev);
 
-	log->enabled = true;
+	c->ready = true;
 
 	LOG_INF("UART IRQ configured for console logger");
 
