@@ -18,12 +18,16 @@
         tdi-gpios = <&gpioe  4 GPIO_ACTIVE_HIGH>;
     };
 
+    console_host: console-host {
+        compatible = "wallabmc,console-uart";
+        label = "Host";
+        uart = <&usart6>;
+        mux-select = <&uartmuxsel>;
+    };
+
     aliases {
         power-led = &red_led;
         status-led = &blue_led;
-
-	host-console-uart = &usart6;
-	host-console-uart-muxsel = &uartmuxsel;
     };
 
     power_rails: power-rails {

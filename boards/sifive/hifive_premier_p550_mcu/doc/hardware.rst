@@ -73,7 +73,7 @@ Currently implemented in WallaBMC
      - Recovery button. Active LOW. **Bug**: ``reset-button`` alias missing in overlay, so ``button_init()`` silently skips.
    * - PB15
      - UART MUX SEL
-     - ``uartmuxsel``
+     - ``uartmuxsel``, ``mux-select`` of ``console_host``
      - TS5A23157 mux control. Active HIGH. (see UART mux section)
    * - PD8/PD9
      - USART3 TX/RX
@@ -81,8 +81,8 @@ Currently implemented in WallaBMC
      - MCU debug console (via FT4232H ch D -> USB debug)
    * - PC6/PC7
      - USART6 TX/RX
-     - ``usart6``
-     - Console bridge to SoC UART0 (DMA-enabled)
+     - ``usart6``, ``uart`` of ``console_host``
+     - Console bridge to SoC UART0 (TCP port 22, ``/console/host``)
    * - PC10/PC11
      - UART4 TX/RX
      - ``uart4``
@@ -659,7 +659,8 @@ UART mux architecture
 - ``UART_MUX_SEL = 1`` (PB15 HIGH): SoC UART0 talks to MCU USART6; FT4232
   ch C is disconnected
 
-WallaBMC drives UART_MUX_SEL=1 at boot and leaves it there:
+WallaBMC drives UART_MUX_SEL=1 at boot, as the ``mux-select`` of its
+``console_host`` node, and leaves it there:
 
 - console logger, TCP port 22 and web terminal <-> MCU USART6 <-> (via
   mux) <-> SoC UART0

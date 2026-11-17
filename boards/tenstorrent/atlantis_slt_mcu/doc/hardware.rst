@@ -80,7 +80,7 @@ Implemented in WallaBMC
      - MCU console, FT4232 channel C and J70
    * - PD5 / PD6
      - STM_USART2_TX / RX
-     - ``usart2`` / ``host-console-uart``
+     - ``usart2``, ``uart`` of ``console_host``
      - SoC UART0 through mux U82
    * - PD8 / PD9
      - STM_USART3_TX / RX
@@ -88,7 +88,7 @@ Implemented in WallaBMC
      - SoC UART1 through mux U83 (enabled, unused by code)
    * - PD15
      - SYS_UART_SEL0
-     - ``sys_uart_sel0`` / ``host-console-uart-muxsel``
+     - ``sys_uart_sel0``, ``mux-select`` of ``console_host``
      - UART mux S0, driven high while WallaBMC runs
    * - PD14
      - SYS_UART_SEL1
@@ -339,7 +339,7 @@ select lines:
 
 Both lines have 4.7K pull-ups and a DIP switch (SW4) that grounds them
 through 499R when ON. WallaBMC hogs SEL1 low and drives SEL0 high as
-``host-console-uart-muxsel`` at init, so while the BMC runs the SoC
+the ``mux-select`` of ``console_host`` at init, so while the BMC runs the SoC
 console (UART0) is on the console logger, console bridge (TCP port 22) and
 web terminal, and the USB channels see nothing. The MCU pushes about 7 mA
 into a closed SW4 section; set SW4 OFF when the BMC owns the selects.

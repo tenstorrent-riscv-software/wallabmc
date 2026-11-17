@@ -110,13 +110,19 @@
 		};
 	};
 
+	/* The host console: SoC UART0, through the board's UART mux */
+	console_host: console-host {
+		compatible = "wallabmc,console-uart";
+		label = "Host";
+		uart = <&usart2>;
+		mux-select = <&sys_uart_sel0>;
+	};
+
 	aliases {
 		reset-gpio-1 = &sys_rstn;
 		status-led = &green_led;
 
 		reset-button = &user_button;
-		host-console-uart = &usart2;
-		host-console-uart-muxsel = &sys_uart_sel0;
 	};
 };
 

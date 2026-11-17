@@ -210,8 +210,13 @@ console, so by default the shell is available over the network. Build with
 
 ### Host serial console
 
-The websocket host console endpoint URL is /console/host and supports ws and
-wss if ``CONFIG_APP_HTTPS`` (e.g., ``wss://wallabmc.local.net/console/host``).
+Each ``wallabmc,console-uart`` devicetree node is a host UART the BMC logs
+into a ring buffer and serves raw on a TCP port (``nc <bmc> 22``) and on a
+websocket, ws or wss if ``CONFIG_APP_HTTPS`` (e.g.,
+``wss://wallabmc.local.net/console/host``). The first node has port 22, the
+next 23, and the websocket of a node is /console/ and its ``label`` in lower
+case. The boards have one console, "Host". See
+[the bindings](dts/bindings/).
 
 ### HTTPS certificates
 

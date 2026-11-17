@@ -109,7 +109,7 @@ Implemented in WallaBMC
      - MCU console, FT4232 channel C and J86 pins 2/1
    * - PD5 / PD6
      - STM_USART2_TX / RX
-     - ``usart2`` / ``host-console-uart``
+     - ``usart2``, ``uart`` of ``console_host``
      - SoC UART0 through mux U82
    * - PD8 / PD9
      - STM_USART3_TX / RX
@@ -117,7 +117,7 @@ Implemented in WallaBMC
      - SoC UART1 through mux U83 (enabled, unused by code)
    * - PD15
      - SYS_UART_SEL0
-     - ``sys_uart_sel0`` / ``host-console-uart-muxsel``
+     - ``sys_uart_sel0``, ``mux-select`` of ``console_host``
      - UART mux S0, driven high while WallaBMC runs
    * - PD14
      - SYS_UART_SEL1
@@ -370,7 +370,7 @@ SN74CB3Q3253 muxes U82/U83 with the SLT encoding:
 The selects have 4.7K pull-ups to P3V3 (R726/R727); the 499R grounding
 resistors are not fitted and there is no DIP switch, so the muxes idle at
 11 until the MCU drives them. WallaBMC hogs SEL1 low and drives SEL0 high
-as ``host-console-uart-muxsel`` at init, so while the BMC runs the SoC
+as the ``mux-select`` of ``console_host`` at init, so while the BMC runs the SoC
 console (UART0) is on the console logger, console bridge (TCP port 22) and
 web terminal. The muxes are on P3V3 and only exist after PS_ON.
 

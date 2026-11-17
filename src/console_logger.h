@@ -6,13 +6,14 @@
 #define __CONSOLE_LOGGER_H__
 
 #include <zephyr/kernel.h>
+#include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/spinlock.h>
 #include <sys/types.h>
 
 #ifdef CONFIG_APP_CONSOLE_LOGGER
 
-#define NCONSOLE 1
+#define NCONSOLE DT_NUM_INST_STATUS_OKAY(wallabmc_console_uart)
 
 /*
  * One bit per client of the console logger. The logger posts them all
@@ -23,12 +24,12 @@
 #define CONSOLE_EVENT_CLIENT_WS		BIT(1)
 #define CONSOLE_EVENT_CLIENT_ALL	(CONSOLE_EVENT_CLIENT_TCP | CONSOLE_EVENT_CLIENT_WS)
 
-/* A host serial console */
+/* One wallabmc,console-uart devicetree node */
 struct console {
 	const char *name;
 	const struct device *uart;
 	uint32_t baud;
-	struct gpio_dt_spec mux;	/* .port NULL without a mux select */
+	struct gpio_dt_spec mux;	/* .port NULL without mux-select */
 	bool ready;
 	uint64_t received;
 	int size;

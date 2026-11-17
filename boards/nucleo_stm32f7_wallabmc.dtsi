@@ -27,12 +27,17 @@
         };
     };
 
+    console_host: console-host {
+        compatible = "wallabmc,console-uart";
+        label = "Host";
+        uart = <&usart6>;
+    };
+
     aliases {
         power-led = &green_led;
         status-led = &blue_led;
 
         reset-button = &user_button;
-	host-console-uart = &usart6;
     };
 };
 

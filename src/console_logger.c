@@ -15,21 +15,20 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 
 #include "console_logger.h"
 
-#define UART_NODE DT_ALIAS(host_console_uart)
+#define CONSOLE_MUX(node)							\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux_select),				\
+		    (GPIO_DT_SPEC_GET(DT_PHANDLE(node, mux_select), gpios)),	\
+		    ({ 0 }))
 
-BUILD_ASSERT(DT_NODE_EXISTS(UART_NODE), "host-console-uart node missing");
-
-/* UART mux select GPIO from device tree */
-#define UARTMUXSEL_NODE DT_ALIAS(host_console_uart_muxsel)
+#define CONSOLE_DEFINE(node) {							\
+	.name = DT_PROP(node, label),						\
+	.uart = DEVICE_DT_GET(DT_PHANDLE(node, uart)),				\
+	.baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200),	\
+	.mux = CONSOLE_MUX(node),						\
+},
 
 struct console consoles[NCONSOLE] = {
-	{
-		.name = "Host",
-		.uart = DEVICE_DT_GET(UART_NODE),
-		.baud = 115200,
-		.mux = COND_CODE_1(DT_NODE_EXISTS(UARTMUXSEL_NODE),
-				   (GPIO_DT_SPEC_GET(UARTMUXSEL_NODE, gpios)), ({ 0 })),
-	},
+	DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, CONSOLE_DEFINE)
 };
 
 static uint8_t log_buffers[NCONSOLE][CONFIG_APP_CONSOLE_LOG_SIZE];

@@ -18,7 +18,7 @@ LOG_MODULE_REGISTER(console_bridge, LOG_LEVEL_INF);
 
 #include "console_logger.h"
 
-/* The port of the first console; each further console has the next one */
+/* The port of the first console in the devicetree; the next has the next */
 #define CONSOLE_BRIDGE_PORT 22
 #define CONSOLE_BRIDGE_BUF_SIZE 64
 #define CONSOLE_BRIDGE_PRIORITY   CONFIG_CONSOLE_BRIDGE_PRIORITY

@@ -15,6 +15,7 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 #include <zephyr/net/http/service.h>
 #include <zephyr/net/http/server.h>
 #include <zephyr/net/websocket.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -38,7 +39,7 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 
 /* One websocket endpoint per console, one client at a time */
 struct host_websocket {
-	const char *path;
+	char *path;
 	struct console *c;
 	const struct net_socket_service_desc *svc;
 	/*
@@ -287,7 +288,9 @@ error:
 
 /*
  * The socket service and the HTTP resource need a static definition per
- * console; the id makes the names unique.
+ * console, so they are generated from the devicetree: the node's
+ * dependency ordinal makes the names unique. The label ends the path,
+ * and console_bridge_ws_init() puts it in lower case.
  */
 #define WS_ID(what, id) UTIL_CAT(console_ws_##what##_, id)
 
@@ -313,11 +316,20 @@ error:
 	};									\
 	ALL_HTTP_RESOURCE_DEFINE(WS_ID(res, id), path_, &WS_ID(detail, id))
 
-CONSOLE_WS_DEFINE(0, "/console/host");
+#define CONSOLE_WS_PATH "/console/"
+
+#define CONSOLE_WS_NODE(node)							\
+	static char WS_ID(path, DT_DEP_ORD(node))[] =				\
+		CONSOLE_WS_PATH DT_PROP(node, label);				\
+	CONSOLE_WS_DEFINE(DT_DEP_ORD(node), WS_ID(path, DT_DEP_ORD(node)));
+
+DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, CONSOLE_WS_NODE)
+
+#define CONSOLE_WS_PTR(node) &WS_ID(ctx, DT_DEP_ORD(node)),
 
 /* In the order of consoles[] */
 static struct host_websocket *const wss[NCONSOLE] = {
-	&WS_ID(ctx, 0),
+	DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, CONSOLE_WS_PTR)
 };
 
 static K_THREAD_STACK_ARRAY_DEFINE(ws_stacks, NCONSOLE, CONFIG_CONSOLE_BRIDGE_WS_STACK_SIZE);
@@ -329,6 +341,11 @@ int console_bridge_ws_init(void)
 	for (i = 0; i < NCONSOLE; i++) {
 		struct host_websocket *ws = wss[i];
 		char name[24];
+		char *p;
+
+		/* Whatever the case of the label, the path is lower case */
+		for (p = ws->path + strlen(CONSOLE_WS_PATH); *p; p++)
+			*p = tolower((unsigned char)*p);
 
 		ws->c = &consoles[i];
 		k_mutex_init(&ws->lock);
