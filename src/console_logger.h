@@ -25,6 +25,7 @@
 
 /* A host serial console */
 struct console {
+	const char *name;
 	const struct device *uart;
 	uint32_t baud;
 	struct gpio_dt_spec mux;	/* .port NULL without a mux select */

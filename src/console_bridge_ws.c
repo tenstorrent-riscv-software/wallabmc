@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 #include <zephyr/net/http/server.h>
 #include <zephyr/net/websocket.h>
 #include <errno.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <string.h>
@@ -37,6 +38,7 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 
 /* One websocket endpoint per console, one client at a time */
 struct host_websocket {
+	const char *path;
 	struct console *c;
 	const struct net_socket_service_desc *svc;
 	/*
@@ -62,7 +64,7 @@ struct host_websocket {
  */
 static void ws_end_client_connection(struct host_websocket *ws)
 {
-	LOG_INF("Closing connection to #%d", ws->fds[0].fd);
+	LOG_INF("%s console: closing websocket #%d", ws->c->name, ws->fds[0].fd);
 
 	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
@@ -234,7 +236,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		return ret;
 
 	if (!ctx->c->ready) {
-		LOG_ERR("Host console not running");
+		LOG_ERR("%s console: not running", ctx->c->name);
 		return -ENODEV;
 	}
 
@@ -260,7 +262,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 
 	k_mutex_unlock(&ctx->lock);
 
-	LOG_INF("%s connected client", __func__);
+	LOG_INF("%s console: websocket client connected", ctx->c->name);
 	k_event_post(&ctx->c->events, CONSOLE_EVENT_CLIENT_WS);
 
 	return 0;
@@ -292,6 +294,7 @@ error:
 #define CONSOLE_WS_DEFINE(id, path_)						\
 	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, 1);	\
 	static struct host_websocket WS_ID(ctx, id) = {				\
+		.path = path_,							\
 		.svc = &WS_ID(svc, id),						\
 		.fds = { { .fd = -1 } },					\
 	};									\
@@ -325,13 +328,12 @@ int console_bridge_ws_init(void)
 
 	for (i = 0; i < NCONSOLE; i++) {
 		struct host_websocket *ws = wss[i];
+		char name[24];
 
 		ws->c = &consoles[i];
 		k_mutex_init(&ws->lock);
 		if (!ws->c->ready)
 			continue;
-
-		LOG_INF("Starting host console websocket");
 
 		k_thread_create(&ws->sender, ws_stacks[i],
 				K_THREAD_STACK_SIZEOF(ws_stacks[i]),
@@ -339,7 +341,9 @@ int console_bridge_ws_init(void)
 				ws, NULL, NULL,
 				CONFIG_CONSOLE_BRIDGE_WS_PRIORITY, 0, K_NO_WAIT);
 
-		k_thread_name_set(&ws->sender, "websocket_send");
+		snprintf(name, sizeof(name), "%s ws", ws->c->name);
+		k_thread_name_set(&ws->sender, name);
+		LOG_INF("%s console: websocket at %s", ws->c->name, ws->path);
 	}
 
 	return 0;

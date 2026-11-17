@@ -11,6 +11,7 @@ LOG_MODULE_REGISTER(console_bridge, LOG_LEVEL_INF);
 #include <zephyr/posix/fcntl.h>
 #include <zephyr/net/socket.h>
 #include <errno.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <string.h>
@@ -104,7 +105,7 @@ static void socket_send_thread(void *a, void *unused1, void *unused2)
 
 		ret = send(b->client_fd, buf, ret, 0);
 		if (ret <= 0) {
-			LOG_WRN("Socket send error: %d len: %zd", errno, ret);
+			LOG_WRN("%s console: send error: %d len: %zd", c->name, errno, ret);
 			/* Drop the client: the accept loop closes it */
 			shutdown(b->client_fd, 2);
 			b->client_fd = -1;
@@ -122,11 +123,10 @@ static void handle_client(struct bridge *b, int client_fd)
 	 */
 	int opt = 1;
 	if (setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("Failed to set TCP_NODELAY: %d", errno);
+		LOG_WRN("%s console: failed to set TCP_NODELAY: %d", c->name, errno);
 	}
 
-	LOG_INF("Client connected to console bridge (host console UART -> TCP port %d)",
-		b->port);
+	LOG_INF("%s console: client connected on TCP port %u", c->name, b->port);
 
 	/* Set active client */
 	k_mutex_lock(&b->lock, K_FOREVER);
@@ -142,9 +142,9 @@ static void handle_client(struct bridge *b, int client_fd)
 		ssize_t rc = recv(client_fd, socket_buf, sizeof(socket_buf), 0);
 		if (rc <= 0) {
 			if (rc == 0) {
-				LOG_INF("Client disconnected gracefully");
+				LOG_INF("%s console: client disconnected", c->name);
 			} else {
-				LOG_WRN("Socket recv() error: %d", errno);
+				LOG_WRN("%s console: recv error: %d", c->name, errno);
 			}
 			shutdown(client_fd, 2);
 			break;
@@ -161,27 +161,26 @@ static void handle_client(struct bridge *b, int client_fd)
 	k_mutex_lock(&b->lock, K_FOREVER);
 	b->client_fd = -1;
 	k_mutex_unlock(&b->lock);
-
-	LOG_INF("Console bridge client disconnected");
 }
 
 static void console_bridge_daemon_thread(void *a, void *unused1, void *unused2)
 {
 	struct bridge *b = a;
+	struct console *c = b->c;
 	int server_fd;
 	struct sockaddr_in server_addr;
 	int opt;
 
 	server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (server_fd < 0) {
-		LOG_ERR("socket() failed: %d", errno);
+		LOG_ERR("%s console: socket() failed: %d", c->name, errno);
 		return;
 	}
 
 	/* Set SO_REUSEADDR to allow rebinding */
 	opt = 1;
 	if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("Failed to set SO_REUSEADDR: %d", errno);
+		LOG_WRN("%s console: failed to set SO_REUSEADDR: %d", c->name, errno);
 	}
 
 	memset(&server_addr, 0, sizeof(server_addr));
@@ -190,18 +189,18 @@ static void console_bridge_daemon_thread(void *a, void *unused1, void *unused2)
 	server_addr.sin_addr.s_addr = INADDR_ANY;
 
 	if (bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-		LOG_ERR("bind() failed: %d", errno);
+		LOG_ERR("%s console: bind() failed: %d", c->name, errno);
 		close(server_fd);
 		return;
 	}
 
 	if (listen(server_fd, 1) < 0) {
-		LOG_ERR("listen() failed: %d", errno);
+		LOG_ERR("%s console: listen() failed: %d", c->name, errno);
 		close(server_fd);
 		return;
 	}
 
-	LOG_INF("Console bridge daemon listening on port %d...", b->port);
+	LOG_INF("%s console: TCP bridge listening on port %u", c->name, b->port);
 
 	while (1) {
 		struct sockaddr_in client_addr;
@@ -211,14 +210,13 @@ static void console_bridge_daemon_thread(void *a, void *unused1, void *unused2)
 		client_fd = accept(server_fd, (struct sockaddr *)&client_addr,
 				   &client_addr_len);
 		if (client_fd < 0) {
-			LOG_ERR("accept() failed: %d", errno);
+			LOG_ERR("%s console: accept() failed: %d", c->name, errno);
 			continue;
 		}
 
 		handle_client(b, client_fd);
 
 		close(client_fd);
-		LOG_INF("Client disconnected. Waiting for new connection...");
 	}
 
 	/* Unreachable */
@@ -231,6 +229,7 @@ int console_bridge_init(void)
 
 	for (i = 0; i < NCONSOLE; i++) {
 		struct bridge *b = &bridges[i];
+		char name[24];
 
 		b->c = &consoles[i];
 		b->port = CONSOLE_BRIDGE_PORT + i;
@@ -239,15 +238,14 @@ int console_bridge_init(void)
 		if (!b->c->ready)
 			continue;
 
-		LOG_INF("Starting console bridge daemon (host console UART -> TCP port %d)...", b->port);
-
 		k_thread_create(&b->daemon, daemon_stacks[i],
 				K_THREAD_STACK_SIZEOF(daemon_stacks[i]),
 				console_bridge_daemon_thread,
 				b, NULL, NULL,
 				CONSOLE_BRIDGE_PRIORITY, 0, K_NO_WAIT);
 
-		k_thread_name_set(&b->daemon, "console_bridge");
+		snprintf(name, sizeof(name), "%s bridge", b->c->name);
+		k_thread_name_set(&b->daemon, name);
 
 		k_thread_create(&b->sender, sender_stacks[i],
 				K_THREAD_STACK_SIZEOF(sender_stacks[i]),
@@ -255,7 +253,8 @@ int console_bridge_init(void)
 				b, NULL, NULL,
 				CONSOLE_BRIDGE_PRIORITY, 0, K_NO_WAIT);
 
-		k_thread_name_set(&b->sender, "socket_send");
+		snprintf(name, sizeof(name), "%s send", b->c->name);
+		k_thread_name_set(&b->sender, name);
 	}
 
 	return 0;

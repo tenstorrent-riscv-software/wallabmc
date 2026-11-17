@@ -24,6 +24,7 @@ BUILD_ASSERT(DT_NODE_EXISTS(UART_NODE), "host-console-uart node missing");
 
 struct console consoles[NCONSOLE] = {
 	{
+		.name = "Host",
 		.uart = DEVICE_DT_GET(UART_NODE),
 		.baud = 115200,
 		.mux = COND_CODE_1(DT_NODE_EXISTS(UARTMUXSEL_NODE),
@@ -158,7 +159,7 @@ ssize_t console_write(struct console *c, const uint8_t *buf, size_t size)
 	uart_irq_tx_enable(c->uart);
 	if (k_sem_take(&c->tx_done, K_MSEC(200 + size * 10 * 1000 / c->baud)) < 0) {
 		uart_irq_tx_disable(c->uart);
-		LOG_WRN("TX timed out after %u of %u bytes",
+		LOG_WRN("%s console: TX timed out after %u of %u bytes", c->name,
 			(unsigned int)c->tx_pos, (unsigned int)size);
 		ret = -ETIMEDOUT;
 	}
@@ -190,8 +191,6 @@ int console_logger_init(void)
 {
 	int i;
 
-	LOG_INF("Starting host console logger");
-
 	for (i = 0; i < NCONSOLE; i++) {
 		struct console *c = &consoles[i];
 		const struct uart_config cfg = {
@@ -211,36 +210,33 @@ int console_logger_init(void)
 		c->buf = log_buffers[i];
 
 		if (!device_is_ready(c->uart)) {
-			LOG_ERR("UART device not ready");
+			LOG_ERR("%s console: UART not ready", c->name);
 			continue;
 		}
 
 		if (c->mux.port) {
-			/* Initialize host_console_uart_muxsel GPIO */
 			if (!gpio_is_ready_dt(&c->mux)) {
-				LOG_ERR("host_console_uart_muxsel GPIO device not ready");
+				LOG_ERR("%s console: mux select not ready", c->name);
 				continue;
 			}
 
 			ret = gpio_pin_configure_dt(&c->mux, GPIO_OUTPUT_ACTIVE);
 			if (ret < 0) {
-				LOG_ERR("Failed to configure host_console_uart_muxsel GPIO: %d", ret);
+				LOG_ERR("%s console: mux select failed: %d", c->name, ret);
 				continue;
 			}
-
-			LOG_INF("host_console_uart_muxsel GPIO set");
 		}
 
 		/* A driver without runtime configuration already runs at the devicetree's speed */
 		ret = uart_configure(c->uart, &cfg);
 		if (ret < 0 && ret != -ENOSYS && ret != -ENOTSUP) {
-			LOG_ERR("UART configure failed: %d", ret);
+			LOG_ERR("%s console: UART configure failed: %d", c->name, ret);
 			continue;
 		}
 
 		ret = uart_irq_callback_user_data_set(c->uart, uart_isr_cb, c);
 		if (ret < 0) {
-			LOG_ERR("Failed to set UART IRQ callback: %d", ret);
+			LOG_ERR("%s console: UART IRQ callback failed: %d", c->name, ret);
 			continue;
 		}
 
@@ -248,7 +244,7 @@ int console_logger_init(void)
 
 		c->ready = true;
 
-		LOG_INF("UART IRQ configured for console logger");
+		LOG_INF("%s console on %s at %u baud", c->name, c->uart->name, c->baud);
 	}
 
 	return 0;
