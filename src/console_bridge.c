@@ -21,6 +21,7 @@ LOG_MODULE_REGISTER(console_bridge, LOG_LEVEL_INF);
 static struct console *const host = &consoles[0];
 
 #define CONSOLE_BRIDGE_PORT 22
+#define CONSOLE_BRIDGE_BUF_SIZE 64
 #define CONSOLE_BRIDGE_STACK_SIZE K_THREAD_STACK_SIZEOF(console_bridge_stack_area)
 #define CONSOLE_BRIDGE_PRIORITY   CONFIG_CONSOLE_BRIDGE_PRIORITY
 
@@ -57,7 +58,7 @@ static bool bridge_serving(void)
 static void socket_send_thread(void *a, void *b, void *c)
 {
 	uint64_t pos = 0;
-	uint8_t buf[64];
+	uint8_t buf[CONSOLE_BRIDGE_BUF_SIZE];
 
 	while (1) {
 		ssize_t ret;
@@ -120,7 +121,7 @@ static void handle_client(int client_fd)
 	k_mutex_unlock(&client_lock);
 	k_event_post(&host->events, CONSOLE_EVENT_CLIENT_TCP);
 
-	uint8_t socket_buf[64];
+	uint8_t socket_buf[CONSOLE_BRIDGE_BUF_SIZE];
 
 	/* Until the client leaves or the sender drops it */
 	while (bridge_serving()) {
