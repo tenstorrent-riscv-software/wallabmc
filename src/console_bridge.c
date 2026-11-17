@@ -28,8 +28,29 @@ static struct k_thread console_bridge_thread_data;
 K_THREAD_STACK_DEFINE(socket_send_thread_stack_area, CONFIG_CONSOLE_BRIDGE_STACK_SIZE);
 static struct k_thread socket_send_thread_data;
 
-static volatile int active_client_fd = -1;
-static volatile bool new_client;
+/*
+ * The client being served, or -1, and whether the sender has yet to start
+ * on it. The sender holds the lock from its look at the client to the end
+ * of its send(), and the accept loop takes it to retire a client before
+ * the descriptor is closed. A descriptor is reused as soon as it is
+ * closed: this way none is closed under a send, and the sender never has
+ * an old client's.
+ */
+static K_MUTEX_DEFINE(client_lock);
+static int active_client_fd = -1;
+static bool new_client;
+
+/* Whether the client is still being served: the sender drops one it cannot send to */
+static bool bridge_serving(void)
+{
+	bool serving;
+
+	k_mutex_lock(&client_lock, K_FOREVER);
+	serving = active_client_fd != -1;
+	k_mutex_unlock(&client_lock);
+
+	return serving;
+}
 
 static void socket_send_thread(void *a, void *b, void *c)
 {
@@ -39,7 +60,9 @@ static void socket_send_thread(void *a, void *b, void *c)
 	while (1) {
 		ssize_t ret;
 
+		k_mutex_lock(&client_lock, K_FOREVER);
 		if (active_client_fd == -1) {
+			k_mutex_unlock(&client_lock);
 			k_event_wait_safe(&events, EVENT_TELNET_CLIENT, false, K_FOREVER);
 			continue;
 		}
@@ -54,9 +77,12 @@ static void socket_send_thread(void *a, void *b, void *c)
 		}
 
 		ret = host_console_read(buf, sizeof(buf), &pos);
-		if (ret < 0)
+		if (ret < 0) {
+			k_mutex_unlock(&client_lock);
 			continue;
+		}
 		if (ret == 0) {
+			k_mutex_unlock(&client_lock);
 			k_event_wait_safe(&events,
 					EVENT_TELNET_CLIENT |
 					EVENT_CONSOLE_LOG_DATA,
@@ -64,15 +90,14 @@ static void socket_send_thread(void *a, void *b, void *c)
 			continue;
 		}
 
-		if (active_client_fd == -1)
-			continue;
-
 		ret = send(active_client_fd, buf, ret, 0);
 		if (ret <= 0) {
 			LOG_WRN("Socket send error: %d len: %zd", errno, ret);
+			/* Drop the client: the accept loop closes it */
 			shutdown(active_client_fd, 2);
 			active_client_fd = -1;
 		}
+		k_mutex_unlock(&client_lock);
 	}
 }
 
@@ -90,28 +115,38 @@ static void handle_client(int client_fd)
 		CONSOLE_BRIDGE_PORT);
 
 	/* Set active client */
+	k_mutex_lock(&client_lock, K_FOREVER);
 	active_client_fd = client_fd;
 	new_client = true;
+	k_mutex_unlock(&client_lock);
 	k_event_post(&events, EVENT_TELNET_CLIENT);
 
 	uint8_t socket_buf[64];
 
-	while (active_client_fd != -1) {
-		ssize_t rc = recv(active_client_fd, socket_buf, sizeof(socket_buf), 0);
+	/* Until the client leaves or the sender drops it */
+	while (bridge_serving()) {
+		ssize_t rc = recv(client_fd, socket_buf, sizeof(socket_buf), 0);
 		if (rc <= 0) {
 			if (rc == 0) {
 				LOG_INF("Client disconnected gracefully");
 			} else {
 				LOG_WRN("Socket recv() error: %d", errno);
 			}
-			shutdown(active_client_fd, 2);
-			active_client_fd = -1;
+			shutdown(client_fd, 2);
 			break;
 		}
 
 		/* XXX: error handling */
 		host_console_write(socket_buf, rc);
 	}
+
+	/*
+	 * Retire the client before the caller closes its descriptor: the
+	 * lock is free only when the sender is not in a send().
+	 */
+	k_mutex_lock(&client_lock, K_FOREVER);
+	active_client_fd = -1;
+	k_mutex_unlock(&client_lock);
 
 	LOG_INF("Console bridge client disconnected");
 }
