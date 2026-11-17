@@ -488,6 +488,13 @@ config ZVFS_POLL_MAX
 	depends on HTTP_SERVER
 	default 8
 
+# Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
+# The host console needs one too, and one has to stay free: a new client
+# gets its websocket before it can take the place of an old one.
+config WEBSOCKET_MAX_CONTEXTS
+	int
+	default 4 if APP_WEB_TERMINAL_HOST_SERIAL
+
 config PERSISTENT_STORAGE
 	bool "Persistent storage for config"
 	default n
