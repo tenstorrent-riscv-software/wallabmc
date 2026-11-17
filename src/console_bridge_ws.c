@@ -163,7 +163,7 @@ static void socket_send_thread(void *a, void *b, void *c)
 		k_mutex_lock(&ws_lock, K_FOREVER);
 		if (ws->fds[0].fd == -1) {
 			k_mutex_unlock(&ws_lock);
-			k_event_wait_safe(&events, EVENT_WEBSOCKET_CLIENT, false, K_FOREVER);
+			k_event_wait_safe(&events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
 			continue;
 		}
 
@@ -179,10 +179,7 @@ static void socket_send_thread(void *a, void *b, void *c)
 		}
 		if (ret == 0) {
 			k_mutex_unlock(&ws_lock);
-			k_event_wait_safe(&events,
-					EVENT_WEBSOCKET_CLIENT |
-					EVENT_CONSOLE_LOG_DATA,
-					false, K_FOREVER);
+			k_event_wait_safe(&events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
 			continue;
 		}
 
@@ -273,7 +270,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	k_mutex_unlock(&ws_lock);
 
 	LOG_INF("%s connected client", __func__);
-	k_event_post(&events, EVENT_WEBSOCKET_CLIENT);
+	k_event_post(&events, CONSOLE_EVENT_CLIENT_WS);
 
 	return 0;
 

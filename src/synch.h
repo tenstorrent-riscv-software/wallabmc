@@ -7,9 +7,14 @@
 
 #include <zephyr/kernel.h>
 
-#define EVENT_CONSOLE_LOG_DATA		0x0001
-#define EVENT_WEBSOCKET_CLIENT		0x0002
-#define EVENT_TELNET_CLIENT		0x0004
+/*
+ * One bit per client of the console logger. The logger posts them all
+ * when the host has sent something; a client posts its own when it has a
+ * new connection to serve.
+ */
+#define CONSOLE_EVENT_CLIENT_TCP	BIT(0)
+#define CONSOLE_EVENT_CLIENT_WS		BIT(1)
+#define CONSOLE_EVENT_CLIENT_ALL	(CONSOLE_EVENT_CLIENT_TCP | CONSOLE_EVENT_CLIENT_WS)
 
 extern struct k_event events;
 

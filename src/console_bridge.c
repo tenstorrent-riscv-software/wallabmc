@@ -63,7 +63,7 @@ static void socket_send_thread(void *a, void *b, void *c)
 		k_mutex_lock(&client_lock, K_FOREVER);
 		if (active_client_fd == -1) {
 			k_mutex_unlock(&client_lock);
-			k_event_wait_safe(&events, EVENT_TELNET_CLIENT, false, K_FOREVER);
+			k_event_wait_safe(&events, CONSOLE_EVENT_CLIENT_TCP, false, K_FOREVER);
 			continue;
 		}
 
@@ -83,10 +83,7 @@ static void socket_send_thread(void *a, void *b, void *c)
 		}
 		if (ret == 0) {
 			k_mutex_unlock(&client_lock);
-			k_event_wait_safe(&events,
-					EVENT_TELNET_CLIENT |
-					EVENT_CONSOLE_LOG_DATA,
-					false, K_FOREVER);
+			k_event_wait_safe(&events, CONSOLE_EVENT_CLIENT_TCP, false, K_FOREVER);
 			continue;
 		}
 
@@ -119,7 +116,7 @@ static void handle_client(int client_fd)
 	active_client_fd = client_fd;
 	new_client = true;
 	k_mutex_unlock(&client_lock);
-	k_event_post(&events, EVENT_TELNET_CLIENT);
+	k_event_post(&events, CONSOLE_EVENT_CLIENT_TCP);
 
 	uint8_t socket_buf[64];
 

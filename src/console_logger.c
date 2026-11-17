@@ -56,7 +56,7 @@ static uint8_t log_buffer[CONFIG_APP_CONSOLE_LOG_SIZE];
 
 static void rx_data_work_fn(struct k_work *work)
 {
-	k_event_post(&events, EVENT_CONSOLE_LOG_DATA);
+	k_event_post(&events, CONSOLE_EVENT_CLIENT_ALL);
 }
 
 static K_WORK_DELAYABLE_DEFINE(rx_data_work, rx_data_work_fn);
@@ -89,7 +89,7 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 			if (RX_DELAY_TIME_MS)
 				k_work_schedule(&rx_data_work, K_MSEC(RX_DELAY_TIME_MS));
 			else
-				k_event_post(&events, EVENT_CONSOLE_LOG_DATA);
+				k_event_post(&events, CONSOLE_EVENT_CLIENT_ALL);
 		}
 
 		if (uart_irq_tx_ready(dev) > 0) {
