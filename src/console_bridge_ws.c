@@ -97,10 +97,10 @@ static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool b
 				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
 	if (ret < 0) {
 		LOG_DBG("Websocket client error %d", ret);
-		if (errno == EAGAIN && !block)
+		if (ret == -EAGAIN && !block)
 			return -EAGAIN;
 		ws_end_client_connection(ws);
-		return -errno;
+		return ret;
 	} else if (ret == 0) {
 		LOG_DBG("Websocket client closed connection");
 		ws_end_client_connection(ws);
