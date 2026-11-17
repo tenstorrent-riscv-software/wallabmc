@@ -90,7 +90,7 @@ static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, 
 static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool block)
 {
 	ssize_t ret;
-	uint32_t message_type;
+	uint32_t message_type = 0;
 	uint64_t remaining;
 
 	ret = websocket_recv_msg(ws->fds[0].fd, buf, size,
@@ -101,11 +101,16 @@ static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool b
 			return -EAGAIN;
 		ws_end_client_connection(ws);
 		return ret;
-	} else if (ret == 0) {
+	} else if (message_type & WEBSOCKET_FLAG_CLOSE) {
+		/* The status code in a CLOSE frame is not for the host */
 		LOG_DBG("Websocket client closed connection");
 		ws_end_client_connection(ws);
 		return 0;
 	}
+
+	/* Nor is what a PING or PONG frame carries */
+	if (message_type & (WEBSOCKET_FLAG_PING | WEBSOCKET_FLAG_PONG))
+		return -EAGAIN;
 
 	return ret;
 }
