@@ -254,8 +254,9 @@ int console_logger_init(void)
 	LOG_INF("host_console_uart_muxsel GPIO set");
 #endif
 
+	/* A driver without runtime configuration already runs at the devicetree's speed */
 	ret = uart_configure(uart_dev, &uart_cfg);
-	if (ret < 0) {
+	if (ret < 0 && ret != -ENOSYS && ret != -ENOTSUP) {
 		LOG_ERR("UART configure failed: %d", ret);
 		return -1;
 	}
