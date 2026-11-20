@@ -202,6 +202,11 @@
 		.chart path { fill: none; stroke: #ff6384; stroke-width: 2; }
 		.chart circle { fill: #ff6384; }
 
+		/* Firmware Upload */
+		input[type=file] { padding: 6px 12px; }
+		.fw-status { margin-top: 10px; font-size: 0.875rem; }
+		.fw-status.ok { color: var(--ok); }
+
 		/* Shared Terminal */
 		.term-win {
 			background: var(--term-bg); border: 1px solid var(--border); border-radius: var(--radius);
@@ -279,6 +284,7 @@
 					<button type="button" class="nav-item active" data-sec="general">General</button>
 					<button type="button" class="nav-item" data-sec="network">Network</button>
 					<button type="button" class="nav-item hidden" id="nav-https" data-sec="https">HTTPS Certificate</button>
+					<button type="button" class="nav-item hidden" id="nav-firmware" data-sec="firmware">Firmware Update</button>
 					<button type="button" class="nav-item" data-sec="host-control">Host Control</button>
 					<button type="button" class="nav-item hidden" id="nav-sensors" data-sec="sensors">Sensors</button>
 					<button type="button" class="nav-item" data-sec="password">Change Password</button>
@@ -372,6 +378,22 @@
 						<small>CA must sign with ECDSA (SHA-256/384); all chain certs must use P-256 or P-384 keys.</small>
 						<textarea id="cert-install" placeholder="Paste PEM certificate signed by CA, followed by intermediates"></textarea>
 						<div class="actions"><button type="button" class="danger" id="install-cert-btn">Install Certificate</button></div>
+					</section>
+
+					<!-- Firmware Update -->
+					<section id="sec-firmware" class="card hidden">
+						<h2>Firmware Update</h2>
+						<div class="grid grid-lg">
+							<div class="field">
+								<label for="fw-file">Firmware image (.signed.bin)</label>
+								<input type="file" id="fw-file" accept=".signed.bin">
+							</div>
+							<div class="field"><button type="button" class="danger" id="fw-btn" disabled>Upload and update</button></div>
+						</div>
+						<div id="fw-status" class="fw-status" role="status"></div>
+						<div id="fw-reboot-row" class="actions hidden">
+							<button type="button" class="danger" id="fw-reboot-btn">Reboot BMC Now</button>
+						</div>
 					</section>
 
 					<!-- Host Control (Power Actions + Power Policy) -->
@@ -547,7 +569,7 @@
 			['cfg-ntp', d => String(Boolean(d.netProto?.NTP?.ProtocolEnabled)), (p, v) => { p.ntp.ProtocolEnabled = v === 'true'; }],
 			['cfg-ntp-server', d => d.netProto?.NTP?.NTPServers?.[0] || '', (p, v) => { p.ntp.NTPServers = [v]; }], // the BMC takes NTPServers[0]; "" clears it
 		];
-		const SECTIONS = ['general', 'network', 'https', 'host-control', 'sensors', 'password', 'terminal'];
+		const SECTIONS = ['general', 'network', 'https', 'firmware', 'host-control', 'sensors', 'password', 'terminal'];
 
 		function buildReadGrid(containerId, defs) {
 			$(containerId).innerHTML = defs.map(([id, label]) =>
@@ -581,6 +603,7 @@
 			polling: false,
 			timers: { sys: null, sensor: null },
 			polls: { sys: null, sensor: null },
+			fwUploading: false,
 		};
 
 		const SENSORS_INTERVAL = 10000;
@@ -639,6 +662,38 @@
 					throw new PollStopped();
 				return request(path, method, body);
 			});
+		}
+
+		function uploadBinary(path, file, onProgress) {
+			return enqueue(() => new Promise((resolve, reject) => {
+				setLoading(true);
+				const xhr = new XMLHttpRequest();
+				xhr.open('POST', path);
+				xhr.setRequestHeader('authorization', state.auth);
+				xhr.setRequestHeader('x-auth-code', 'webui');
+				xhr.setRequestHeader('content-type', 'application/octet-stream');
+				xhr.upload.onprogress = (e) => {
+					if (e.lengthComputable)
+						onProgress(Math.round((e.loaded / e.total) * 100));
+				};
+				xhr.onload = () => {
+					setLoading(false);
+					if (xhr.status >= 200 && xhr.status < 300) {
+						resolve();
+					} else if (xhr.status === 401) {
+						if (isLoggedIn())
+							logout('Session expired. Please log in again.');
+						reject(new Error('Authentication Failed'));
+					} else {
+						reject(new Error(`Upload failed (status ${xhr.status})`));
+					}
+				};
+				xhr.onerror = () => {
+					setLoading(false);
+					reject(new Error('Network error during upload'));
+				};
+				xhr.send(file);
+			}));
 		}
 
 		// --- Theme & Terminal ---
@@ -915,6 +970,10 @@
 				if (!p.account)
 					throw new Error('No user account found.');
 
+				const upd = await api('/redfish/v1/UpdateService').catch(() => null);
+				p.fwPush = typeof upd?.HttpPushUri === 'string' ? upd.HttpPushUri : null;
+				show('nav-firmware', Boolean(p.fwPush));
+
 				show('nav-sensors', Boolean(p.sensorTemp));
 
 				state.data.netProto = await api(p.netProto);
@@ -952,7 +1011,8 @@
 			state.auth = state.wsAuth = null;
 			state.paths = {};
 			state.data = {};
-			['nav-sensors', 'nav-https', 'cert-csr', 'copy-csr-btn'].forEach(id => show(id, false));
+			resetFwUI(true);
+			['nav-sensors', 'nav-https', 'nav-firmware', 'cert-csr', 'copy-csr-btn'].forEach(id => show(id, false));
 			$('cert-csr').value = $('cert-install').value = '';
 			$('cfg-password').value = $('cfg-password-confirm').value = $('password').value = '';
 			showSection('general');
@@ -1106,6 +1166,7 @@
 			logout('The BMC is rebooting. Log in again once it is back.');
 		}
 		bindAction('reboot-bmc-btn', 'click', rebootBmc);
+		bindAction('fw-reboot-btn', 'click', rebootBmc);
 
 		bindAction('sync-time-btn', 'click', async () => {
 			clearTimeout(state.timers.sys);
@@ -1177,6 +1238,48 @@
 			await authenticate();
 			toast('Password updated.', 'ok');
 		});
+
+		// --- Firmware Update ---
+		function resetFwUI(clearMsg = false) {
+			$('fw-file').value = '';
+			$('fw-btn').disabled = true;
+			if (clearMsg) {
+				$('fw-status').className = 'fw-status';
+				$('fw-status').textContent = '';
+				show('fw-reboot-row', false);
+			}
+		}
+
+		$('fw-file').onchange = () => { $('fw-btn').disabled = !$('fw-file').files.length || state.fwUploading; };
+
+		$('fw-btn').onclick = async () => {
+			const file = $('fw-file').files[0];
+			if (state.fwUploading || !state.paths.fwPush || !file)
+				return;
+			if (!confirm(`Upload and update firmware ${file.name}?`))
+				return;
+
+			state.fwUploading = true;
+			$('fw-btn').disabled = true;
+			show('fw-reboot-row', false);
+			$('fw-status').className = 'fw-status';
+			$('fw-status').textContent = 'Uploading... 0% — please keep this page open.';
+			try {
+				await uploadBinary(state.paths.fwPush, file, (pct) => {
+					$('fw-status').textContent = `Uploading... ${pct}% — please keep this page open.`;
+				});
+				$('fw-status').className = 'fw-status ok';
+				$('fw-status').textContent = 'Firmware uploaded. Reboot BMC to apply update.';
+				show('fw-reboot-row', true);
+				toast('Firmware uploaded.', 'ok');
+			} catch (err) {
+				$('fw-status').className = 'fw-status err';
+				$('fw-status').textContent = `Error: ${err.message}`;
+			} finally {
+				state.fwUploading = false;
+				resetFwUI(false);
+			}
+		};
 
 		// --- HTTPS Certificate ---
 		async function refreshCert() {
