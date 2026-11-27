@@ -28,6 +28,7 @@ EOF
 
 run_all=0
 have_https=1
+have_h2c=1
 IP=""
 for arg in "$@"; do
 	case "$arg" in
@@ -233,7 +234,7 @@ run_curl_redirect_tests() {
 	check_redirect "HTTP/1.1 without Host" "https://$IP/redfish/v1" \
 		--http1.1 -H "Host:" "http://$IP/redfish/v1"
 
-	if curl -V | grep -q '^Features:.* HTTP2'; then
+	if [ "$have_h2c" -eq 1 ]; then
 		# HTTP/2 via an h2c upgrade
 		check_redirect "h2c upgrade /" "https://$IP/" --http2 "http://$IP/"
 		check_redirect "h2c upgrade /redfish/v1" "https://$IP/redfish/v1" \
@@ -250,7 +251,7 @@ run_curl_redirect_tests() {
 			"https://$long_host$long_url" \
 			--http2 -H "Host: $long_host" "http://$IP$long_url"
 	else
-		echo ">>> curl doesn't support HTTP/2, skipping HTTP/2 redirect tests"
+		echo ">>> no HTTP/2 over plain HTTP, skipping the h2c redirect tests"
 		skipped=$((skipped + 1))
 	fi
 	ran=$((ran + 1))
@@ -259,6 +260,18 @@ run_curl_redirect_tests() {
 code="$(curl -sk -o /dev/null -w '%{http_code}' "https://$IP/redfish/v1")"
 if [ "$code" != 200 ]; then
 	have_https=0
+fi
+
+# The h2c redirect tests need HTTP/2 in curl and in the BMC. Probe the plain
+# HTTP service with the h2c upgrade they use. HTTP/2 over HTTPS is negotiated
+# with ALPN instead, so it doesn't show whether this works.
+if curl -V | grep -q '^Features:.* HTTP2'; then
+	http_version="$(curl -s --http2 -o /dev/null -w '%{http_version}' "http://$IP/redfish/v1")"
+	if [[ $http_version != "2" ]]; then
+		have_h2c=0
+	fi
+else
+	have_h2c=0
 fi
 
 # Plain HTTP redirects to HTTPS when built with CONFIG_APP_HTTP=n.
