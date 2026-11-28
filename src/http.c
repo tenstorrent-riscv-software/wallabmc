@@ -323,6 +323,7 @@ int ws_validate_auth(int ws_socket, struct http_request_ctx *request_ctx, void *
 		LOG_WRN("No websocket auth message (err=%d)", rc);
 		return -EIO;
 	}
+	/* The client's first message is the auth, so a ping sent before it fails auth */
 
 	rx_buf[rc] = '\0'; /* Nul terminate so we can strcmp it */
 
