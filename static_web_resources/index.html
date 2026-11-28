@@ -17,6 +17,7 @@
 			--primary-hover: #1d4ed8;
 			--danger: #dc2626;
 			--danger-hover: #b91c1c;
+			--ok: #16a34a;
 			--bg: #f3f4f6;
 			--card: #ffffff;
 			--input-bg: #ffffff;
@@ -31,6 +32,7 @@
 
 		body.dark {
 			color-scheme: dark;
+			--ok: #4ade80;
 			--bg: #111827;
 			--card: #1f2937;
 			--input-bg: #374151;
@@ -58,6 +60,20 @@
 			position: fixed; top: 0; left: 0; z-index: 9999;
 			height: 3px; width: 0; background: var(--primary); transition: width 0.3s;
 		}
+
+		#toasts {
+			position: fixed; bottom: 20px; right: 20px; z-index: 9999;
+			display: flex; flex-direction: column; gap: 8px; max-width: 360px;
+			pointer-events: none;
+		}
+		.toast {
+			padding: 10px 14px; border-radius: var(--radius);
+			background: var(--card); color: var(--text);
+			border: 1px solid var(--border); border-left: 4px solid var(--primary);
+			box-shadow: 0 4px 12px rgba(0,0,0,0.18); font-size: 0.875rem;
+		}
+		.toast.danger { border-left-color: var(--danger); }
+		.toast.ok { border-left-color: var(--ok); }
 
 		.card {
 			background: var(--card);
@@ -210,6 +226,8 @@
 </head>
 <body>
 	<div id="loading-bar"></div>
+	<div id="toasts" aria-live="polite"></div>
+
 	<div class="container">
 		<!-- Login -->
 		<div id="login-section" class="card" style="text-align:center">
@@ -396,6 +414,33 @@
 		const setText = (id, val) => { $(id).textContent = val || 'N/A'; };
 		const setLoading = (on) => { $('loading-bar').style.width = on ? '100%' : '0'; };
 		const toB64 = (s) => btoa(Array.from(new TextEncoder().encode(s), b => String.fromCharCode(b)).join(''));
+
+		function toast(msg, type = '') {
+			const el = document.createElement('div');
+			el.className = `toast ${type}`;
+			el.textContent = msg;
+			$('toasts').appendChild(el);
+			setTimeout(() => el.remove(), 4500);
+		}
+
+		function bindAction(id, event, fn) {
+			$(id).addEventListener(event, async (e) => {
+				if (event === 'submit')
+					e.preventDefault();
+				const btn = e.submitter || e.target.closest('button');
+				if (!btn || btn.disabled)
+					return;
+				btn.disabled = true;
+				try {
+					await fn(e, btn);
+				} catch (err) {
+					if (!(err instanceof PollStopped))
+						toast(err.message, 'danger');
+				} finally {
+					btn.disabled = false;
+				}
+			});
+		}
 
 		// --- Declarative Field Definitions ---
 		const SYS_FIELDS = [
@@ -850,68 +895,68 @@
 
 		// --- Actions & Settings ---
 		$('cfg-password').oninput = (e) => show('pwd-err', e.target.value.length > 15);
-		$('discard-cfg-btn').onclick = refreshConfig;
+		$('discard-cfg-btn').onclick = () => {
+			refreshConfig();
+			toast('Changes discarded.');
+		};
 
-		$('save-cfg-btn').onclick = async () => {
+		bindAction('save-cfg-btn', 'click', async () => {
 			if (!confirm('Apply settings? Network changes may disrupt connection.'))
 				return;
 			clearTimeout(state.timers.sys);
-			try {
-				const { sys, netProto, eth } = state.data;
-				const policy = $('cfg-power-policy').value;
-				if (policy !== sys.PowerRestorePolicy)
-					await api(state.paths.sys, 'PATCH', { PowerRestorePolicy: policy });
+			const { sys, netProto, eth } = state.data;
+			const policy = $('cfg-power-policy').value;
+			if (policy !== sys.PowerRestorePolicy)
+				await api(state.paths.sys, 'PATCH', { PowerRestorePolicy: policy });
 
-				const ntpPatch = {};
-				const ntpOn = $('cfg-ntp').value === 'true';
-				if (ntpOn !== Boolean(netProto.NTP?.ProtocolEnabled))
-					ntpPatch.ProtocolEnabled = ntpOn;
-				const ntpSrv = $('cfg-ntp-server').value;
-				if (ntpSrv !== (netProto.NTP?.NTPServers?.[0] || '')) {
-					if (ntpSrv || netProto.NTP?.NTPServers?.length)
-						ntpPatch.NTPServers = [ntpSrv];
-				}
-				if (Object.keys(ntpPatch).length)
-					await api(state.paths.netProto, 'PATCH', { NTP: ntpPatch });
-
-				if (eth) {
-					const ethPatch = {};
-					const host = $('cfg-hostname').value;
-					if (host && host !== eth.HostName)
-						ethPatch.HostName = host;
-
-					const dhcp = $('cfg-dhcp').value === 'true';
-					if (dhcp !== Boolean(eth.DHCPv4?.DHCPEnabled))
-						ethPatch.DHCPv4 = { DHCPEnabled: dhcp };
-
-					const ip = $('cfg-static-ip').value, mask = $('cfg-static-netmask').value, gw = $('cfg-static-gateway').value;
-					const cur = eth.IPv4StaticAddresses?.[0];
-					if (ip) {
-						if (!cur || ip !== cur.Address || mask !== cur.SubnetMask || gw !== cur.Gateway)
-							ethPatch.IPv4StaticAddresses = [{ Address: ip, SubnetMask: mask, Gateway: gw }];
-					} else if (cur) {
-						ethPatch.IPv4StaticAddresses = [];
-					}
-					if (Object.keys(ethPatch).length)
-						await api(state.paths.eth, 'PATCH', ethPatch);
-				}
-
-				const newPass = $('cfg-password').value;
-				if (newPass) {
-					await api(state.paths.account, 'PATCH', { Password: newPass });
-					$('cfg-password').value = '';
-					$('password').value = newPass;
-					await authenticate();
-				}
-				await refreshSystem();
-				await refreshConfig();
-			} catch (err) {
-				alert('Error saving config: ' + err.message);
+			const ntpPatch = {};
+			const ntpOn = $('cfg-ntp').value === 'true';
+			if (ntpOn !== Boolean(netProto.NTP?.ProtocolEnabled))
+				ntpPatch.ProtocolEnabled = ntpOn;
+			const ntpSrv = $('cfg-ntp-server').value;
+			if (ntpSrv !== (netProto.NTP?.NTPServers?.[0] || '')) {
+				if (ntpSrv || netProto.NTP?.NTPServers?.length)
+					ntpPatch.NTPServers = [ntpSrv];
 			}
-		};
+			if (Object.keys(ntpPatch).length)
+				await api(state.paths.netProto, 'PATCH', { NTP: ntpPatch });
 
-		$('power-actions').onclick = async (e) => {
-			const resetType = e.target.dataset.pwr;
+			if (eth) {
+				const ethPatch = {};
+				const host = $('cfg-hostname').value;
+				if (host && host !== eth.HostName)
+					ethPatch.HostName = host;
+
+				const dhcp = $('cfg-dhcp').value === 'true';
+				if (dhcp !== Boolean(eth.DHCPv4?.DHCPEnabled))
+					ethPatch.DHCPv4 = { DHCPEnabled: dhcp };
+
+				const ip = $('cfg-static-ip').value, mask = $('cfg-static-netmask').value, gw = $('cfg-static-gateway').value;
+				const cur = eth.IPv4StaticAddresses?.[0];
+				if (ip) {
+					if (!cur || ip !== cur.Address || mask !== cur.SubnetMask || gw !== cur.Gateway)
+						ethPatch.IPv4StaticAddresses = [{ Address: ip, SubnetMask: mask, Gateway: gw }];
+				} else if (cur) {
+					ethPatch.IPv4StaticAddresses = [];
+				}
+				if (Object.keys(ethPatch).length)
+					await api(state.paths.eth, 'PATCH', ethPatch);
+			}
+
+			const newPass = $('cfg-password').value;
+			if (newPass) {
+				await api(state.paths.account, 'PATCH', { Password: newPass });
+				$('cfg-password').value = '';
+				$('password').value = newPass;
+				await authenticate();
+			}
+			await refreshSystem();
+			await refreshConfig();
+			toast('Settings applied.', 'ok');
+		});
+
+		bindAction('power-actions', 'click', async (e) => {
+			const resetType = e.target.closest('button')?.dataset.pwr;
 			if (!resetType)
 				return;
 			const knownOff = state.data.sys?.PowerState === 'Off';
@@ -923,29 +968,30 @@
 				await api(`${state.paths.sys}/Actions/ComputerSystem.Reset`, 'POST', { ResetType: resetType });
 				if (state.data.sys)
 					state.data.sys.PowerState = null;
+				toast(`Power action sent: ${resetType}`, 'ok');
 			} catch (err) {
-				alert(err.message.endsWith('503') ? 'Another power operation is in progress; try again shortly.' : `Failed: ${err.message}`);
+				throw new Error(err.message.endsWith('503')
+					? 'Another power operation is in progress; try again shortly.'
+					: `Failed: ${err.message}`);
+			} finally {
+				schedule('sys', refreshSystem, 3000);
 			}
-			schedule('sys', refreshSystem, 3000);
-		};
+		});
 
-		$('reset-bmc-btn').onclick = async () => {
+		bindAction('reset-bmc-btn', 'click', async () => {
 			if (!confirm('Reset the BMC? The web interface will log out while it reboots.'))
 				return;
 			stopPolling();
 			await api(`${state.paths.mgr}/Actions/Manager.Reset`, 'POST', { ResetType: 'ForceRestart' }).catch(() => {});
 			logout();
-		};
+		});
 
-		$('sync-time-btn').onclick = async () => {
+		bindAction('sync-time-btn', 'click', async () => {
 			clearTimeout(state.timers.sys);
-			try {
-				await api(state.paths.mgr, 'PATCH', { DateTime: new Date().toISOString() });
-				schedule('sys', refreshSystem, 3000);
-			} catch (err) {
-				alert(`Failed: ${err.message}`);
-			}
-		};
+			await api(state.paths.mgr, 'PATCH', { DateTime: new Date().toISOString() });
+			toast('Time synced to browser.', 'ok');
+			schedule('sys', refreshSystem, 3000);
+		});
 
 		// --- HTTPS Certificates ---
 		const fmtDn = (dn) => dn ? [['CN', dn.CommonName], ['O', dn.Organization], ['OU', dn.OrganizationalUnit], ['L', dn.City], ['ST', dn.State], ['C', dn.Country]]
@@ -979,7 +1025,7 @@
 			}
 		}
 
-		$('gen-csr-btn').onclick = async () => {
+		bindAction('gen-csr-btn', 'click', async () => {
 			const body = {
 				CertificateCollection: state.data.netProto.HTTPS.Certificates,
 				KeyPairAlgorithm: 'TPM_ALG_ECDSA',
@@ -991,16 +1037,13 @@
 					return;
 				body[key] = key === 'AlternativeNames' ? val.split(/[\s,]+/).filter(Boolean) : val;
 			});
-			try {
-				const target = state.data.certSvc.Actions['#CertificateService.GenerateCSR'].target;
-				const res = await api(target, 'POST', body);
-				$('cert-csr').value = res.CSRString;
-				show('cert-csr', true);
-				show('copy-csr-btn', true);
-			} catch (err) {
-				alert('Failed to generate CSR: ' + err.message);
-			}
-		};
+			const target = state.data.certSvc.Actions['#CertificateService.GenerateCSR'].target;
+			const res = await api(target, 'POST', body);
+			$('cert-csr').value = res.CSRString;
+			show('cert-csr', true);
+			show('copy-csr-btn', true);
+			toast('CSR generated.', 'ok');
+		});
 
 		$('copy-csr-btn').onclick = async () => {
 			try {
@@ -1009,28 +1052,26 @@
 				$('cert-csr').select();
 				document.execCommand('copy');
 			}
+			toast('CSR copied to clipboard.', 'ok');
 		};
 
-		$('install-cert-btn').onclick = async () => {
+		bindAction('install-cert-btn', 'click', async () => {
 			const pem = $('cert-install').value.trim();
 			if (!pem)
-				return alert('Paste a PEM certificate first.');
+				throw new Error('Paste a PEM certificate first.');
 			if (!confirm('Install this certificate? New HTTPS connections will use it.'))
 				return;
-			try {
-				const target = state.data.certSvc.Actions['#CertificateService.ReplaceCertificate'].target;
-				await api(target, 'POST', {
-					CertificateUri: { '@odata.id': state.paths.cert },
-					CertificateType: 'PEM',
-					CertificateString: pem + '\n',
-				});
-				$('cert-install').value = '';
-				await refreshCert();
-				alert('Certificate installed. Reload the page to connect with it.');
-			} catch (err) {
-				alert('Failed to install certificate: ' + err.message);
-			}
-		};
+
+			const target = state.data.certSvc.Actions['#CertificateService.ReplaceCertificate'].target;
+			await api(target, 'POST', {
+				CertificateUri: { '@odata.id': state.paths.cert },
+				CertificateType: 'PEM',
+				CertificateString: pem + '\n',
+			});
+			$('cert-install').value = '';
+			await refreshCert();
+			toast('Certificate installed. Reload the page to connect with it.', 'ok');
+		});
 
 		// --- Sensors Chart ---
 		function initChart() {
