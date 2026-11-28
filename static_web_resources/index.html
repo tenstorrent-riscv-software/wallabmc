@@ -790,11 +790,14 @@
 				if (p.sensorTemp)
 					initChart();
 
+				state.data.netProto = await api(p.netProto);
+
 				show('login-section', false);
 				show('dashboard-section', true);
 
 				await refreshSystem();
-				await refreshConfig();
+				refreshConfig();
+				await refreshCert();
 				if (p.sensorTemp)
 					await refreshSensors();
 			} catch (err) {
@@ -857,10 +860,9 @@
 		async function refreshSystem(isPoll = false) {
 			clearTimeout(state.timers.sys);
 			try {
-				const { sys, mgr, netProto, eth } = state.paths;
+				const { sys, mgr, eth } = state.paths;
 				state.data.sys = await api(sys, 'GET', null, isPoll);
 				state.data.bmc = await api(mgr, 'GET', null, isPoll);
-				state.data.netProto = await api(netProto, 'GET', null, isPoll);
 				if (eth)
 					state.data.eth = await api(eth, 'GET', null, isPoll);
 			} catch (err) {
@@ -888,13 +890,12 @@
 			schedule('sys', refreshSystem, 10000);
 		}
 
-		async function refreshConfig() {
-			refreshCert();
+		function refreshConfig() {
 			const { sys, netProto, eth } = state.data;
 			$('cfg-password').value = '';
 			$('cfg-power-policy').value = sys.PowerRestorePolicy;
 
-			if (netProto.NTP) {
+			if (netProto?.NTP) {
 				$('cfg-ntp').value = String(netProto.NTP.ProtocolEnabled);
 				$('cfg-ntp-server').value = netProto.NTP.NTPServers?.[0] || '';
 			}
@@ -926,15 +927,17 @@
 
 			const ntpPatch = {};
 			const ntpOn = $('cfg-ntp').value === 'true';
-			if (ntpOn !== Boolean(netProto.NTP?.ProtocolEnabled))
+			if (ntpOn !== Boolean(netProto?.NTP?.ProtocolEnabled))
 				ntpPatch.ProtocolEnabled = ntpOn;
 			const ntpSrv = $('cfg-ntp-server').value;
-			if (ntpSrv !== (netProto.NTP?.NTPServers?.[0] || '')) {
-				if (ntpSrv || netProto.NTP?.NTPServers?.length)
+			if (ntpSrv !== (netProto?.NTP?.NTPServers?.[0] || '')) {
+				if (ntpSrv || netProto?.NTP?.NTPServers?.length)
 					ntpPatch.NTPServers = [ntpSrv];
 			}
-			if (Object.keys(ntpPatch).length)
+			if (Object.keys(ntpPatch).length) {
 				await api(state.paths.netProto, 'PATCH', { NTP: ntpPatch });
+				state.data.netProto = await api(state.paths.netProto);
+			}
 
 			if (eth) {
 				const ethPatch = {};
@@ -966,7 +969,7 @@
 				await authenticate();
 			}
 			await refreshSystem();
-			await refreshConfig();
+			refreshConfig();
 			toast('Settings applied.', 'ok');
 		});
 
