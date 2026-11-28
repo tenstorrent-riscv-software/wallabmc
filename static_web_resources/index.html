@@ -1012,8 +1012,11 @@
 				return;
 			}
 			clearTimeout(state.timers.sys);
-			await api(state.paths.sys, 'PATCH', { PowerRestorePolicy: policy });
-			await refreshSystem();
+			try {
+				await api(state.paths.sys, 'PATCH', { PowerRestorePolicy: policy });
+			} finally {
+				await refreshSystem();
+			}
 			toast('Power restore policy updated.', 'ok');
 		});
 
@@ -1029,9 +1032,12 @@
 
 		bindAction('sync-time-btn', 'click', async () => {
 			clearTimeout(state.timers.sys);
-			await api(state.paths.mgr, 'PATCH', { DateTime: new Date().toISOString() });
+			try {
+				await api(state.paths.mgr, 'PATCH', { DateTime: new Date().toISOString() });
+			} finally {
+				schedule('sys', refreshSystem, 3000);
+			}
 			toast('Time synced to browser.', 'ok');
-			schedule('sys', refreshSystem, 3000);
 		});
 
 		// --- Network (Hostname, IPv4 & NTP) ---
@@ -1045,45 +1051,47 @@
 				return;
 
 			clearTimeout(state.timers.sys);
-			const { netProto, eth } = state.data;
-			// NTP first: an address change can cut the connection the browser is using
-			const ntpPatch = {};
-			const ntpOn = $('cfg-ntp').value === 'true';
-			if (ntpOn !== Boolean(netProto?.NTP?.ProtocolEnabled))
-				ntpPatch.ProtocolEnabled = ntpOn;
-			const ntpSrv = $('cfg-ntp-server').value;
-			if (ntpSrv !== (netProto?.NTP?.NTPServers?.[0] || '')) {
-				if (ntpSrv || netProto?.NTP?.NTPServers?.length)
-					ntpPatch.NTPServers = [ntpSrv];
-			}
-			if (Object.keys(ntpPatch).length) {
-				await api(state.paths.netProto, 'PATCH', { NTP: ntpPatch });
-				state.data.netProto = await api(state.paths.netProto);
-			}
-
-			if (eth) {
-				const ethPatch = {};
-				const host = $('cfg-hostname').value;
-				if (host && host !== eth.HostName)
-					ethPatch.HostName = host;
-
-				const dhcp = $('cfg-dhcp').value === 'true';
-				if (dhcp !== Boolean(eth.DHCPv4?.DHCPEnabled))
-					ethPatch.DHCPv4 = { DHCPEnabled: dhcp };
-
-				const ip = $('cfg-static-ip').value, mask = $('cfg-static-netmask').value, gw = $('cfg-static-gateway').value;
-				const cur = eth.IPv4StaticAddresses?.[0];
-				if (ip) {
-					if (!cur || ip !== cur.Address || mask !== cur.SubnetMask || gw !== cur.Gateway)
-						ethPatch.IPv4StaticAddresses = [{ Address: ip, SubnetMask: mask, Gateway: gw }];
-				} else if (cur) {
-					ethPatch.IPv4StaticAddresses = [];
+			try {
+				const { netProto, eth } = state.data;
+				// NTP first: an address change can cut the connection the browser is using
+				const ntpPatch = {};
+				const ntpOn = $('cfg-ntp').value === 'true';
+				if (ntpOn !== Boolean(netProto?.NTP?.ProtocolEnabled))
+					ntpPatch.ProtocolEnabled = ntpOn;
+				const ntpSrv = $('cfg-ntp-server').value;
+				if (ntpSrv !== (netProto?.NTP?.NTPServers?.[0] || '')) {
+					if (ntpSrv || netProto?.NTP?.NTPServers?.length)
+						ntpPatch.NTPServers = [ntpSrv];
 				}
-				if (Object.keys(ethPatch).length)
-					await api(state.paths.eth, 'PATCH', ethPatch);
-			}
+				if (Object.keys(ntpPatch).length) {
+					await api(state.paths.netProto, 'PATCH', { NTP: ntpPatch });
+					state.data.netProto = await api(state.paths.netProto);
+				}
 
-			await refreshSystem();
+				if (eth) {
+					const ethPatch = {};
+					const host = $('cfg-hostname').value;
+					if (host && host !== eth.HostName)
+						ethPatch.HostName = host;
+
+					const dhcp = $('cfg-dhcp').value === 'true';
+					if (dhcp !== Boolean(eth.DHCPv4?.DHCPEnabled))
+						ethPatch.DHCPv4 = { DHCPEnabled: dhcp };
+
+					const ip = $('cfg-static-ip').value, mask = $('cfg-static-netmask').value, gw = $('cfg-static-gateway').value;
+					const cur = eth.IPv4StaticAddresses?.[0];
+					if (ip) {
+						if (!cur || ip !== cur.Address || mask !== cur.SubnetMask || gw !== cur.Gateway)
+							ethPatch.IPv4StaticAddresses = [{ Address: ip, SubnetMask: mask, Gateway: gw }];
+					} else if (cur) {
+						ethPatch.IPv4StaticAddresses = [];
+					}
+					if (Object.keys(ethPatch).length)
+						await api(state.paths.eth, 'PATCH', ethPatch);
+				}
+			} finally {
+				await refreshSystem();
+			}
 			refreshConfig();
 			toast('Network settings applied.', 'ok');
 		});
