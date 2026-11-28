@@ -101,11 +101,15 @@ static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool b
 			return -EAGAIN;
 		ws_end_client_connection(ws);
 		return -errno;
-	} else if (ret == 0) {
+	} else if (ret == 0 || (message_type & WEBSOCKET_FLAG_CLOSE)) {
 		LOG_DBG("Websocket client closed connection");
 		ws_end_client_connection(ws);
 		return 0;
 	}
+
+	/* Only data is console input, not eg. a ping's payload */
+	if (message_type & (WEBSOCKET_FLAG_PING | WEBSOCKET_FLAG_PONG))
+		return -EAGAIN;
 
 	return ret;
 }
