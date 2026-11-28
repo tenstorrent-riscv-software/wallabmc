@@ -317,6 +317,7 @@ int ws_validate_auth(int ws_socket, struct http_request_ctx *request_ctx, void *
 	int rc;
 	int32_t timeout_ms = 3000;
 
+	/* The client's first message is the auth, so a ping sent before it fails auth */
 	rc = websocket_recv_msg(ws_socket, rx_buf, sizeof(rx_buf) - 1,
 				&message_type, &remaining, timeout_ms);
 	if (rc <= 0) {
