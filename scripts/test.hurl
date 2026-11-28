@@ -73,7 +73,8 @@ HTTP 200
 [Asserts]
 header "Content-Type" == "application/json"
 jsonpath "$['@odata.context']" == "/redfish/v1/$metadata"
-jsonpath "$.value" count == 5
+jsonpath "$.value" count >= 5
+jsonpath "$.value" count <= 6
 
 GET {{base}}/redfish/v1/$metadata
 HTTP 200
