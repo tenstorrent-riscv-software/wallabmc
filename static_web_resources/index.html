@@ -455,9 +455,11 @@
 
 		const $ = (id) => document.getElementById(id);
 		const show = (id, vis = true) => $(id).classList.toggle('hidden', !vis);
-		const setText = (id, val) => { $(id).textContent = val || 'N/A'; };
+		const setText = (id, val) => { $(id).textContent = val ?? 'N/A'; };
 		const setLoading = (on) => { $('loading-bar').style.width = on ? '100%' : '0'; };
 		const toB64 = (s) => btoa(Array.from(new TextEncoder().encode(s), b => String.fromCharCode(b)).join(''));
+		const fmtDn = (dn) => dn ? [['CN', dn.CommonName], ['O', dn.Organization], ['OU', dn.OrganizationalUnit], ['L', dn.City], ['ST', dn.State], ['C', dn.Country]]
+			.filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join(', ') : null;
 
 		function toast(msg, type = '') {
 			const el = document.createElement('div');
@@ -508,7 +510,17 @@
 			['net-gw', 'Active Gateway', d => d?.Gateway],
 		];
 		const CERT_FIELDS = [
-			['cert-sub', 'Subject'], ['cert-iss', 'Issuer'], ['cert-type', 'Type'], ['cert-exp', 'Valid Until']
+			['cert-sub', 'Subject', c => fmtDn(c.Subject)],
+			['cert-iss', 'Issuer', c => fmtDn(c.Issuer)],
+			['cert-type', 'Type', c => fmtDn(c.Subject) === fmtDn(c.Issuer) ? 'Self-signed' : 'CA-signed'],
+			['cert-exp', 'Valid Until', c => {
+				if (!c.ValidNotAfter)
+					return null;
+				if (c.ValidNotAfter.startsWith('9999'))
+					return 'No expiry';
+				const t = Date.parse(c.ValidNotAfter);
+				return Number.isNaN(t) ? null : new Date(t).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+			}],
 		];
 		const CSR_SCHEMA = [
 			['CommonName', 'Common Name', 'bmc.example.com', ''],
@@ -936,7 +948,8 @@
 
 			setText('bmc-uuid', bmc.UUID);
 			updateReadGrid(BMC_FIELDS, bmc);
-			setText('bmc-time', new Date(bmc.DateTime).toLocaleString(undefined, {
+			const dt = bmc.DateTime ? Date.parse(bmc.DateTime) : NaN;
+			setText('bmc-time', Number.isNaN(dt) ? null : new Date(dt).toLocaleString(undefined, {
 				year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
 			}));
 
@@ -1088,9 +1101,6 @@
 		});
 
 		// --- HTTPS Certificate ---
-		const fmtDn = (dn) => dn ? [['CN', dn.CommonName], ['O', dn.Organization], ['OU', dn.OrganizationalUnit], ['L', dn.City], ['ST', dn.State], ['C', dn.Country]]
-			.filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join(', ') : '';
-
 		async function refreshCert() {
 			const certsObj = state.data.netProto?.HTTPS?.Certificates;
 			if (!state.paths.certSvc || !certsObj)
@@ -1103,12 +1113,7 @@
 				state.paths.cert = certs.Members[0]['@odata.id'];
 				const cert = await api(state.paths.cert);
 
-				const sub = fmtDn(cert.Subject), iss = fmtDn(cert.Issuer);
-				setText('cert-sub', sub);
-				setText('cert-iss', iss);
-				setText('cert-type', sub === iss ? 'Self-signed' : 'CA-signed');
-				setText('cert-exp', cert.ValidNotAfter.startsWith('9999') ? 'No expiry' :
-					new Date(cert.ValidNotAfter).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }));
+				updateReadGrid(CERT_FIELDS, cert);
 				setText('cert-fp', cert.Fingerprint);
 
 				if (!$('csr-CommonName').value && state.data.eth?.HostName)
