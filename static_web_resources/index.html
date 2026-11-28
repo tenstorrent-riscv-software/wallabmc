@@ -767,7 +767,11 @@
 			toggleMenu(false);
 			if (sec === state.activeSec)
 				return;
+			const prev = state.activeSec;
 			state.activeSec = sec;
+			// Leaving a console closes it: each open websocket costs the BMC an HTTP context
+			if (state.terms[prev])
+				closeTerm(prev);
 			document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.sec === sec));
 			const isTerm = sec in CONSOLES;
 			SECTIONS.forEach(s => show(`sec-${s}`, s === sec || (s === 'terminal' && isTerm)));
