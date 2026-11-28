@@ -610,6 +610,7 @@
 			}
 			destroy() {
 				this.ro.disconnect();
+				this.ws.onclose = null;
 				this.ws.close();
 				this.term.dispose();
 				this.container.innerHTML = '';
