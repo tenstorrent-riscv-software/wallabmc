@@ -216,8 +216,10 @@
 			padding: 8px 14px; background: var(--term-hdr); border-bottom: 1px solid var(--border);
 			font-family: monospace; font-size: 0.88rem; flex-wrap: wrap;
 		}
-		.term-ctrls { display: flex; gap: 6px; }
-		.term-ctrls select, .term-ctrls input { height: 26px; width: auto; font-size: 0.78rem; padding: 0 6px; }
+		.term-ctrls { display: flex; align-items: center; gap: 6px; }
+		.term-ctrls select, .term-ctrls input, .term-ctrls button {
+			height: 28px; width: auto; font-size: 0.78rem; padding: 0 8px;
+		}
 		.term-ctrls input { width: 52px; }
 		.term-body { flex: 1; min-height: 0; padding: 4px; }
 
@@ -440,6 +442,7 @@
 								<div class="term-ctrls">
 									<select id="term-font" aria-label="Font family"></select>
 									<input type="number" id="term-size" min="8" max="32" aria-label="Font size">
+									<button type="button" class="secondary" id="term-reconnect">Reconnect</button>
 								</div>
 							</div>
 							<div id="term-host-console" class="term-body hidden"></div>
@@ -746,6 +749,7 @@
 		}
 
 		function openTerm(sec) {
+			closeTerm(sec);
 			const { path, title, prompt } = CONSOLES[sec];
 			const container = $(`term-${sec}`);
 			if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined' || typeof AttachAddon === 'undefined') {
@@ -754,6 +758,8 @@
 			}
 			state.terms[sec] = new WSConsole(path, container, title, prompt);
 		}
+
+		$('term-reconnect').onclick = () => openTerm(state.activeSec);
 
 		// --- Navigation ---
 		function toggleMenu(open) {
