@@ -233,7 +233,8 @@
 		<div id="login-section" class="card" style="text-align:center">
 			<img src="logo.png" alt="WallaBMC" style="max-width:200px; margin:16px 0">
 			<form id="login-form" class="login-form">
-				<input type="password" id="password" placeholder="Password" autofocus>
+				<input type="text" name="username" value="admin" autocomplete="username" class="hidden">
+				<input type="password" id="password" placeholder="Password" autocomplete="current-password" autofocus>
 				<button type="submit">Login</button>
 			</form>
 			<p id="login-error" class="err hidden"></p>
@@ -736,10 +737,13 @@
 				throw new Error('No redfish Accounts found.');
 		}
 
-		$('login-form').onsubmit = async (e) => {
+		$('login-form').addEventListener('submit', async (e) => {
 			e.preventDefault();
-			if (!$('password').value)
+			const pass = $('password').value;
+			if (!pass)
 				return;
+			const btn = e.submitter;
+			btn.disabled = true;
 			show('login-error', false);
 
 			try {
@@ -804,8 +808,10 @@
 				setText('login-error', err.message);
 				show('login-error', true);
 				state.auth = state.wsAuth = null;
+			} finally {
+				btn.disabled = false;
 			}
-		};
+		});
 
 		function logout(errMsg = '') {
 			stopPolling();
