@@ -195,6 +195,7 @@
 		}
 		.badge.On { background: #dcfce7; color: #166534; }
 		.badge.Off { background: #fee2e2; color: #991b1b; }
+		.badge.PoweringOn, .badge.PoweringOff { background: #fef3c7; color: #92400e; }
 
 		.login-card { text-align: center; }
 		.login-logo { max-width: 200px; margin: 16px 0; }
@@ -550,6 +551,12 @@
 			</div>`).join('');
 
 		const updateReadGrid = (defs, data) => defs.forEach(([id, , fn]) => setText(id, fn(data)));
+
+		function setPowerBadge(stateStr) {
+			const pwr = stateStr || 'Unknown';
+			setText('power-badge', pwr);
+			$('power-badge').className = `badge ${pwr.replace(/\s+/g, '')}`;
+		}
 
 		// --- Application State ---
 		const state = {
@@ -941,10 +948,7 @@
 			const { sys, bmc, eth } = state.data;
 			setText('sys-uuid', sys.UUID);
 			updateReadGrid(SYS_FIELDS, sys);
-
-			const pwr = sys.PowerState || 'Unknown';
-			setText('power-badge', pwr);
-			$('power-badge').className = `badge ${pwr.replace(/\s/g, '')}`;
+			setPowerBadge(sys.PowerState);
 
 			setText('bmc-uuid', bmc.UUID);
 			updateReadGrid(BMC_FIELDS, bmc);
@@ -990,6 +994,7 @@
 				await api(`${state.paths.sys}/Actions/ComputerSystem.Reset`, 'POST', { ResetType: resetType });
 				if (state.data.sys)
 					state.data.sys.PowerState = null;
+				setPowerBadge(null);
 				toast(`Power action sent: ${resetType}`, 'ok');
 			} catch (err) {
 				throw new Error(err.message.endsWith('503')
