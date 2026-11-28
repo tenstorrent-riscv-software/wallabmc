@@ -515,8 +515,12 @@
 			return task;
 		}
 
+		function isLoggedIn() {
+			return Boolean(state.auth && !$('dashboard-section').classList.contains('hidden'));
+		}
+
 		function isPollingActive() {
-			return Boolean(state.auth && !document.hidden && !$('dashboard-section').classList.contains('hidden'));
+			return isLoggedIn() && !document.hidden;
 		}
 
 		function api(path, method = 'GET', body = null, isPoll = false) {
@@ -533,8 +537,11 @@
 					}
 					const res = await fetch(path, opts);
 					if (!res.ok) {
-						if (res.status === 401)
+						if (res.status === 401) {
+							if (isLoggedIn())
+								logout('Session expired. Please log in again.');
 							throw new Error('Authentication Failed');
+						}
 						const err = await res.json().catch(() => ({}));
 						throw new Error(err.error?.message || `Redfish Error: ${res.status}`);
 					}
@@ -797,7 +804,7 @@
 			}
 		};
 
-		function logout() {
+		function logout(errMsg = '') {
 			stopPolling();
 			Object.keys(CONSOLES).forEach(closeTerm);
 			if (state.chart) {
@@ -806,14 +813,22 @@
 			}
 			state.auth = state.wsAuth = null;
 			state.paths = {};
-			show('nav-sensors', false);
+			state.data = {};
+			['nav-sensors', 'cert-card', 'cert-csr', 'copy-csr-btn'].forEach(id => show(id, false));
+			$('cert-csr').value = $('cert-install').value = '';
+			$('cfg-password').value = $('password').value = '';
 			showSection('overview');
 			show('dashboard-section', false);
 			show('login-section', true);
-			$('password').value = '';
+			if (typeof errMsg === 'string' && errMsg) {
+				setText('login-error', errMsg);
+				show('login-error', true);
+			} else {
+				show('login-error', false);
+			}
 			$('password').focus();
 		}
-		$('logout-btn').onclick = logout;
+		$('logout-btn').onclick = () => logout();
 
 		// --- Polling & Data Refresh ---
 		function stopPolling() {
@@ -849,7 +864,7 @@
 				if (eth)
 					state.data.eth = await api(eth, 'GET', null, isPoll);
 			} catch (err) {
-				if (!(err instanceof PollStopped))
+				if (!(err instanceof PollStopped) && isLoggedIn())
 					schedule('sys', refreshSystem, 3000);
 				return;
 			}
@@ -1124,7 +1139,7 @@
 				state.chart.update();
 				$('sensor-err').textContent = '';
 			} catch (err) {
-				if (err instanceof PollStopped)
+				if (err instanceof PollStopped || !isLoggedIn())
 					return;
 				$('sensor-err').textContent = `Error fetching data: ${err.message}`;
 			}
