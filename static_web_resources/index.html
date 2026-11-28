@@ -389,6 +389,8 @@
 	</div>
 
 	<script>
+		'use strict';
+
 		const $ = (id) => document.getElementById(id);
 		const show = (id, vis = true) => $(id).classList.toggle('hidden', !vis);
 		const setText = (id, val) => { $(id).textContent = val || 'N/A'; };
@@ -446,7 +448,7 @@
 
 		const updateReadGrid = (defs, data) => defs.forEach(([id, , fn]) => setText(id, fn(data)));
 
-		// --- State ---
+		// --- Application State ---
 		const state = {
 			auth: null, wsAuth: null, activeSec: 'overview',
 			paths: {}, data: {},
@@ -525,7 +527,6 @@
 		setDarkMode(localStorage.getItem('dark-mode') === '1');
 		$('cfg-dark').onchange = (e) => setDarkMode(e.target.checked);
 
-		// Font Detection & Sync
 		(function initTermFonts() {
 			const candidates = [
 				'Andale Mono', 'Anonymous Pro', 'Cascadia Code', 'Consolas', 'Courier New',
@@ -535,8 +536,14 @@
 				'Ubuntu Mono',
 			];
 			const ctx = document.createElement('canvas').getContext('2d');
-			const widths = new Set(['serif', 'sans-serif', 'monospace'].map(f => (ctx.font = `16px ${f}`, ctx.measureText('mmmmmmmmmmlli').width)));
-			const avail = candidates.filter(f => (ctx.font = `16px "${f}"`, !widths.has(ctx.measureText('mmmmmmmmmmlli').width)));
+			const widths = new Set(['serif', 'sans-serif', 'monospace'].map(f => {
+				ctx.font = `16px ${f}`;
+				return ctx.measureText('mmmmmmmmmmlli').width;
+			}));
+			const avail = candidates.filter(f => {
+				ctx.font = `16px "${f}"`;
+				return !widths.has(ctx.measureText('mmmmmmmmmmlli').width);
+			});
 
 			$('term-font').innerHTML = '<option value="monospace">System monospace</option>' +
 				avail.map(f => `<option value="${f}">${f}</option>`).join('');
@@ -548,7 +555,7 @@
 				const size = Math.min(32, Math.max(8, parseInt($('term-size').value, 10) || 14));
 				$('term-size').value = size;
 				localStorage.setItem('term-font-family', family);
-				localStorage.setItem('term-font-size', size);
+				localStorage.setItem('term-font-size', String(size));
 				for (const t of Object.values(state.terms)) {
 					t.term.options.fontFamily = family;
 					t.term.options.fontSize = size;
@@ -771,7 +778,7 @@
 		function schedule(key, fn, ms) {
 			clearTimeout(state.timers[key]);
 			state.timers[key] = isPollingActive() ? setTimeout(() => {
-				state.polls[key] ??= fn(true).finally(() => state.polls[key] = null);
+				state.polls[key] ??= fn(true).finally(() => { state.polls[key] = null; });
 			}, ms) : null;
 		}
 
