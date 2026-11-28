@@ -395,6 +395,7 @@
 		const show = (id, vis = true) => $(id).classList.toggle('hidden', !vis);
 		const setText = (id, val) => { $(id).textContent = val || 'N/A'; };
 		const setLoading = (on) => { $('loading-bar').style.width = on ? '100%' : '0'; };
+		const toB64 = (s) => btoa(Array.from(new TextEncoder().encode(s), b => String.fromCharCode(b)).join(''));
 
 		// --- Declarative Field Definitions ---
 		const SYS_FIELDS = [
@@ -668,7 +669,7 @@
 		// --- Authentication & Discovery ---
 		async function authenticate() {
 			const pass = $('password').value;
-			state.auth = 'Basic ' + btoa(`admin:${pass}`);
+			state.auth = 'Basic ' + toB64(`admin:${pass}`);
 			state.wsAuth = `Auth:admin_${pass}`;
 
 			const root = await api('/redfish/v1');
