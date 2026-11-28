@@ -1045,7 +1045,17 @@
 			if (!confirm('Restart the BMC? The web interface will log out while it reboots.'))
 				return;
 			stopPolling();
-			await api(`${state.paths.mgr}/Actions/Manager.Reset`, 'POST', { ResetType: 'ForceRestart' }).catch(() => {});
+			try {
+				await api(`${state.paths.mgr}/Actions/Manager.Reset`, 'POST', { ResetType: 'ForceRestart' });
+			} catch (err) {
+				// The BMC restarts without replying, so a dropped connection is the expected outcome.
+				if (!(err instanceof TypeError)) {
+					schedule('sys', refreshSystem, 0);
+					if (state.chart)
+						schedule('sensor', refreshSensors, 0);
+					throw err;
+				}
+			}
 			logout();
 		}
 		bindAction('restart-bmc-btn', 'click', restartBmc);
