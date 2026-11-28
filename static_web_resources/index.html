@@ -55,6 +55,7 @@
 
 		.hidden { display: none !important; }
 		.mt { margin-top: 16px; }
+		.pad { padding: 12px; margin: 0; }
 		.container { max-width: 1040px; margin: 0 auto; padding-top: 10px; }
 
 		#loading-bar {
@@ -728,7 +729,12 @@
 
 		function openTerm(sec) {
 			const { path, title, prompt } = CONSOLES[sec];
-			state.terms[sec] = new WSConsole(path, $(`term-${sec}`), title, prompt);
+			const container = $(`term-${sec}`);
+			if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined' || typeof AttachAddon === 'undefined') {
+				container.innerHTML = '<p class="err pad">Terminal library unavailable (offline).</p>';
+				return;
+			}
+			state.terms[sec] = new WSConsole(path, container, title, prompt);
 		}
 
 		// --- Navigation ---
@@ -1163,7 +1169,7 @@
 
 		// --- Sensors Chart ---
 		function initChart() {
-			if (state.chart)
+			if (state.chart || typeof Chart === 'undefined')
 				return;
 			state.chart = new Chart($('tempChart'), {
 				type: 'line',
@@ -1199,6 +1205,10 @@
 
 		async function refreshSensors(isPoll = false) {
 			clearTimeout(state.timers.sensor);
+			if (typeof Chart === 'undefined' || !state.chart) {
+				$('sensor-err').textContent = 'Chart library unavailable (offline).';
+				return;
+			}
 			try {
 				const res = await api(state.paths.sensorTemp, 'GET', null, isPoll);
 				if (res.Reading === undefined)
