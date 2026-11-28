@@ -728,7 +728,12 @@
 
 		function openTerm(sec) {
 			const { path, title, prompt } = CONSOLES[sec];
-			state.terms[sec] = new WSConsole(path, $(`term-${sec}`), title, prompt);
+			const container = $(`term-${sec}`);
+			if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined' || typeof AttachAddon === 'undefined') {
+				container.innerHTML = '<p class="err">Terminal library unavailable (offline).</p>';
+				return;
+			}
+			state.terms[sec] = new WSConsole(path, container, title, prompt);
 		}
 
 		// --- Navigation ---
