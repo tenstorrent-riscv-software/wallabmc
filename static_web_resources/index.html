@@ -602,36 +602,41 @@
 			return isLoggedIn() && !document.hidden;
 		}
 
+		// A request outside the queue, see restartBmc()
+		async function request(path, method = 'GET', body = null, signal = null) {
+			setLoading(true);
+			try {
+				const headers = { 'authorization': state.auth, 'x-auth-code': 'webui', 'accept': 'application/json' };
+				const opts = { method, headers, signal };
+				if (body) {
+					headers['content-type'] = 'application/json';
+					opts.body = JSON.stringify(body);
+				}
+				const res = await fetch(path, opts);
+				if (!res.ok) {
+					if (res.status === 401) {
+						if (isLoggedIn())
+							logout('Session expired. Please log in again.');
+						throw new Error('Authentication Failed');
+					}
+					const err = await res.json().catch(() => ({}));
+					throw new Error(err.error?.message || `Redfish Error: ${res.status}`);
+				}
+				if (res.status === 204)
+					return null;
+				// An empty body is fine, a malformed one is an error
+				const text = await res.text();
+				return text ? JSON.parse(text) : null;
+			} finally {
+				setLoading(false);
+			}
+		}
+
 		function api(path, method = 'GET', body = null, isPoll = false) {
 			return enqueue(async () => {
 				if (isPoll && !isPollingActive())
 					throw new PollStopped();
-				setLoading(true);
-				try {
-					const headers = { 'authorization': state.auth, 'x-auth-code': 'webui', 'accept': 'application/json' };
-					const opts = { method, headers };
-					if (body) {
-						headers['content-type'] = 'application/json';
-						opts.body = JSON.stringify(body);
-					}
-					const res = await fetch(path, opts);
-					if (!res.ok) {
-						if (res.status === 401) {
-							if (isLoggedIn())
-								logout('Session expired. Please log in again.');
-							throw new Error('Authentication Failed');
-						}
-						const err = await res.json().catch(() => ({}));
-						throw new Error(err.error?.message || `Redfish Error: ${res.status}`);
-					}
-					if (res.status === 204)
-						return null;
-					// An empty body is fine, a malformed one is an error
-					const text = await res.text();
-					return text ? JSON.parse(text) : null;
-				} finally {
-					setLoading(false);
-				}
+				return request(path, method, body);
 			});
 		}
 
@@ -1058,22 +1063,32 @@
 		});
 
 		// --- BMC Restart & Time Sync ---
+		// The BMC restarts without answering, and the request may not fail for
+		// minutes, so it's kept out of the queue and no answer within 2s means
+		// it's restarting. A refusal is answered at once.
 		async function restartBmc() {
 			if (!confirm('Restart the BMC? The web interface will log out while it reboots.'))
 				return;
 			stopPolling();
+			await enqueue(() => {});	// nothing else in flight
+			const ctl = new AbortController();
+			const timer = setTimeout(() => ctl.abort(), 2000);
 			try {
-				await api(`${state.paths.mgr}/Actions/Manager.Reset`, 'POST', { ResetType: 'ForceRestart' });
+				await request(`${state.paths.mgr}/Actions/Manager.Reset`, 'POST',
+					      { ResetType: 'ForceRestart' }, ctl.signal);
 			} catch (err) {
-				// The BMC restarts without replying, so a dropped connection is the expected outcome.
-				if (!(err instanceof TypeError)) {
-					schedule('sys', refreshSystem, 0);
-					if (state.paths.sensorTemp)
-						schedule('sensor', refreshSensors, 0);
+				if (err.name !== 'AbortError' && !(err instanceof TypeError)) {
+					if (isLoggedIn()) {
+						schedule('sys', refreshSystem, 0);
+						if (state.paths.sensorTemp)
+							schedule('sensor', refreshSensors, 0);
+					}
 					throw err;
 				}
+			} finally {
+				clearTimeout(timer);
 			}
-			logout();
+			logout('The BMC is restarting. Log in again once it is back.');
 		}
 		bindAction('restart-bmc-btn', 'click', restartBmc);
 
