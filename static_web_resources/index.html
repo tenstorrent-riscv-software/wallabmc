@@ -578,6 +578,7 @@
 			auth: null, wsAuth: null, activeSec: 'general',
 			paths: {}, data: {}, netForm: [],
 			samples: [], terms: {},
+			polling: false,
 			timers: { sys: null, sensor: null },
 			polls: { sys: null, sensor: null },
 		};
@@ -599,7 +600,7 @@
 		}
 
 		function isPollingActive() {
-			return isLoggedIn() && !document.hidden;
+			return state.polling && isLoggedIn() && !document.hidden;
 		}
 
 		function api(path, method = 'GET', body = null, isPoll = false) {
@@ -915,6 +916,7 @@
 
 				show('login-section', false);
 				show('dashboard-section', true);
+				state.polling = true;
 
 				const err = await refreshSystem();
 				if (err)
@@ -965,8 +967,17 @@
 			clearTimeout(state.timers.sys);
 			clearTimeout(state.timers.sensor);
 			state.timers.sys = state.timers.sensor = null;
+			state.polling = false; // a poll in flight stops at its next request
 		}
 
+		function startPolling() {
+			state.polling = true;
+			schedule('sys', refreshSystem, 0);
+			if (state.paths.sensorTemp)
+				schedule('sensor', refreshSensors, 0);
+		}
+
+		// Reschedules only while polling is on: a poll finishing after stopPolling() must not restart it
 		function schedule(key, fn, ms) {
 			clearTimeout(state.timers[key]);
 			state.timers[key] = isPollingActive() ? setTimeout(() => {
@@ -975,13 +986,10 @@
 		}
 
 		document.addEventListener('visibilitychange', () => {
-			if (document.hidden) {
+			if (document.hidden)
 				stopPolling();
-			} else if (isPollingActive()) {
-				schedule('sys', refreshSystem, 0);
-				if (state.paths.sensorTemp)
-					schedule('sensor', refreshSensors, 0);
-			}
+			else if (isLoggedIn())
+				startPolling();
 		});
 
 		async function refreshSystem(isPoll = false) {
