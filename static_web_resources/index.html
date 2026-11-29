@@ -624,7 +624,11 @@
 						const err = await res.json().catch(() => ({}));
 						throw new Error(err.error?.message || `Redfish Error: ${res.status}`);
 					}
-					return res.status === 204 ? null : res.json().catch(() => null);
+					if (res.status === 204)
+						return null;
+					// An empty body is fine, a malformed one is an error
+					const text = await res.text();
+					return text ? JSON.parse(text) : null;
 				} finally {
 					setLoading(false);
 				}
