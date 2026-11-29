@@ -576,7 +576,7 @@
 		// --- Application State ---
 		const state = {
 			auth: null, wsAuth: null, activeSec: 'general',
-			paths: {}, data: {},
+			paths: {}, data: {}, netForm: [],
 			samples: [], terms: {},
 			timers: { sys: null, sensor: null },
 			polls: { sys: null, sensor: null },
@@ -1001,6 +1001,8 @@
 		function refreshConfig() {
 			$('cfg-power-policy').value = state.data.sys.PowerRestorePolicy;
 			NET_CFG.forEach(([id, get]) => { $(id).value = get(state.data); });
+			// What the form was filled with, so Apply sends only what the user changed
+			state.netForm = NET_CFG.map(([id]) => $(id).value);
 		}
 
 		// --- Host Control (Power Actions & Restore Policy) ---
@@ -1076,11 +1078,11 @@
 
 			clearTimeout(state.timers.sys);
 			try {
-				// PATCH only what changed
+				// PATCH only what the user changed
 				const p = { eth: {}, ntp: {} };
-				NET_CFG.forEach(([id, get, set]) => {
+				NET_CFG.forEach(([id, , set], i) => {
 					const v = $(id).value;
-					if (v !== get(state.data))
+					if (v !== state.netForm[i])
 						set(p, v);
 				});
 				if (p.static) {
