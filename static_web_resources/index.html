@@ -1064,10 +1064,11 @@
 		});
 
 		// --- Network (Hostname, IPv4 & NTP) ---
-		$('discard-cfg-btn').onclick = () => {
+		bindAction('discard-cfg-btn', 'click', async () => {
+			state.data.netProto = await api(state.paths.netProto);
 			refreshConfig();
 			toast('Changes discarded.');
-		};
+		});
 
 		bindAction('network-form', 'submit', async () => {
 			if (!confirm('Apply network settings? Changes may disrupt connection.'))
