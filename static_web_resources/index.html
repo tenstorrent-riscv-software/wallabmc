@@ -9,7 +9,6 @@
 	<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js"></script>
 	<script src="https://cdn.jsdelivr.net/npm/xterm-addon-attach@0.9.0/lib/xterm-addon-attach.min.js"></script>
 	<script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.min.js"></script>
-	<script src="https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js"></script>
 	<style>
 		:root {
 			color-scheme: light;
@@ -203,7 +202,10 @@
 		.login-form button { width: 100%; }
 
 		/* Charts */
-		.chart-wrap { max-width: 800px; }
+		.chart { width: 100%; max-width: 800px; height: auto; font-size: 11px; fill: var(--muted); }
+		.chart line { stroke: var(--border); }
+		.chart path { fill: none; stroke: #ff6384; stroke-width: 2; }
+		.chart circle { fill: #ff6384; }
 
 		/* Shared Terminal */
 		.term-win {
@@ -411,7 +413,7 @@
 					<section id="sec-sensors" class="card hidden">
 						<h2>Sensors</h2>
 						<h3>BMC SoC Temperature</h3>
-						<div class="chart-wrap"><canvas id="tempChart"></canvas></div>
+						<svg id="temp-chart" class="chart" viewBox="0 0 800 300"></svg>
 						<p id="sensor-err" class="err"></p>
 					</section>
 
@@ -584,7 +586,7 @@
 		const state = {
 			auth: null, wsAuth: null, activeSec: 'general',
 			paths: {}, data: {},
-			chart: null, terms: {},
+			samples: [], terms: {},
 			timers: { sys: null, sensor: null },
 			polls: { sys: null, sensor: null },
 		};
@@ -894,8 +896,6 @@
 					throw new Error('No user account found.');
 
 				show('nav-sensors', Boolean(p.sensorTemp));
-				if (p.sensorTemp)
-					initChart();
 
 				state.data.netProto = await api(p.netProto);
 
@@ -920,10 +920,7 @@
 			stopPolling();
 			Object.keys(CONSOLES).forEach(closeTerm);
 			$('term-keep').checked = false;
-			if (state.chart) {
-				state.chart.destroy();
-				state.chart = null;
-			}
+			state.samples = [];
 			state.auth = state.wsAuth = null;
 			state.paths = {};
 			state.data = {};
@@ -962,7 +959,7 @@
 				stopPolling();
 			} else if (isPollingActive()) {
 				schedule('sys', refreshSystem, 0);
-				if (state.chart)
+				if (state.paths.sensorTemp)
 					schedule('sensor', refreshSensors, 0);
 			}
 		});
@@ -1193,39 +1190,34 @@
 		});
 
 		// --- Sensors Chart ---
-		function initChart() {
-			if (state.chart)
-				return;
-			state.chart = new Chart($('tempChart'), {
-				type: 'line',
-				data: {
-					datasets: [{
-						data: [], borderColor: 'rgb(255, 99, 132)', borderWidth: 2,
-						pointRadius: 3, tension: 0.3, spanGaps: SENSORS_INTERVAL * 1.5, clip: 6
-					}]
-				},
-				options: {
-					responsive: true,
-					animation: false,
-					layout: { padding: { right: 6 } },
-					plugins: {
-						legend: { display: false },
-						tooltip: { callbacks: { title: (items) => new Date(items[0].parsed.x).toLocaleTimeString() } }
-					},
-					scales: {
-						x: {
-							type: 'linear',
-							afterBuildTicks: (axis) => {
-								axis.ticks = [];
-								for (let t = Math.ceil(axis.min / 60000) * 60000; t <= axis.max; t += 60000)
-									axis.ticks.push({ value: t });
-							},
-							ticks: { callback: (v) => new Date(v).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }
-						},
-						y: { title: { display: true, text: 'Celsius' }, suggestedMin: 0, suggestedMax: 60 }
-					}
-				}
-			});
+		const fmtTime = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+		function drawChart() {
+			const W = 800, H = 300, L = 44, R = 8, T = 8, B = 24;
+			const now = Date.now(), t0 = now - SENSORS_WINDOW, pts = state.samples;
+			const ys = pts.map(p => p.y);
+			const yMin = Math.min(0, ...ys), yMax = Math.max(60, ...ys);
+			const x = (t) => (L + (t - t0) / SENSORS_WINDOW * (W - L - R)).toFixed(1);
+			const y = (v) => (H - B - (v - yMin) / (yMax - yMin) * (H - T - B)).toFixed(1);
+
+			let svg = `<text transform="rotate(-90)" x="${-H / 2}" y="12" text-anchor="middle">Celsius</text>`;
+			for (let i = 0; i <= 4; i++) {
+				const v = yMin + (yMax - yMin) * i / 4;
+				svg += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text x="${L - 6}" y="${+y(v) + 4}" text-anchor="end">${Math.round(v)}</text>`;
+			}
+			for (let t = Math.ceil(t0 / 60000) * 60000; t <= now; t += 60000)
+				svg += `<line x1="${x(t)}" x2="${x(t)}" y1="${T}" y2="${H - B}"/><text x="${x(t)}" y="${H - 6}" text-anchor="middle">${fmtTime(t)}</text>`;
+
+			// Break the line where readings are missing, eg. while the tab was hidden
+			let d = '', prev = 0;
+			for (const p of pts) {
+				d += `${p.x - prev > SENSORS_INTERVAL * 1.5 ? 'M' : 'L'}${x(p.x)} ${y(p.y)}`;
+				prev = p.x;
+			}
+			svg += `<path d="${d}"/>` + pts.map(p =>
+				`<circle cx="${x(p.x)}" cy="${y(p.y)}" r="3"><title>${new Date(p.x).toLocaleTimeString()}: ${p.y} °C</title></circle>`
+			).join('');
+			$('temp-chart').innerHTML = svg;
 		}
 
 		async function refreshSensors(isPoll = false) {
@@ -1234,13 +1226,11 @@
 				const res = await api(state.paths.sensorTemp, 'GET', null, isPoll);
 				if (res.Reading === undefined)
 					throw new Error('Missing Reading');
-				const now = Date.now(), pts = state.chart.data.datasets[0].data;
+				const now = Date.now(), pts = state.samples;
 				pts.push({ x: now, y: res.Reading });
 				while (pts.length && pts[0].x < now - SENSORS_WINDOW)
 					pts.shift();
-				state.chart.options.scales.x.min = now - SENSORS_WINDOW;
-				state.chart.options.scales.x.max = now;
-				state.chart.update();
+				drawChart();
 				$('sensor-err').textContent = '';
 			} catch (err) {
 				if (err instanceof PollStopped || !isLoggedIn())
