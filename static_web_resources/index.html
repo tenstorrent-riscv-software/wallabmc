@@ -802,6 +802,7 @@
 			document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.sec === sec));
 			const isTerm = sec in CONSOLES;
 			SECTIONS.forEach(s => show(`sec-${s}`, s === sec || (s === 'terminal' && isTerm)));
+			refreshSection(sec).catch(err => toast(err.message, 'danger'));
 			if (!isTerm)
 				return;
 			Object.keys(CONSOLES).forEach(c => show(`term-${c}`, c === sec));
@@ -813,6 +814,19 @@
 				t.term.focus();
 			} else {
 				openTerm(sec);
+			}
+		}
+
+		// NetworkProtocol and the certificate are not polled, so they are re-read
+		// when their section is opened in case they were changed from the BMC shell
+		async function refreshSection(sec) {
+			if (sec === 'network') {
+				const untouched = NET_CFG.every(([id, get]) => $(id).value === get(state.data));
+				state.data.netProto = await api(state.paths.netProto);
+				if (untouched)
+					refreshConfig();
+			} else if (sec === 'https') {
+				await refreshCert();
 			}
 		}
 		$('sidebar').onclick = (e) => {
