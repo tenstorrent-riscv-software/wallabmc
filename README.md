@@ -181,6 +181,14 @@ curl -k -u admin:password -H 'Content-Type: application/octet-stream' \
     https://<addr>/redfish/v1/UpdateService/upload
 ```
 
+or with ``scripts/fw-upload.py``, which checks the image header first, can
+limit the size of the TLS records sent to the BMC (``--chunk``), and can
+reboot the BMC afterwards (``--reboot``):
+
+```
+scripts/fw-upload.py -k https://<addr> build/wallabmc/zephyr/zephyr.signed.bin
+```
+
 ### BMC shell
 
 Most MCUs provide serial consoles via USB serial and via the Web UI. The Zephyr
