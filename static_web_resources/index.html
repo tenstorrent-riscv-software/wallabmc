@@ -893,15 +893,21 @@
 				show('login-section', false);
 				show('dashboard-section', true);
 
-				await refreshSystem();
+				const err = await refreshSystem();
+				if (err)
+					throw err;
 				refreshConfig();
 				await refreshCert();
 				if (p.sensorTemp)
 					await refreshSensors();
 			} catch (err) {
-				setText('login-error', err.message);
-				show('login-error', true);
-				state.auth = state.wsAuth = null;
+				if (isLoggedIn()) {
+					logout(err.message);
+				} else {
+					setText('login-error', err.message);
+					show('login-error', true);
+					state.auth = state.wsAuth = null;
+				}
 			} finally {
 				btn.disabled = false;
 			}
@@ -964,9 +970,11 @@
 				if (eth)
 					state.data.eth = await api(eth, 'GET', null, isPoll);
 			} catch (err) {
+				// Retry shortly. The error is returned rather than thrown so the
+				// handlers that refresh after a PATCH report the PATCH's outcome.
 				if (!(err instanceof PollStopped) && isLoggedIn())
 					schedule('sys', refreshSystem, 3000);
-				return;
+				return err;
 			}
 
 			const { sys, bmc, eth } = state.data;
