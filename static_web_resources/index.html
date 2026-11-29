@@ -1084,11 +1084,11 @@
 			if (!confirm('Apply network settings? Changes may disrupt connection.'))
 				return;
 
+			const p = { eth: {}, ntp: {} };
 			clearTimeout(state.timers.sys);
 			try {
 				// PATCH only what differs from the BMC's current settings
 				state.data.netProto = await api(state.paths.netProto);
-				const p = { eth: {}, ntp: {} };
 				NET_CFG.forEach(([id, get, set]) => {
 					const v = $(id).value;
 					if (v !== get(state.data))
@@ -1112,6 +1112,9 @@
 				await refreshSystem();
 			}
 			refreshConfig();
+			// The self-signed certificate is reissued for a new hostname or static address
+			if (p.eth.HostName || p.eth.IPv4StaticAddresses)
+				await refreshCert();
 			toast('Network settings applied.', 'ok');
 		});
 
