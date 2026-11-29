@@ -1074,10 +1074,11 @@
 		});
 
 		// --- Network (Hostname, IPv4 & NTP) ---
-		$('discard-cfg-btn').onclick = () => {
+		bindAction('discard-cfg-btn', 'click', async () => {
+			state.data.netProto = await api(state.paths.netProto);
 			refreshConfig();
 			toast('Changes discarded.');
-		};
+		});
 
 		bindAction('network-form', 'submit', async () => {
 			if (!confirm('Apply network settings? Changes may disrupt connection.'))
@@ -1085,7 +1086,8 @@
 
 			clearTimeout(state.timers.sys);
 			try {
-				// PATCH only what changed
+				// PATCH only what differs from the BMC's current settings
+				state.data.netProto = await api(state.paths.netProto);
 				const p = { eth: {}, ntp: {} };
 				NET_CFG.forEach(([id, get, set]) => {
 					const v = $(id).value;
