@@ -16,6 +16,7 @@
 			--primary-hover: #1d4ed8;
 			--danger: #dc2626;
 			--danger-hover: #b91c1c;
+			--err: #dc2626;
 			--ok: #16a34a;
 			--warn: #b45309;
 			--bg: #f3f4f6;
@@ -32,6 +33,7 @@
 
 		body.dark {
 			color-scheme: dark;
+			--err: #f87171;
 			--ok: #4ade80;
 			--warn: #fcd34d;
 			--bg: #111827;
@@ -74,7 +76,7 @@
 			border: 1px solid var(--border); border-left: 4px solid var(--primary);
 			box-shadow: 0 4px 12px rgba(0,0,0,0.18); font-size: 0.875rem;
 		}
-		.toast.danger { border-left-color: var(--danger); }
+		.toast.danger { border-left-color: var(--err); }
 		.toast.ok { border-left-color: var(--ok); }
 
 		.card {
@@ -142,7 +144,7 @@
 		.val { font-family: monospace; font-size: 0.92rem; padding: 4px 0; word-break: break-word; }
 		.mono-sm { font-family: monospace; font-size: 0.85rem; color: var(--muted); }
 		small { color: var(--muted); font-size: 0.8rem; }
-		.err { color: var(--danger); font-size: 0.85rem; font-weight: 500; }
+		.err { color: var(--err); font-size: 0.85rem; font-weight: 500; }
 
 		/* Controls */
 		input, select, button, textarea {
@@ -186,7 +188,7 @@
 			background: var(--border); color: var(--text);
 		}
 		.badge.On { background: #16a34a33; color: var(--ok); }
-		.badge.Off { background: #dc262633; color: var(--danger); }
+		.badge.Off { background: #dc262633; color: var(--err); }
 		.badge.PoweringOn, .badge.PoweringOff { background: #f59e0b33; color: var(--warn); }
 
 		.login-card { text-align: center; }
