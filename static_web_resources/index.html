@@ -1076,10 +1076,10 @@
 			if (!confirm('Apply network settings? Changes may disrupt connection.'))
 				return;
 
+			const p = { eth: {}, ntp: {} };
 			clearTimeout(state.timers.sys);
 			try {
 				// PATCH only what the user changed
-				const p = { eth: {}, ntp: {} };
 				NET_CFG.forEach(([id, , set], i) => {
 					const v = $(id).value;
 					if (v !== state.netForm[i])
@@ -1103,6 +1103,9 @@
 				await refreshSystem();
 			}
 			refreshConfig();
+			// The self-signed certificate is reissued for a new hostname or static address
+			if (p.eth.HostName || p.eth.IPv4StaticAddresses)
+				await refreshCert();
 			toast('Network settings applied.', 'ok');
 		});
 
