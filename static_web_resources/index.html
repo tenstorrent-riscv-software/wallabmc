@@ -603,36 +603,41 @@
 			return state.polling && isLoggedIn() && !document.hidden;
 		}
 
+		// The body of api(), without the queue
+		async function request(path, method = 'GET', body = null, signal = null) {
+			setLoading(true);
+			try {
+				const headers = { 'authorization': state.auth, 'x-auth-code': 'webui', 'accept': 'application/json' };
+				const opts = { method, headers, signal };
+				if (body) {
+					headers['content-type'] = 'application/json';
+					opts.body = JSON.stringify(body);
+				}
+				const res = await fetch(path, opts);
+				if (!res.ok) {
+					if (res.status === 401) {
+						if (isLoggedIn())
+							logout('Session expired. Please log in again.');
+						throw new Error('Authentication Failed');
+					}
+					const err = await res.json().catch(() => ({}));
+					throw new Error(err.error?.message || `Redfish Error: ${res.status}`);
+				}
+				if (res.status === 204)
+					return null;
+				// An empty body is fine, a malformed one is an error
+				const text = await res.text();
+				return text ? JSON.parse(text) : null;
+			} finally {
+				setLoading(false);
+			}
+		}
+
 		function api(path, method = 'GET', body = null, isPoll = false) {
 			return enqueue(async () => {
 				if (isPoll && !isPollingActive())
 					throw new PollStopped();
-				setLoading(true);
-				try {
-					const headers = { 'authorization': state.auth, 'x-auth-code': 'webui', 'accept': 'application/json' };
-					const opts = { method, headers };
-					if (body) {
-						headers['content-type'] = 'application/json';
-						opts.body = JSON.stringify(body);
-					}
-					const res = await fetch(path, opts);
-					if (!res.ok) {
-						if (res.status === 401) {
-							if (isLoggedIn())
-								logout('Session expired. Please log in again.');
-							throw new Error('Authentication Failed');
-						}
-						const err = await res.json().catch(() => ({}));
-						throw new Error(err.error?.message || `Redfish Error: ${res.status}`);
-					}
-					if (res.status === 204)
-						return null;
-					// An empty body is fine, a malformed one is an error
-					const text = await res.text();
-					return text ? JSON.parse(text) : null;
-				} finally {
-					setLoading(false);
-				}
+				return request(path, method, body);
 			});
 		}
 
@@ -1073,12 +1078,32 @@
 		});
 
 		// --- BMC Reboot & Time Sync ---
+		// The BMC reboots without answering, and the request may not fail for
+		// minutes, so no answer within 2s means it's rebooting. A refusal is
+		// answered at once. The abort also keeps the queue from waiting.
 		async function rebootBmc() {
 			if (!confirm('Reboot the BMC? The web interface will log out while it reboots.'))
 				return;
 			stopPolling();
-			await api(`${state.paths.mgr}/Actions/Manager.Reset`, 'POST', { ResetType: 'ForceRestart' }).catch(() => {});
-			logout();
+			try {
+				await enqueue(async () => {
+					const ctl = new AbortController();
+					const timer = setTimeout(() => ctl.abort(), 2000);
+					try {
+						await request(`${state.paths.mgr}/Actions/Manager.Reset`, 'POST',
+							      { ResetType: 'ForceRestart' }, ctl.signal);
+					} finally {
+						clearTimeout(timer);
+					}
+				});
+			} catch (err) {
+				if (err.name !== 'AbortError' && !(err instanceof TypeError)) {
+					if (isLoggedIn())
+						startPolling();
+					throw err;
+				}
+			}
+			logout('The BMC is rebooting. Log in again once it is back.');
 		}
 		bindAction('reboot-bmc-btn', 'click', rebootBmc);
 
