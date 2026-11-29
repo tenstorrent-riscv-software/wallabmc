@@ -540,6 +540,20 @@
 			['State', 'State', '', ''],
 			['Country', 'Country', '2-letter code', '', 2],
 		];
+		// Network form: [input id, current value from the Redfish data, record a changed value in the patch set]
+		const staticAddr = (d) => d.eth?.IPv4StaticAddresses?.[0] || {};
+		const NET_CFG = [
+			['cfg-hostname', d => d.eth?.HostName || '', (p, v) => {
+				if (v)
+					p.eth.HostName = v;
+			}],
+			['cfg-dhcp', d => String(Boolean(d.eth?.DHCPv4?.DHCPEnabled)), (p, v) => { p.eth.DHCPv4 = { DHCPEnabled: v === 'true' }; }],
+			['cfg-static-ip', d => staticAddr(d).Address || '', (p) => { p.static = true; }],
+			['cfg-static-netmask', d => staticAddr(d).SubnetMask || '', (p) => { p.static = true; }],
+			['cfg-static-gateway', d => staticAddr(d).Gateway || '', (p) => { p.static = true; }],
+			['cfg-ntp', d => String(Boolean(d.netProto?.NTP?.ProtocolEnabled)), (p, v) => { p.ntp.ProtocolEnabled = v === 'true'; }],
+			['cfg-ntp-server', d => d.netProto?.NTP?.NTPServers?.[0] || '', (p, v) => { p.ntp.NTPServers = [v]; }], // the BMC takes NTPServers[0]; "" clears it
+		];
 		const SECTIONS = ['general', 'network', 'https', 'host-control', 'sensors', 'password', 'terminal'];
 
 		function buildReadGrid(containerId, defs) {
@@ -985,21 +999,8 @@
 		}
 
 		function refreshConfig() {
-			const { sys, netProto, eth } = state.data;
-			$('cfg-power-policy').value = sys.PowerRestorePolicy;
-
-			if (netProto?.NTP) {
-				$('cfg-ntp').value = String(netProto.NTP.ProtocolEnabled);
-				$('cfg-ntp-server').value = netProto.NTP.NTPServers?.[0] || '';
-			}
-			if (eth) {
-				$('cfg-hostname').value = eth.HostName || '';
-				$('cfg-dhcp').value = String(Boolean(eth.DHCPv4?.DHCPEnabled));
-				const st = eth.IPv4StaticAddresses?.[0] || {};
-				$('cfg-static-ip').value = st.Address || '';
-				$('cfg-static-netmask').value = st.SubnetMask || '';
-				$('cfg-static-gateway').value = st.Gateway || '';
-			}
+			$('cfg-power-policy').value = state.data.sys.PowerRestorePolicy;
+			NET_CFG.forEach(([id, get]) => { $(id).value = get(state.data); });
 		}
 
 		// --- Host Control (Power Actions & Restore Policy) ---
@@ -1074,43 +1075,27 @@
 
 			clearTimeout(state.timers.sys);
 			try {
-				const { netProto, eth } = state.data;
-				// NTP first: an address change can cut the connection the browser is using
-				const ntpPatch = {};
-				const ntpOn = $('cfg-ntp').value === 'true';
-				if (ntpOn !== Boolean(netProto?.NTP?.ProtocolEnabled))
-					ntpPatch.ProtocolEnabled = ntpOn;
-				const ntpSrv = $('cfg-ntp-server').value;
-				if (ntpSrv !== (netProto?.NTP?.NTPServers?.[0] || '')) {
-					if (ntpSrv || netProto?.NTP?.NTPServers?.length)
-						ntpPatch.NTPServers = [ntpSrv];
+				// PATCH only what changed
+				const p = { eth: {}, ntp: {} };
+				NET_CFG.forEach(([id, get, set]) => {
+					const v = $(id).value;
+					if (v !== get(state.data))
+						set(p, v);
+				});
+				if (p.static) {
+					const ip = $('cfg-static-ip').value;
+					if (ip)
+						p.eth.IPv4StaticAddresses = [{ Address: ip, SubnetMask: $('cfg-static-netmask').value, Gateway: $('cfg-static-gateway').value }];
+					else if (staticAddr(state.data).Address)
+						p.eth.IPv4StaticAddresses = [];
 				}
-				if (Object.keys(ntpPatch).length) {
-					await api(state.paths.netProto, 'PATCH', { NTP: ntpPatch });
+				// NTP first: an address change can cut the connection the browser is using
+				if (Object.keys(p.ntp).length) {
+					await api(state.paths.netProto, 'PATCH', { NTP: p.ntp });
 					state.data.netProto = await api(state.paths.netProto);
 				}
-
-				if (eth) {
-					const ethPatch = {};
-					const host = $('cfg-hostname').value;
-					if (host && host !== eth.HostName)
-						ethPatch.HostName = host;
-
-					const dhcp = $('cfg-dhcp').value === 'true';
-					if (dhcp !== Boolean(eth.DHCPv4?.DHCPEnabled))
-						ethPatch.DHCPv4 = { DHCPEnabled: dhcp };
-
-					const ip = $('cfg-static-ip').value, mask = $('cfg-static-netmask').value, gw = $('cfg-static-gateway').value;
-					const cur = eth.IPv4StaticAddresses?.[0];
-					if (ip) {
-						if (!cur || ip !== cur.Address || mask !== cur.SubnetMask || gw !== cur.Gateway)
-							ethPatch.IPv4StaticAddresses = [{ Address: ip, SubnetMask: mask, Gateway: gw }];
-					} else if (cur) {
-						ethPatch.IPv4StaticAddresses = [];
-					}
-					if (Object.keys(ethPatch).length)
-						await api(state.paths.eth, 'PATCH', ethPatch);
-				}
+				if (state.paths.eth && Object.keys(p.eth).length)
+					await api(state.paths.eth, 'PATCH', p.eth);
 			} finally {
 				await refreshSystem();
 			}
