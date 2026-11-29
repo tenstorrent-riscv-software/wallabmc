@@ -225,6 +225,8 @@
 			height: 28px; width: auto; font-size: 0.78rem; padding: 0 8px;
 		}
 		.term-ctrls input { width: 52px; }
+		.term-ctrls .switch { height: 28px; font-size: 0.78rem; }
+		.term-ctrls .switch input { width: 38px; height: 22px; padding: 0; }
 		.term-body { flex: 1; min-height: 0; padding: 4px; }
 
 		/* Responsive & Mobile Sidebar */
@@ -446,6 +448,9 @@
 								<div class="term-ctrls">
 									<select id="term-font" aria-label="Font family"></select>
 									<input type="number" id="term-size" min="8" max="32" aria-label="Font size">
+									<label class="switch" title="Keep this console connected while viewing other sections. An open console uses memory on the BMC.">
+										<input type="checkbox" id="term-keep"><span>Keep connected</span>
+									</label>
 									<button type="button" class="secondary" id="term-reconnect">Reconnect</button>
 								</div>
 							</div>
@@ -777,9 +782,14 @@
 				return;
 			}
 			state.terms[sec] = new WSConsole(path, container, title, prompt);
+			state.terms[sec].keep = $('term-keep').checked;
 		}
 
 		$('term-reconnect').onclick = () => openTerm(state.activeSec);
+		$('term-keep').onchange = (e) => {
+			if (state.terms[state.activeSec])
+				state.terms[state.activeSec].keep = e.target.checked;
+		};
 
 		// --- Navigation ---
 		function toggleMenu(open) {
@@ -795,8 +805,8 @@
 				return;
 			const prev = state.activeSec;
 			state.activeSec = sec;
-			// Leaving a console closes it: each open websocket costs the BMC an HTTP context
-			if (state.terms[prev])
+			// Leaving a console closes it unless it was asked to stay connected
+			if (state.terms[prev] && !state.terms[prev].keep)
 				closeTerm(prev);
 			document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.sec === sec));
 			const isTerm = sec in CONSOLES;
@@ -805,6 +815,7 @@
 				return;
 			Object.keys(CONSOLES).forEach(c => show(`term-${c}`, c === sec));
 			$('term-title').textContent = CONSOLES[sec].title;
+			$('term-keep').checked = Boolean(state.terms[sec]?.keep);
 			const t = state.terms[sec];
 			if (t) {
 				t.fit.fit();
@@ -914,6 +925,7 @@
 		function logout(errMsg = '') {
 			stopPolling();
 			Object.keys(CONSOLES).forEach(closeTerm);
+			$('term-keep').checked = false;
 			if (state.chart) {
 				state.chart.destroy();
 				state.chart = null;
