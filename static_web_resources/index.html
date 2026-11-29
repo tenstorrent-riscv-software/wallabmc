@@ -1099,12 +1099,13 @@
 					else if (staticAddr(state.data).Address)
 						p.eth.IPv4StaticAddresses = [];
 				}
-				if (state.paths.eth && Object.keys(p.eth).length)
-					await api(state.paths.eth, 'PATCH', p.eth);
+				// NTP first: an address change can cut the connection the browser is using
 				if (Object.keys(p.ntp).length) {
 					await api(state.paths.netProto, 'PATCH', { NTP: p.ntp });
 					state.data.netProto = await api(state.paths.netProto);
 				}
+				if (state.paths.eth && Object.keys(p.eth).length)
+					await api(state.paths.eth, 'PATCH', p.eth);
 			} finally {
 				await refreshSystem();
 			}
