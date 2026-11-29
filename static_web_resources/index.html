@@ -926,6 +926,7 @@
 				const err = await refreshSystem();
 				if (err)
 					throw err;
+				$('cfg-power-policy').value = state.data.sys.PowerRestorePolicy;
 				refreshConfig();
 				await refreshCert();
 				if (p.sensorTemp)
@@ -1031,7 +1032,6 @@
 		}
 
 		function refreshConfig() {
-			$('cfg-power-policy').value = state.data.sys.PowerRestorePolicy;
 			NET_CFG.forEach(([id, get]) => { $(id).value = get(state.data); });
 			// What the form was filled with, so Apply sends only what the user changed
 			state.netForm = NET_CFG.map(([id]) => $(id).value);
