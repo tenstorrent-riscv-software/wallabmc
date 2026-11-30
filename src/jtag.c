@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 #include <zephyr/posix/fcntl.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/net/socket.h>
+#include <zephyr/sys/barrier.h>
 #include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -82,29 +83,6 @@ static struct jtag jtags[] = {
 #define NJTAG DT_NUM_INST_STATUS_OKAY(wallabmc_jtag_gpio)
 K_THREAD_STACK_ARRAY_DEFINE(jtag_stacks, NJTAG, CONFIG_JTAG_DAEMON_STACK_SIZE);
 
-static inline void set_tck(struct jtag *jtag, int state)
-{
-	if (jtag->tck_prev != state) {
-		gpio_pin_set_dt(&jtag->tck, state);
-		jtag->tck_prev = state;
-	}
-}
-
-static inline void set_tms(struct jtag *jtag, int state)
-{
-	gpio_pin_set_dt(&jtag->tms, state);
-}
-
-static inline void set_tdi(struct jtag *jtag, int state)
-{
-	gpio_pin_set_dt(&jtag->tdi, state);
-}
-
-static inline int get_tdo(struct jtag *jtag)
-{
-	return gpio_pin_get_dt(&jtag->tdo);
-}
-
 /*
  * Point the mux at the MCU (value = select_mcu) or back to its idle
  * source; a negative value leaves the lines as inputs.
@@ -164,6 +142,152 @@ static bool jtag_pins_ready(struct jtag *jtag)
 	}
 
 	return ready;
+}
+
+static inline int jtag_get_tdo(struct jtag *jtag)
+{
+	return gpio_pin_get_dt(&jtag->tdo);
+}
+
+static void jtag_set_pins(struct jtag *jtag, uint8_t pins)
+{
+	int tdi = !!(pins & 0x01);
+	int tms = !!(pins & 0x02);
+	int tck = !!(pins & 0x04);
+
+	/*
+	 * If JTAG pins are on the same GPIO port, they can be set atomically.
+	 * It seems TCK should probably not be set at the same time though.
+	 */
+	if (jtag->tms.port == jtag->tdi.port) {
+		gpio_port_pins_t mask = BIT(jtag->tms.pin) | BIT(jtag->tdi.pin);
+		gpio_port_value_t val = 0;
+
+		/* Respect GPIO_ACTIVE_LOW flags from devicetree */
+		if (jtag->tms.dt_flags & GPIO_ACTIVE_LOW)
+			tms = !tms;
+		if (jtag->tdi.dt_flags & GPIO_ACTIVE_LOW)
+			tdi = !tdi;
+
+		if (tms)
+			val |= BIT(jtag->tms.pin);
+		if (tdi)
+			val |= BIT(jtag->tdi.pin);
+
+		gpio_port_set_masked_raw(jtag->tms.port, mask, val);
+	} else {
+		gpio_pin_set_dt(&jtag->tms, tms);
+		gpio_pin_set_dt(&jtag->tdi, tdi);
+	}
+
+	if (tck != jtag->tck_prev) {
+		if (tck == 1) {
+			/*
+			 * Ensure rising edge is not seen before other pins.
+			 * May be important for JTAG pins on different GPIO ports.
+			 */
+			barrier_dmem_fence_full();
+		}
+		gpio_pin_set_dt(&jtag->tck, tck);
+		jtag->tck_prev = tck;
+		if (tck == 0) {
+			/*
+			 * Ensure edge falls before other pins are subsequently
+			 * programmed.
+			 */
+			barrier_dmem_fence_full();
+		}
+	}
+}
+
+/*
+ * Perform an OpenOCD remote_bitbang command.
+ * Returns false on quit.
+ */
+static bool jtag_remote_bitbang(struct jtag *jtag, char cmd, bool *has_reply, char *reply)
+{
+	*has_reply = false;
+
+	switch (cmd) {
+	/* Blink, ignore */
+	case 'b':
+	case 'B':
+		break;
+
+	/* Write: bit 2 TCK, bit 1 TMS, bit 0 TDI */
+	case '0':
+	case '1':
+	case '2':
+	case '3':
+	case '4':
+	case '5':
+	case '6':
+	case '7':
+		jtag_set_pins(jtag, cmd & 0x7);
+		break;
+
+	/* Read */
+	case 'R':
+		*reply = jtag_get_tdo(jtag) ? '1' : '0';
+		*has_reply = true;
+		break;
+
+	/* Quit */
+	case 'Q':
+		LOG_INF("%s: client quit", jtag->name);
+		return false;
+
+	/* Reset: bit 1 TRST, bit 0 SRST, 1 = asserted */
+	case 'r':
+	case 's':
+	case 't':
+	case 'u': {
+		int trst = (cmd - 'r') & 0x02;
+		int srst = (cmd - 'r') & 0x01;
+
+		if (jtag->trst.port != NULL) {
+			gpio_pin_set_dt(&jtag->trst, trst ? 1 : 0);
+		}
+		if (srst && !jtag->srst_warned) {
+			LOG_WRN("%s: SRST unsupported, use the power and reset commands",
+				jtag->name);
+			jtag->srst_warned = true;
+		}
+		break;
+	}
+
+	/* Sleep, only with "remote_bitbang use_remote_sleep on" */
+	case 'Z':
+	case 'D': /* pre-release spelling of 'Z' */
+		k_busy_wait(1000);
+		break;
+	case 'z':
+		k_busy_wait(1);
+		break;
+
+	/* SWD: answer its read so OpenOCD fails instead of hanging */
+	case 'c':
+		*reply = '0';
+		*has_reply = true;
+		__fallthrough;
+	case 'O':
+	case 'o':
+	case 'd':
+	case 'e':
+	case 'f':
+	case 'g':
+		if (!jtag->swd_warned) {
+			LOG_WRN("%s: SWD unsupported", jtag->name);
+			jtag->swd_warned = true;
+		}
+		break;
+
+	default:
+		LOG_WRN("%s: unknown command: 0x%02x", jtag->name, cmd);
+		break; /* Unknown command, don't disconnect */
+	}
+
+	return true;
 }
 
 static int jtag_send_all(int fd, const char *buf, size_t len)
@@ -230,95 +354,17 @@ static void handle_client(struct jtag *jtag, int client_fd)
 
 		for (int n = 0; n < rc && !finished; n++) {
 			unsigned char cmd = cmds[n];
+			unsigned char reply;
+			bool has_reply;
 
-			switch (cmd) {
-			/* Blink, ignore */
-			case 'b':
-			case 'B':
-				break;
-
-			/* Write: bit 2 TCK, bit 1 TMS, bit 0 TDI */
-			case '0':
-			case '1':
-			case '2':
-			case '3':
-			case '4':
-			case '5':
-			case '6':
-			case '7': {
-				/*
-				 * We may be able to remove the lock, or
-				 * perhaps change our priority to K_PRIO_COOP()
-				 */
-				unsigned int key = irq_lock();
-
-				set_tms(jtag, cmd & 0x02);
-				set_tdi(jtag, cmd & 0x01);
-				/* Write tck last */
-				set_tck(jtag, cmd & 0x04);
-				irq_unlock(key);
-				break;
-			}
-
-			/* Read */
-			case 'R':
-				replies[nreplies++] = get_tdo(jtag) ? '1' : '0';
-				break;
-
-			/* Quit */
-			case 'Q':
-				LOG_INF("%s: client quit", jtag->name);
+			if (!jtag_remote_bitbang(jtag, cmd, &has_reply, &reply)) {
+				LOG_INF("JTAG Client sent Quit.");
 				finished = true;
 				break;
-
-			/* Reset: bit 1 TRST, bit 0 SRST, 1 = asserted */
-			case 'r':
-			case 's':
-			case 't':
-			case 'u': {
-				int trst = (cmd - 'r') & 0x02;
-				int srst = (cmd - 'r') & 0x01;
-
-				if (jtag->trst.port != NULL) {
-					gpio_pin_set_dt(&jtag->trst, trst ? 1 : 0);
-				}
-				if (srst && !jtag->srst_warned) {
-					LOG_WRN("%s: SRST unsupported, use the power and reset commands",
-						jtag->name);
-					jtag->srst_warned = true;
-				}
-				break;
 			}
+			if (has_reply)
+				replies[nreplies++] = reply;
 
-			/* Sleep, only with "remote_bitbang use_remote_sleep on" */
-			case 'Z':
-			case 'D': /* pre-release spelling of 'Z' */
-				k_busy_wait(1000);
-				break;
-			case 'z':
-				k_busy_wait(1);
-				break;
-
-			/* SWD: answer its read so OpenOCD fails instead of hanging */
-			case 'c':
-				replies[nreplies++] = '0';
-				__fallthrough;
-			case 'O':
-			case 'o':
-			case 'd':
-			case 'e':
-			case 'f':
-			case 'g':
-				if (!jtag->swd_warned) {
-					LOG_WRN("%s: SWD unsupported", jtag->name);
-					jtag->swd_warned = true;
-				}
-				break;
-
-			default:
-				LOG_WRN("%s: unknown command: 0x%02x", jtag->name, cmd);
-				break; /* Unknown command, don't disconnect */
-			}
 		}
 
 		if (nreplies > 0 && jtag_send_all(client_fd, replies, nreplies) < 0) {
