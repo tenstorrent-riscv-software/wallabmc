@@ -38,8 +38,6 @@ struct jtag {
 	uint8_t select_mcu;
 	int8_t select_idle;		/* -1 leaves the lines as inputs */
 	int tck_prev;
-	int tms_prev;
-	int tdi_prev;
 	bool srst_warned;
 	bool swd_warned;
 	struct k_thread thread;
@@ -94,18 +92,12 @@ static inline void set_tck(struct jtag *jtag, int state)
 
 static inline void set_tms(struct jtag *jtag, int state)
 {
-	if (jtag->tms_prev != state) {
-		gpio_pin_set_dt(&jtag->tms, state);
-		jtag->tms_prev = state;
-	}
+	gpio_pin_set_dt(&jtag->tms, state);
 }
 
 static inline void set_tdi(struct jtag *jtag, int state)
 {
-	if (jtag->tdi_prev != state) {
-		gpio_pin_set_dt(&jtag->tdi, state);
-		jtag->tdi_prev = state;
-	}
+	gpio_pin_set_dt(&jtag->tdi, state);
 }
 
 static inline int get_tdo(struct jtag *jtag)
@@ -155,8 +147,6 @@ static void jtag_pins_enable(struct jtag *jtag)
 
 	/* Reset cached pin states */
 	jtag->tck_prev = -1;
-	jtag->tms_prev = -1;
-	jtag->tdi_prev = -1;
 	jtag->srst_warned = false;
 	jtag->swd_warned = false;
 }
