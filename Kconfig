@@ -510,16 +510,16 @@ config ZVFS_EVENTFD_MAX
 #    console (its websocket and the eventfd for console output), two for the
 #    shell's, one for the DNS resolver and its own eventfd.
 #  - The console TCP daemon polls a listener, a client and an eventfd per
-#    console.
+#    console; the JTAG TCP daemon polls a listener and a client per chain.
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
 	default $(max, 12, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
 		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
-		       $(mul, 3, $(N_CONSOLES))) if APP_HTTPS
+		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))) if APP_HTTPS
 	default $(max, 12, $(add, 2, $(N_HTTP_CLIENTS)), \
 		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
-		       $(mul, 3, $(N_CONSOLES)))
+		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
 # Each host console needs one too, and one has to stay free: a new client
@@ -639,7 +639,7 @@ config JTAG
 if JTAG
 
 config JTAG_DAEMON_STACK_SIZE
-	int "JTAG daemon stack size, per chain"
+	int "JTAG daemon stack size"
 	default 2048
 
 config JTAG_DAEMON_PRIORITY

@@ -31,7 +31,7 @@ properties:
   label:
     type: string
     required: true
-    description: Name used in log messages and the thread name.
+    description: Name used in log messages.
 
   tck-gpios:
     type: phandle-array
