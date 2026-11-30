@@ -384,6 +384,9 @@ config NET_TCP_MAX_RECV_WINDOW_SIZE
 	int
 	default 20480
 
+configdefault ETH_STM32_HW_CHECKSUM
+	default y
+
 # Increase retry and timeout limits
 config NET_TCP_INIT_RETRANSMISSION_TIMEOUT
 	int
@@ -554,6 +557,7 @@ endif
 config APP_STACK_DEBUG
 	bool
 	default n
+	select INIT_STACKS
 	select THREAD_NAME
 	select THREAD_ANALYZER
 	select THREAD_ANALYZER_RUN_UNLOCKED
