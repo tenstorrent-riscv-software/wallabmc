@@ -664,36 +664,46 @@
 			});
 		}
 
-		function uploadBinary(path, file, onProgress) {
-			return enqueue(() => new Promise((resolve, reject) => {
-				setLoading(true);
-				const xhr = new XMLHttpRequest();
-				xhr.open('POST', path);
-				xhr.setRequestHeader('authorization', state.auth);
-				xhr.setRequestHeader('x-auth-code', 'webui');
-				xhr.setRequestHeader('content-type', 'application/octet-stream');
-				xhr.upload.onprogress = (e) => {
-					if (e.lengthComputable)
-						onProgress(Math.round((e.loaded / e.total) * 100));
+		// A file is uploaded in pieces, each a POST with a Content-Range
+		// header saying where it goes. This tries to avoid TLS records
+		// exceeding the server's CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN and
+		// failing. Headers are included here, so it has to be < 4096.
+		const UPLOAD_CHUNK_MAX = 3584;
+
+		async function uploadPiece(path, piece, range) {
+			setLoading(true);
+			try {
+				const headers = {
+					'authorization': state.auth, 'x-auth-code': 'webui',
+					'content-type': 'application/octet-stream', 'content-range': range,
 				};
-				xhr.onload = () => {
-					setLoading(false);
-					if (xhr.status >= 200 && xhr.status < 300) {
-						resolve();
-					} else if (xhr.status === 401) {
-						if (isLoggedIn())
-							logout('Session expired. Please log in again.');
-						reject(new Error('Authentication Failed'));
-					} else {
-						reject(new Error(`Upload failed (status ${xhr.status})`));
-					}
-				};
-				xhr.onerror = () => {
-					setLoading(false);
-					reject(new Error('Network error during upload'));
-				};
-				xhr.send(file);
-			}));
+				let res;
+				try {
+					res = await fetch(path, { method: 'POST', headers, body: piece });
+				} catch (err) {
+					throw new Error('Network error during upload');
+				}
+				if (res.status === 401) {
+					if (isLoggedIn())
+						logout('Session expired. Please log in again.');
+					throw new Error('Authentication Failed');
+				}
+				if (!res.ok)
+					throw new Error(`Upload failed (status ${res.status})`);
+			} finally {
+				setLoading(false);
+			}
+		}
+
+		async function uploadBinary(path, file, onProgress) {
+			if (!file.size)
+				throw new Error('The file is empty');
+			for (let start = 0; start < file.size; start += UPLOAD_CHUNK_MAX) {
+				const end = Math.min(start + UPLOAD_CHUNK_MAX, file.size);
+				const range = `bytes ${start}-${end - 1}/${file.size}`;
+				await enqueue(() => uploadPiece(path, file.slice(start, end), range));
+				onProgress(Math.round((end / file.size) * 100));
+			}
 		}
 
 		// --- Theme & Terminal ---
