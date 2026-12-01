@@ -66,6 +66,50 @@ fail() {
 	exit 1
 }
 
+# curl against the BMC. The BMC answers a few connections at once, 3 per
+# service, and while they're all taken it ignores the listen socket, so a
+# new connection completes its TCP handshake and then waits, unanswered,
+# until one closes, which for an idle keep-alive connection is a 30 second
+# inactivity timeout. It can also run out of network contexts. To curl that
+# is a connection that times out, is reset or gets no reply, which with -s
+# is silent. So run curl with timeouts, show its errors, and after a pause
+# retry the connection failures rather than fail a burst of tests on them,
+# counting the waits for the summary. Other errors are shown and returned.
+CONNECT_TIMEOUT=15
+MAX_TIME=60
+RETRIES=3
+RETRY_DELAY=10
+waited=0
+curl_err="$(mktemp)"
+trap 'rm -f "$curl_err"' EXIT
+
+bmc_curl() {
+	local try=0 status
+
+	while :; do
+		curl -sS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" "$@" 2>"$curl_err"
+		status=$?
+		[ "$status" -eq 0 ] && return 0
+
+		sed 's/^/!!! /' "$curl_err" >&2
+		case "$status" in
+		# Couldn't connect, timed out, TLS connect failed, empty reply,
+		# send or receive failed
+		7|28|35|52|55|56) ;;
+		*) return "$status" ;;
+		esac
+
+		try=$((try + 1))
+		if [ "$try" -gt "$RETRIES" ]; then
+			echo "!!! the BMC isn't answering connections after $RETRIES retries" >&2
+			return "$status"
+		fi
+		echo "!!! the BMC isn't answering connections, busy with other clients or out of network contexts? Retrying in ${RETRY_DELAY}s" >&2
+		waited=$((waited + 1))
+		sleep "$RETRY_DELAY"
+	done
+}
+
 have() {
 	if command -v "$1" >/dev/null 2>&1; then
 		return 0
@@ -79,7 +123,7 @@ run_curl_tests() {
 	local url=$1
 
 	# jq is only used to pretty-print; fall back to raw output without it.
-	local pp=cat
+	local pp=cat out
 	if command -v jq >/dev/null 2>&1; then
 		pp=jq
 	else
@@ -94,7 +138,8 @@ run_curl_tests() {
 		/redfish/v1/ \
 		/redfish/v1/Systems; do
 		echo "--- GET $url$path"
-		curl -Lsk "$url$path" | "$pp"
+		out="$(bmc_curl -Lk "$url$path")" || fail "GET $url$path (curl exit $?)"
+		printf '%s\n' "$out" | "$pp"
 	done
 	ran=$((ran + 1))
 }
@@ -109,7 +154,7 @@ run_auth_tests() {
 	# advertise Basic auth via the WWW-Authenticate header.
 	local out code location
 	location="http://$IP/redfish/v1/Managers"
-	out="$(curl -sk -D - -o /dev/null "$location")"
+	out="$(bmc_curl -k -D - -o /dev/null "$location")" || fail "GET $location (curl exit $?)"
 	# Strip the trailing CR that terminates HTTP header lines.
 	code="$(printf '%s' "$out" | awk 'NR==1{print $2}' | tr -d '\r')"
 	if [ "$code" = 308 ]; then
@@ -117,7 +162,7 @@ run_auth_tests() {
 		if [ -z "$location" ]; then
 			fail "redirect but no Location?"
 		fi
-		out="$(curl -sk -D - -o /dev/null "$location")"
+		out="$(bmc_curl -k -D - -o /dev/null "$location")" || fail "GET $location (curl exit $?)"
 		# Strip the trailing CR that terminates HTTP header lines.
 		code="$(printf '%s' "$out" | awk 'NR==1{print $2}' | tr -d '\r')"
 	fi
@@ -129,7 +174,8 @@ run_auth_tests() {
 	fi
 
 	# Wrong credentials must also be rejected with 401.
-	code="$(curl -sk -o /dev/null -w '%{http_code}' -u "$USER:wrongpassword" "$location")"
+	code="$(bmc_curl -k -o /dev/null -w '%{http_code}' -u "$USER:wrongpassword" "$location")" ||
+		fail "GET $location with the wrong password (curl exit $?)"
 	if [ "$code" = 401 ]; then
 		echo "PASS: wrong password -> 401"
 	else
@@ -187,6 +233,7 @@ run_hurl_tests() {
 	# and resends the credentials, which curl otherwise drops when a
 	# redirect changes the scheme.
 	hurl --insecure --location-trusted -u "$USER:$PASS" --pretty -v \
+		--connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
 		--variable base="$base" --test "$HURL_FILE" ||
 		fail "hurl tests $base (exit $?)"
 	ran=$((ran + 1))
@@ -199,6 +246,7 @@ run_hurl_redirect_tests() {
 	echo ">>> hurl redirect tests"
 	hurl --variable host="$IP" --variable addr="$ADDR" \
 		--variable user="$USER:$PASS" --pretty -v \
+		--connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
 		--test "$HURL_REDIRECT_FILE" ||
 		fail "hurl redirect tests (exit $?)"
 	ran=$((ran + 1))
@@ -209,7 +257,8 @@ check_redirect() {
 	local desc=$1 want=$2 out
 	shift 2
 
-	out="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$@")"
+	out="$(bmc_curl -o /dev/null -w '%{http_code} %{redirect_url}' "$@")" ||
+		fail "$desc (curl exit $?)"
 	if [ "$out" = "308 $want" ]; then
 		echo "PASS: $desc"
 	else
@@ -259,16 +308,25 @@ run_curl_redirect_tests() {
 	ran=$((ran + 1))
 }
 
-code="$(curl -sk -o /dev/null -w '%{http_code}' "https://$IP/redfish/v1")"
+# HTTPS may be disabled, so a refused connection is an answer here, not
+# something to retry.
+code="$(curl -sS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" -k \
+	-o /dev/null -w '%{http_code}' "https://$IP/redfish/v1" 2>"$curl_err")"
 if [ "$code" != 200 ]; then
 	have_https=0
+	if [ "$code" = 000 ]; then
+		echo ">>> HTTPS isn't answering ($(cat "$curl_err")), skipping HTTPS tests"
+	else
+		echo ">>> HTTPS answers GET /redfish/v1 with $code, skipping HTTPS tests"
+	fi
 fi
 
 # The h2c redirect tests need HTTP/2 in curl and in the BMC. Probe the plain
 # HTTP service with the h2c upgrade they use. HTTP/2 over HTTPS is negotiated
 # with ALPN instead, so it doesn't show whether this works.
 if curl -V | grep -q '^Features:.* HTTP2'; then
-	http_version="$(curl -s --http2 -o /dev/null -w '%{http_version}' "http://$IP/redfish/v1")"
+	http_version="$(bmc_curl --http2 -o /dev/null -w '%{http_version}' "http://$IP/redfish/v1")" ||
+		fail "GET http://$IP/redfish/v1 with an h2c upgrade (curl exit $?)"
 	if [[ $http_version != "2" ]]; then
 		have_h2c=0
 	fi
@@ -282,7 +340,9 @@ fi
 # the address is taken from curl.
 http_redirects=0
 ADDR=""
-read -r code ADDR <<<"$(curl -s -o /dev/null -w '%{http_code} %{remote_ip}' "http://$IP/redfish/v1")"
+probe="$(bmc_curl -o /dev/null -w '%{http_code} %{remote_ip}' "http://$IP/redfish/v1")" ||
+	fail "GET http://$IP/redfish/v1 (curl exit $?)"
+read -r code ADDR <<<"$probe"
 if [ "$code" = 308 ]; then
 	http_redirects=1
 	[ "$have_https" -eq 1 ] || fail "HTTP redirects to HTTPS but HTTPS isn't working"
@@ -306,6 +366,10 @@ if [ "$http_redirects" -eq 1 ]; then
 fi
 
 echo ">>> done: $ran test group(s) ran, $skipped skipped"
+if [ "$waited" -gt 0 ]; then
+	echo ">>> the BMC didn't answer $waited connection(s) and the tests waited for it:" \
+		"it was busy with other clients, a web UI tab perhaps, or out of network contexts"
+fi
 if [ "$ran" -eq 0 ]; then
 	echo ">>> no test tools installed" >&2
 	exit 1
