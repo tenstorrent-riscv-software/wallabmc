@@ -41,6 +41,7 @@
     };
 };
 
+#if 0
 /*
  * Atlantis uses SPI NOR for the image-1 and image-scratch partitions for
  * over the air wallabmc firmware updates (DFU).
@@ -85,3 +86,4 @@
         };
     };
 };
+#endif
