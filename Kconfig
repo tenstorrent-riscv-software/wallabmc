@@ -223,15 +223,16 @@ config APP_HTTP
 	  if APP_HTTPS is enabled, otherwise it's always enabled.
 
 # Room for the captured Authorization, X-Auth-Code, Host headers at
-# HTTP_SERVER_MAX_HEADER_LEN. Bulk uploads also have a content-length.
+# HTTP_SERVER_MAX_HEADER_LEN, each stored as its name and value with NULs.
+# Bulk uploads also have a Content-Length and a Content-Range.
 config HTTP_SERVER_CAPTURE_HEADER_BUFFER_SIZE
 	int
-	default 256 if APP_HTTP_BULK_UPLOAD
+	default 320 if APP_HTTP_BULK_UPLOAD
 	default 192
 
 config HTTP_SERVER_CAPTURE_HEADER_COUNT
 	int
-	default 4 if APP_HTTP_BULK_UPLOAD
+	default 5 if APP_HTTP_BULK_UPLOAD
 	default 3
 
 # Multiple streams can concurrently access a resource which requires

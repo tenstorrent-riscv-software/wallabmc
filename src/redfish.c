@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 
 #include "main.h"
 #include "config.h"
@@ -2988,6 +2989,55 @@ static size_t get_content_length(const struct http_client_ctx *client)
 	return 0;
 }
 
+/*
+ * An image can be uploaded in pieces, each a POST with a Content-Range
+ * header, "bytes first-last/total", saying where it goes. The web UI does
+ * this because a browser can't limit the size of the TLS records it sends,
+ * and the BMC's TLS receive buffer is smaller than a record can be, so each
+ * request is kept small enough that no record can exceed it.
+ *
+ * Returns 0 with the fields filled, -ENOENT without the header, -EINVAL if
+ * it's malformed or the range doesn't fit the total.
+ */
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_range, "content-range");
+static int get_content_range(const struct http_client_ctx *client,
+			     size_t *first, size_t *last, size_t *total)
+{
+	size_t header_count = client->header_capture_ctx.count;
+	const struct http_header *headers = client->header_capture_ctx.headers;
+
+	for (unsigned int i = 0; i < header_count; i++) {
+		const struct http_header *h = &headers[i];
+		const char *p = h->value;
+		char *endptr;
+
+		if (strcmp(h->name, "content-range"))
+			continue;
+		if (strncmp(p, "bytes ", 6))
+			return -EINVAL;
+		p += 6;
+
+		if (!isdigit((unsigned char)*p))
+			return -EINVAL;
+		*first = strtoul(p, &endptr, 10);
+		if (*endptr != '-' || !isdigit((unsigned char)endptr[1]))
+			return -EINVAL;
+		*last = strtoul(endptr + 1, &endptr, 10);
+		if (*endptr != '/' || !isdigit((unsigned char)endptr[1]))
+			return -EINVAL;
+		*total = strtoul(endptr + 1, &endptr, 10);
+		if (*endptr != '\0')
+			return -EINVAL;
+
+		if (*last < *first || *last >= *total)
+			return -EINVAL;
+
+		return 0;
+	}
+
+	return -ENOENT;
+}
+
 /* POST UPDATE_SERVICE_PUSH_URI */
 static int update_service_upload_post_handler(struct http_client_ctx *client,
 			   enum http_transaction_status status,
@@ -2995,22 +3045,32 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 			   struct http_response_ctx *response_ctx,
 			   void *user_data)
 {
+	/*
+	 * The image is uploaded in one request, or in pieces, each a request
+	 * with a Content-Range, see get_content_range(). The upload state
+	 * lives across the requests of an upload in pieces, which must arrive
+	 * in order. A new upload, a request without a Content-Range or with
+	 * one starting at 0, abandons any upload in pieces that's under way.
+	 */
 	static struct flash_img_context flash_ctx;
-	static size_t content_length;
+	static size_t content_length;	/* The whole image */
+	static size_t received;		/* Of the whole image */
 	static size_t header_read;
 	static struct image_header hdr;
-	static bool upload_started;
-	static bool upload_failed;
+	static bool upload_started;	/* An image is being received */
+	static bool in_pieces;
+	static bool in_request;		/* This request's headers were accepted */
+	static bool upload_failed;	/* Discard the rest of this request */
 	static bool upload_header_valid;
 	int ret;
 
 	if (status == HTTP_SERVER_TRANSACTION_ABORTED ||
 	    status == HTTP_SERVER_TRANSACTION_COMPLETE) {
-		if (upload_started) {
-			if (status == HTTP_SERVER_TRANSACTION_ABORTED)
-				LOG_ERR("Firmware upload error: aborted");
+		if (in_request && status == HTTP_SERVER_TRANSACTION_ABORTED) {
+			LOG_ERR("Firmware upload error: aborted");
 			upload_started = false;
 		}
+		in_request = false;
 		upload_failed = false;
 		return 0;
 	}
@@ -3019,7 +3079,10 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 	if (upload_failed)
 		goto failed;
 
-	if (!upload_started) {
+	if (!in_request) {
+		size_t request_length, first = 0, last = 0, total = 0;
+		bool piece;
+
 		if (validate_and_set_headers(client, response_ctx, BIT(HTTP_POST)) < 0) {
 			LOG_ERR("Unsupported HTTP method");
 			upload_failed = true;
@@ -3031,32 +3094,67 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 			upload_failed = true;
 			return 0;
 		}
+		in_request = true;
 
-		content_length = get_content_length(client);
-		if (content_length == 0) {
+		request_length = get_content_length(client);
+		if (request_length == 0) {
 			LOG_ERR("Firmware upload error: no content-length provided");
 			response_ctx->status = HTTP_411_LENGTH_REQUIRED;
 			goto failed;
 		}
 
-		ret = flash_img_init(&flash_ctx);
-		if (ret) {
-			LOG_ERR("Firmware upload error: flash_img_init failed (err=%d)", ret);
-			response_ctx->status = HTTP_500_INTERNAL_SERVER_ERROR;
+		ret = get_content_range(client, &first, &last, &total);
+		if (ret == -EINVAL) {
+			LOG_ERR("Firmware upload error: bad content-range");
+			response_ctx->status = HTTP_416_RANGE_NOT_SATISFIABLE;
 			goto failed;
 		}
-		if (content_length > flash_ctx.flash_area->fa_size) {
-			LOG_ERR("Firmware upload of %zu bytes is larger than the %zu byte update slot",
-				content_length, flash_ctx.flash_area->fa_size);
-			response_ctx->status = HTTP_413_PAYLOAD_TOO_LARGE;
+		piece = (ret == 0);
+		if (piece && request_length != last - first + 1) {
+			LOG_ERR("Firmware upload error: content-range doesn't match the content-length");
+			response_ctx->status = HTTP_400_BAD_REQUEST;
 			goto failed;
 		}
 
-		LOG_INF("Firmware upload of %zu bytes starting", content_length);
-		upload_started = true;
-		upload_header_valid = false;
-		header_read = 0;
+		if (piece && first != 0) {
+			/* The next piece of an upload that's under way */
+			if (!upload_started || !in_pieces || total != content_length ||
+			    first != received) {
+				LOG_ERR("Firmware upload error: piece at %zu of %zu out of order, %zu of %zu received",
+					first, total, received, content_length);
+				response_ctx->status = HTTP_409_CONFLICT;
+				goto failed;
+			}
+		} else {
+			if (upload_started)
+				LOG_WRN("Firmware upload abandoned at %zu of %zu bytes",
+					received, content_length);
+			content_length = piece ? total : request_length;
+
+			ret = flash_img_init(&flash_ctx);
+			if (ret) {
+				LOG_ERR("Firmware upload error: flash_img_init failed (err=%d)", ret);
+				response_ctx->status = HTTP_500_INTERNAL_SERVER_ERROR;
+				goto failed;
+			}
+			if (content_length > flash_ctx.flash_area->fa_size) {
+				LOG_ERR("Firmware upload of %zu bytes is larger than the %zu byte update slot",
+					content_length, flash_ctx.flash_area->fa_size);
+				response_ctx->status = HTTP_413_PAYLOAD_TOO_LARGE;
+				goto failed;
+			}
+
+			LOG_INF("Firmware upload of %zu bytes starting%s", content_length,
+				piece ? " in pieces" : "");
+			upload_started = true;
+			in_pieces = piece;
+			upload_header_valid = false;
+			header_read = 0;
+			received = 0;
+		}
 	}
+
+	received += request_ctx->data_len;
 
 	/*
 	 * Accumulate requests until the image_header is filled, then write
@@ -3073,12 +3171,17 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 		header_read += to_read;
 
 		if (header_read < sizeof(hdr)) {
-			if (status == HTTP_SERVER_REQUEST_DATA_FINAL) {
-				LOG_ERR("Firmware upload image header is invalid, failing");
-				response_ctx->status = HTTP_400_BAD_REQUEST;
-				goto failed;
+			if (status != HTTP_SERVER_REQUEST_DATA_FINAL)
+				return 0;
+			if (in_pieces && received < content_length) {
+				/* A piece shorter than the header, the next is expected */
+				response_ctx->status = HTTP_204_NO_CONTENT;
+				response_ctx->final_chunk = true;
+				return 0;
 			}
-			return 0;
+			LOG_ERR("Firmware upload image header is invalid, failing");
+			response_ctx->status = HTTP_400_BAD_REQUEST;
+			goto failed;
 		}
 
 		if (hdr.ih_magic != IMAGE_MAGIC ||
@@ -3117,7 +3220,14 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 	}
 
 	if (status == HTTP_SERVER_REQUEST_DATA_FINAL) {
-		size_t received;
+		size_t written;
+
+		if (in_pieces && received < content_length) {
+			/* This piece is done, the next is expected */
+			response_ctx->status = HTTP_204_NO_CONTENT;
+			response_ctx->final_chunk = true;
+			return 0;
+		}
 
 		ret = flash_img_buffered_write(&flash_ctx, NULL, 0, true);
 		if (ret) {
@@ -3126,14 +3236,14 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 			goto failed;
 		}
 
-		received = flash_img_bytes_written(&flash_ctx);
-		if (received != content_length) {
-			LOG_ERR("Firmware upload received %zu bytes, aborting", received);
+		written = flash_img_bytes_written(&flash_ctx);
+		if (written != content_length) {
+			LOG_ERR("Firmware upload received %zu bytes, aborting", written);
 			response_ctx->status = HTTP_400_BAD_REQUEST;
 			goto failed;
 		}
 
-		LOG_INF("Firmware upload done %zu bytes, requesting boot upgrade", received);
+		LOG_INF("Firmware upload done %zu bytes, requesting boot upgrade", written);
 		ret = boot_request_upgrade(BOOT_UPGRADE_PERMANENT);
 		if (ret) {
 			LOG_ERR("Firmware upload error: boot_request_upgrade failed (err=%d)", ret);
@@ -3149,6 +3259,9 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 	return 0;
 
 failed:
+	/* A request that wasn't accepted doesn't abandon an upload in pieces */
+	if (in_request)
+		upload_started = false;
 	upload_failed = true;
 	response_ctx->final_chunk = true;
 	return 0;
