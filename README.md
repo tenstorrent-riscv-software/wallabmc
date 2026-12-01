@@ -156,6 +156,45 @@ the board specific documentation. In general though, boards tend to:
   connection.  See board specific documentation for details about how to use
   JTAG, console, flash, etc.
 
+### Online firmware updates
+
+WallaBMC supports online firmware updates (via the application rather than
+openocd/jtag) by uploading new firmware to flash slot1 partition and using
+mcuboot to switch to it on the next reboot.
+
+This requires supported board and a sysbuild build with mcuboot firmware
+and the first wallabmc flashed using ``west flash`` or similar. Then
+``build/wallabmc/zephyr/zephyr.signed.bin`` images can be uploaded via the
+webui or redfish.
+
+If the flash partition scheme or mcuboot options change, a full ``west flash``
+must be used.
+
+Firmware updates can be initiated via the Web UI, or with a Redfish HTTP push
+update: a ``POST`` of the image to the URI given by the ``HttpPushUri``
+property of ``/redfish/v1/UpdateService``, currently
+``/redfish/v1/UpdateService/upload``. Over HTTPS the image has to reach the
+BMC in TLS records of at most 4 KiB, which curl can't arrange, so use
+``scripts/fw-upload.py``, which sends it that way, checks the image header
+first, and can reboot the BMC afterwards (``--reboot``):
+
+```
+scripts/fw-upload.py -k https://<addr> build/wallabmc/zephyr/zephyr.signed.bin
+```
+
+Over plain HTTP, when the BMC serves it, curl works too:
+
+```
+curl -u admin:password -H 'Content-Type: application/octet-stream' \
+    --data-binary @build/wallabmc/zephyr/zephyr.signed.bin \
+    http://<addr>/redfish/v1/UpdateService/upload
+```
+
+The image can also be sent in pieces, in order, each a ``POST`` with a
+``Content-Range`` header (``bytes first-last/total``) saying where it goes.
+That is how the Web UI uploads it, since a browser can't limit the size of
+the TLS records it sends.
+
 ### BMC shell
 
 Most MCUs provide serial consoles via USB serial and via the Web UI. The Zephyr
