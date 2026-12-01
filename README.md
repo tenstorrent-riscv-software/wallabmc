@@ -173,21 +173,27 @@ must be used.
 Firmware updates can be initiated via the Web UI, or with a Redfish HTTP push
 update: a ``POST`` of the image to the URI given by the ``HttpPushUri``
 property of ``/redfish/v1/UpdateService``, currently
-``/redfish/v1/UpdateService/upload``.
-
-```
-curl -k -u admin:password -H 'Content-Type: application/octet-stream' \
-    --data-binary @build/wallabmc/zephyr/zephyr.signed.bin \
-    https://<addr>/redfish/v1/UpdateService/upload
-```
-
-or with ``scripts/fw-upload.py``, which checks the image header first, can
-limit the size of the TLS records sent to the BMC (``--chunk``), and can
-reboot the BMC afterwards (``--reboot``):
+``/redfish/v1/UpdateService/upload``. Over HTTPS the image has to reach the
+BMC in TLS records of at most 4 KiB, which curl can't arrange, so use
+``scripts/fw-upload.py``, which sends it that way, checks the image header
+first, and can reboot the BMC afterwards (``--reboot``):
 
 ```
 scripts/fw-upload.py -k https://<addr> build/wallabmc/zephyr/zephyr.signed.bin
 ```
+
+Over plain HTTP, when the BMC serves it, curl works too:
+
+```
+curl -u admin:password -H 'Content-Type: application/octet-stream' \
+    --data-binary @build/wallabmc/zephyr/zephyr.signed.bin \
+    http://<addr>/redfish/v1/UpdateService/upload
+```
+
+The image can also be sent in pieces, in order, each a ``POST`` with a
+``Content-Range`` header (``bytes first-last/total``) saying where it goes.
+That is how the Web UI uploads it, since a browser can't limit the size of
+the TLS records it sends.
 
 ### BMC shell
 

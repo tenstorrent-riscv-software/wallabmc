@@ -156,7 +156,6 @@ config MBEDTLS_DEBUG_LEVEL
 config MBEDTLS_HEAP_SIZE
 	int
 	depends on APP_CRYPTO
-	default 61440 if APP_HTTP_BULK_UPLOAD
 	default 57344 if APP_HTTPS_PUBLIC_KEY
 	default 49152
 
@@ -189,16 +188,14 @@ config APP_HTTP_BULK_UPLOAD
 	bool "Support large uploads (e.g., firmware) via HTTP/HTTPS"
 	depends on APP_HTTP || APP_HTTPS
 
-# The Kconfig comments for this option say TLS standards require
-# 16k size, but this requires several 16K allocations each for
-# send and recv on the heap so it's too large. Apparently browsers
-# negotiate smaller sizes, so 1500 should be okay there. Redfish
-# and curl with auth headers seem to require more (4096 works).
-# may require more?
+# A TLS record can carry 16 KiB, and mbedTLS rejects one larger than this
+# buffer, which every HTTPS connection has a copy of on the heap. The
+# requests the BMC gets fit in 4 KiB, Redfish and curl with auth headers
+# need more than 1500 bytes, and a firmware upload is sent in records or
+# requests that fit, see the UpdateService upload handler.
 config MBEDTLS_SSL_IN_CONTENT_LEN
 	int
 	depends on APP_CRYPTO
-	default 16384 if APP_HTTP_BULK_UPLOAD
 	default 4096
 
 config MBEDTLS_SSL_OUT_CONTENT_LEN
