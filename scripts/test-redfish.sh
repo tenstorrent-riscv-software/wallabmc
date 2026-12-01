@@ -11,7 +11,7 @@
 #
 # Usage: test-redfish.sh [--all] [IP]
 #   --all  Also run tests that change board state (power on/off/cycle)
-#   IP     Target device address (default: 192.168.1.110)
+#   IP     Target device address or hostname (default: 192.168.1.110)
 
 set -u
 
@@ -22,7 +22,7 @@ usage() {
 	cat <<'EOF'
 Usage: test-redfish.sh [--all] [IP]
   --all  Also run tests that change board state (power on/off/cycle)
-  IP     Target device address (default: 192.168.1.110)
+  IP     Target device address or hostname (default: 192.168.1.110)
 EOF
 }
 
@@ -197,7 +197,8 @@ run_hurl_redirect_tests() {
 	have hurl "hurl redirect" || return
 
 	echo ">>> hurl redirect tests"
-	hurl --variable host="$IP" --variable user="$USER:$PASS" --pretty -v \
+	hurl --variable host="$IP" --variable addr="$ADDR" \
+		--variable user="$USER:$PASS" --pretty -v \
 		--test "$HURL_REDIRECT_FILE" ||
 		fail "hurl redirect tests (exit $?)"
 	ran=$((ran + 1))
@@ -229,9 +230,9 @@ run_curl_redirect_tests() {
 
 	# Without a Host the redirect goes to the address the client
 	# connected to
-	check_redirect "HTTP/1.0 without Host" "https://$IP/redfish/v1" \
+	check_redirect "HTTP/1.0 without Host" "https://$ADDR/redfish/v1" \
 		--http1.0 -H "Host:" "http://$IP/redfish/v1"
-	check_redirect "HTTP/1.1 without Host" "https://$IP/redfish/v1" \
+	check_redirect "HTTP/1.1 without Host" "https://$ADDR/redfish/v1" \
 		--http1.1 -H "Host:" "http://$IP/redfish/v1"
 
 	if [ "$have_h2c" -eq 1 ]; then
@@ -239,8 +240,9 @@ run_curl_redirect_tests() {
 		check_redirect "h2c upgrade /" "https://$IP/" --http2 "http://$IP/"
 		check_redirect "h2c upgrade /redfish/v1" "https://$IP/redfish/v1" \
 			--http2 "http://$IP/redfish/v1"
-		# HTTP/2 has :authority instead of Host
-		check_redirect "h2c prior knowledge" "https://$IP/redfish/v1" \
+		# HTTP/2 has :authority instead of Host, so the redirect goes
+		# to the address the client connected to
+		check_redirect "h2c prior knowledge" "https://$ADDR/redfish/v1" \
 			--http2-prior-knowledge "http://$IP/redfish/v1"
 		check_redirect "h2c upgrade POST $reset" "https://$IP$reset" \
 			--http2 -X POST -d '{}' "http://$IP$reset"
@@ -274,9 +276,13 @@ else
 	have_h2c=0
 fi
 
-# Plain HTTP redirects to HTTPS when built with CONFIG_APP_HTTP=n.
+# Plain HTTP redirects to HTTPS when built with CONFIG_APP_HTTP=n. A request
+# without a usable Host is redirected to the address the client connected
+# to, which is only $IP when that's an IP address rather than a hostname, so
+# the address is taken from curl.
 http_redirects=0
-code="$(curl -s -o /dev/null -w '%{http_code}' "http://$IP/redfish/v1")"
+ADDR=""
+read -r code ADDR <<<"$(curl -s -o /dev/null -w '%{http_code} %{remote_ip}' "http://$IP/redfish/v1")"
 if [ "$code" = 308 ]; then
 	http_redirects=1
 	[ "$have_https" -eq 1 ] || fail "HTTP redirects to HTTPS but HTTPS isn't working"
