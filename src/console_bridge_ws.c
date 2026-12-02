@@ -57,6 +57,8 @@ struct host_websocket {
         struct zsock_pollfd fds[1];
 	bool new_client;
 	struct k_thread sender;
+	/** Replay the console history to the new client before live output */
+	bool history;
 };
 
 /*
@@ -178,7 +180,10 @@ static void socket_send_thread(void *a, void *unused1, void *unused2)
 
 		if (ws->new_client) {
 			ws->new_client = false;
-			pos = 0;
+			if (ws->history)
+				pos = 0;
+			else
+				console_seek_end(c, &pos);
 		}
 
 		ret = console_read(c, buf, sizeof(buf), &pos);
@@ -241,6 +246,37 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		console_write(ws->c, ws_recv_buf, ret);
 }
 
+/*
+ * The URL's query string, if any, is the request data of a websocket
+ * callback. "history=1" asks for the console history the BMC has kept
+ * ahead of live output, which the web UI uses so that a person sees what
+ * the host printed before they connected. A tool driving the console
+ * gets live output only, as the telnet bridge sends.
+ */
+static bool ws_wants_history(const struct http_request_ctx *request_ctx)
+{
+	static const char history[] = "history=1";
+	const char *p, *end;
+
+	if (request_ctx->data_len == 0 || request_ctx->data[0] != '?')
+		return false;
+
+	p = (const char *)request_ctx->data + 1;
+	end = (const char *)request_ctx->data + request_ctx->data_len;
+	while (p < end) {
+		const char *next = memchr(p, '&', end - p);
+
+		if (next == NULL)
+			next = end;
+		if (next - p == sizeof(history) - 1 &&
+		    memcmp(p, history, sizeof(history) - 1) == 0)
+			return true;
+		p = next + 1;
+	}
+
+	return false;
+}
+
 static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
 {
 	struct host_websocket *ctx = user_data;
@@ -271,6 +307,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 
 	ctx->fds[0].fd = ws_socket;
 	ctx->fds[0].events = ZSOCK_POLLIN;
+	ctx->history = ws_wants_history(request_ctx);
 	ctx->new_client = true;
 
 	ret = net_socket_service_register(ctx->svc, ctx->fds,
@@ -282,7 +319,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 
 	k_mutex_unlock(&ctx->lock);
 
-	LOG_INF("%s console: websocket client connected", ctx->c->name);
+	LOG_INF("%s console: websocket client connected%s", ctx->c->name, ctx->history ? " with history" : "");
 	k_event_post(&ctx->c->events, CONSOLE_EVENT_CLIENT_WS);
 
 	return 0;
