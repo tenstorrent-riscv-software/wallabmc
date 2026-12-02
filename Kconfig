@@ -3,6 +3,17 @@
 
 mainmenu "WallaBMC"
 
+# The DT_COMPAT_* names and DT_HAS_*_ENABLED symbols of the devicetree's
+# compatibles. Kconfig.zephyr reads this file as well, at the end of this
+# one, but the limits below count devicetree nodes with
+# dt_compat_enabled_num: that takes the name of a compatible from here
+# and, done before these symbols are set, would turn its DT_HAS symbol on
+# for a board with no such node.
+osource "$(KCONFIG_BINARY_DIR)/Kconfig.dts"
+
+# JTAG chains: the wallabmc,jtag-gpio nodes of the devicetree
+N_JTAGS := $(dt_compat_enabled_num,$(DT_COMPAT_WALLABMC_JTAG_GPIO))
+
 # This UUID should not be changed, it is a namespace from which
 # to generate other UUIDs for WallaBMC.
 config WALLABMC_UUID_NS
@@ -456,15 +467,16 @@ config NET_SOCKETS_SERVICE_STACK_SIZE
 	default 3072 if APP_CRYPTO
 	default 1536
 
+# Each JTAG chain has a TCP listener and one client at a time
 config NET_MAX_CONTEXTS
 	int
 	depends on HTTP_SERVER
-	default 12
+	default $(add, 10, $(mul, 2, $(N_JTAGS)))
 
 config NET_MAX_CONN
 	int
 	depends on HTTP_SERVER
-	default 16
+	default $(add, 14, $(mul, 2, $(N_JTAGS)))
 
 config ZVFS_EVENTFD_MAX
 	int
@@ -581,14 +593,14 @@ config DEFAULT_WIFI_PASSWORD
 
 config JTAG
 	bool "JTAG support"
-	depends on $(dt_path_enabled,/jtag)
+	depends on DT_HAS_WALLABMC_JTAG_GPIO_ENABLED
 	default y
 
 if JTAG
 
 config JTAG_DAEMON_STACK_SIZE
-	int "JTAG daemon stack size"
-	default 1024
+	int "JTAG daemon stack size, per chain"
+	default 2048
 
 config JTAG_DAEMON_PRIORITY
 	int "JTAG daemon priority"
