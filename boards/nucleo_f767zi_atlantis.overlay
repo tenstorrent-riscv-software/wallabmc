@@ -2,6 +2,19 @@
 
 #include "nucleo_stm32f7_wallabmc.dtsi"
 
+/ {
+    console_rcpu: console-rcpu {
+        compatible = "wallabmc,console-uart";
+        label = "RCPU";
+        uart = <&usart2>;
+    };
+};
+
+&usart2 {
+	current-speed = <115200>;
+	status = "okay";
+};
+
 /*
  * Use the Atlantis flash layout rather than the Nucleo one. Keep this the
  * same as boards/tenstorrent/common/atlantis_wallabmc.dtsi.
