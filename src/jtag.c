@@ -15,38 +15,13 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 
 #include <zephyr/posix/fcntl.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/net/socket.h>
 #include <zephyr/sys/barrier.h>
 #include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
-#include <sys/socket.h>
 
-#define JTAG_PORT 7777
-#define JTAG_MAX_SELECT 4
-#define JTAG_CMD_BUF 64
-
-struct jtag {
-	const char *name;
-	struct gpio_dt_spec tck;
-	struct gpio_dt_spec tms;
-	struct gpio_dt_spec tdi;
-	struct gpio_dt_spec tdo;
-	struct gpio_dt_spec trst;	/* port NULL without a trst line */
-	struct gpio_dt_spec select[JTAG_MAX_SELECT];
-	uint8_t nselect;
-	uint8_t select_mcu;
-	int8_t select_idle;		/* -1 leaves the lines as inputs */
-
-	int tck_prev;
-	bool srst_warned;
-	bool swd_warned;
-
-	bool enabled;
-	uint16_t listen_port;
-	int listen_fd;
-	int client_fd;
-};
+#include "jtag.h"
+#include "jtag_server_tcp.h"
 
 #define NODE_NAME(node) DT_PROP(node, label)
 #define JTAG_SELECT(node, prop, idx)						\
@@ -83,23 +58,39 @@ static struct jtag jtags[] = {
 	DT_FOREACH_STATUS_OKAY(wallabmc_jtag_gpio, JTAG_DEFINE)
 };
 
-#define NJTAG DT_NUM_INST_STATUS_OKAY(wallabmc_jtag_gpio)
-
-K_THREAD_STACK_DEFINE(jtag_thread_stack, CONFIG_JTAG_DAEMON_STACK_SIZE);
-static struct k_thread jtag_thread;
-
+static struct jtag *jtags_enabled[NJTAG];
 static int nr_jtag_enabled;
 
-/* 1 for the listen-fd and 1 for the client-fd, per JTAG port */
-static struct zsock_pollfd poll_fds[NJTAG*2];
-static struct zsock_pollfd *poll_fds_client;
-static int nr_poll_fds;
+int jtag_get_nr_enabled(void)
+{
+	return nr_jtag_enabled;
+}
+
+struct jtag *jtag_get_port(unsigned n)
+{
+	if (n >= nr_jtag_enabled)
+		return NULL;
+	return jtags_enabled[n];
+}
+
+bool jtag_port_claim(struct jtag *jtag)
+{
+	if (jtag->claimed)
+		return false;
+	jtag->claimed = true;
+	return true;
+}
+
+void jtag_port_release(struct jtag *jtag)
+{
+	jtag->claimed = false;
+}
 
 /*
  * Point the mux at the MCU (value = select_mcu) or back to its idle
  * source; a negative value leaves the lines as inputs.
  */
-static void jtag_select(struct jtag *jtag, int value)
+void jtag_select(struct jtag *jtag, int value)
 {
 	for (int i = 0; i < jtag->nselect; i++) {
 		gpio_flags_t flags = GPIO_INPUT;
@@ -113,7 +104,7 @@ static void jtag_select(struct jtag *jtag, int value)
 }
 
 /* Make the JTAG pins high impedance */
-static void jtag_pins_disable(struct jtag *jtag)
+void jtag_pins_disable(struct jtag *jtag)
 {
 	gpio_pin_configure_dt(&jtag->tck, GPIO_INPUT);
 	gpio_pin_configure_dt(&jtag->tms, GPIO_INPUT);
@@ -125,7 +116,7 @@ static void jtag_pins_disable(struct jtag *jtag)
 }
 
 /* Drive TCK and TDI low, TMS high and release TRST */
-static void jtag_pins_enable(struct jtag *jtag)
+void jtag_pins_enable(struct jtag *jtag)
 {
 	gpio_pin_configure_dt(&jtag->tck, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&jtag->tms, GPIO_OUTPUT_ACTIVE);
@@ -216,7 +207,7 @@ static void jtag_set_pins(struct jtag *jtag, uint8_t pins)
  * Perform an OpenOCD remote_bitbang command.
  * Returns false on quit.
  */
-static bool jtag_remote_bitbang(struct jtag *jtag, char cmd, bool *has_reply, char *reply)
+bool jtag_remote_bitbang(struct jtag *jtag, char cmd, bool *has_reply, char *reply)
 {
 	*has_reply = false;
 
@@ -302,171 +293,10 @@ static bool jtag_remote_bitbang(struct jtag *jtag, char cmd, bool *has_reply, ch
 	return true;
 }
 
-static void jtag_handle_listen(int i, short revents)
-{
-	struct jtag *jtag = &jtags[i];
-	struct sockaddr_in addr;
-	socklen_t addr_len = sizeof(addr);
-	int client_fd;
-
-	if (revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
-		/* What to do here? */
-		LOG_ERR("%s: zsock_poll() failed listener revents=%x", jtag->name, revents);
-		return;
-	}
-
-	if (!(revents & ZSOCK_POLLIN))
-		return;
-
-	client_fd = accept(jtag->listen_fd, (struct sockaddr *)&addr, &addr_len);
-	if (fd < 0) {
-		LOG_ERR("%s: accept() failed: %d", jtag->name, errno);
-		return;
-	}
-
-	if (jtag->client_fd != -1) {
-		LOG_INF("%s: client already attached, closing connection", jtag->name);
-		close(client_fd);
-		return;
-	}
-
-	int opt = 1;
-	if (setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("%s: failed to set TCP_NODELAY: %d", jtag->name, errno);
-	}
-
-	/*
-	 * A peer that vanishes without closing would otherwise hold the
-	 * chain and the mux for ever. prj.conf has the probe times.
-	 */
-	if (setsockopt(client_fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("%s: failed to set SO_KEEPALIVE: %d", jtag->name, errno);
-	}
-
-	LOG_INF("%s: client connected", jtag->name);
-
-	jtag_pins_enable(jtag);
-	jtag_select(jtag, jtag->select_mcu);
-	jtag->client_fd = client_fd;
-	poll_fds_client[i].fd = client_fd;
-}
-
-static int jtag_send_all(int fd, const char *buf, size_t len)
-{
-	while (len > 0) {
-		int rc = send(fd, buf, len, 0);
-
-		if (rc <= 0) {
-			return -1;
-		}
-		buf += rc;
-		len -= rc;
-	}
-
-	return 0;
-}
-
-/*
- * Serve one client socket with data ready. OpenOCD writes commands in bursts
- * and reads the replies to its 'R' commands afterwards, so replies are
- * collected and sent once per received chunk. Every command is one byte and
- * the only bytes ever sent back are the '0' or '1' answers to 'R' and the '0'
- * that refuses an SWD read.
- */
-static void jtag_handle_client(int i, short revents)
-{
-	struct jtag *jtag = &jtags[i];
-
-	if (revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
-		LOG_INF("zsock_poll() JTAG %d client error revents=%x, closing", i, revents);
-disconnect:
-		jtag_select(jtag, jtag->select_idle);
-		jtag_pins_disable(jtag);
-		jtag->client_fd = -1;
-		poll_fds_client[i].fd = -1;
-		return;
-	}
-
-	if (!(revents & ZSOCK_POLLIN))
-		return;
-
-	unsigned char cmds[JTAG_CMD_BUF];
-	char replies[JTAG_CMD_BUF];
-	size_t nreplies = 0;
-	bool quit = false;
-	int rc;
-
-	rc = recv(jtag->client_fd, cmds, sizeof(cmds), 0);
-	if (rc <= 0) {
-		if (rc == 0) {
-			LOG_INF("%s: client disconnected", jtag->name);
-		} else {
-			LOG_WRN("%s: client recv() error: %d", jtag->name, errno);
-		}
-		goto disconnect;
-	}
-
-	for (int n = 0; n < rc && !quit; n++) {
-		unsigned char cmd = cmds[n];
-		unsigned char reply;
-		bool has_reply;
-
-		if (!jtag_remote_bitbang(jtag, cmd, &has_reply, &reply)) {
-			LOG_INF("%s: client sent Quit.", jtag->name);
-			quit = true; /* once the replies to what came before it have gone */
-		} else if (has_reply)
-			replies[nreplies++] = reply;
-
-	}
-
-	if (nreplies > 0 && jtag_send_all(jtag->client_fd, replies, nreplies) < 0) {
-		LOG_WRN("%s: client send() error: %d", jtag->name, errno);
-		goto disconnect;
-	}
-	if (quit)
-		goto disconnect;
-}
-
-static void jtag_daemon_thread(void *a, void *b, void *c)
-{
-	while (1) {
-		int ready;
-
-		ready = zsock_poll(poll_fds, nr_poll_fds, -1);
-		if (ready < 0) {
-			LOG_ERR("zsock_poll() failed: %d", errno);
-			continue;
-		}
-
-		for (int i = 0; i < nr_poll_fds; i++) {
-			short revents = poll_fds[i].revents;
-
-			if (poll_fds[i].fd == -1)
-				continue;
-			if (revents == 0)
-				continue;
-			poll_fds[i].revents = 0;
-
-			if (i < nr_jtag_enabled)
-				jtag_handle_listen(i, revents);
-			else
-				jtag_handle_client(i - nr_jtag_enabled, revents);
-		}
-	}
-}
-
 int jtag_init(void)
 {
 	for (size_t i = 0; i < NJTAG; i++) {
-		poll_fds[i].fd = -1;
-		poll_fds[i].events = ZSOCK_POLLIN | ZSOCK_POLLPRI |
-				     ZSOCK_POLLERR | ZSOCK_POLLHUP;
-	}
-
-	for (size_t i = 0; i < NJTAG; i++) {
 		struct jtag *jtag = &jtags[i];
-		int listen_fd;
-		struct sockaddr_in server_addr;
 
 		if (!jtag_pins_ready(jtag)) {
 			LOG_ERR("%s: JTAG GPIO devices not ready, chain not served", jtag->name);
@@ -478,52 +308,14 @@ int jtag_init(void)
 		jtag_select(jtag, jtag->select_idle);
 
 		jtag->enabled = true;
-		jtag->listen_port = JTAG_PORT + i;
-
-		listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		if (listen_fd < 0) {
-			LOG_ERR("socket() failed: %d", errno);
-			continue;
-		}
-
-		memset(&server_addr, 0, sizeof(server_addr));
-		server_addr.sin_family = AF_INET;
-		server_addr.sin_port = htons(jtag->listen_port);
-		server_addr.sin_addr.s_addr = INADDR_ANY;
-
-		if (bind(listen_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-			LOG_ERR("bind() failed: %d", errno);
-			close(listen_fd);
-			continue;
-		}
-
-		if (listen(listen_fd, 1) < 0) {
-			LOG_ERR("listen() failed: %d", errno);
-			close(listen_fd);
-			continue;
-		}
-		LOG_INF("JTAG interface: %s listening on port %u\n", jtag->name, jtag->listen_port);
-
-		jtag->listen_fd = listen_fd;
-		jtag->client_fd = -1;
-		poll_fds[nr_jtag_enabled].fd = listen_fd;
+		jtags_enabled[nr_jtag_enabled] = jtag;
 		nr_jtag_enabled++;
 	}
-	nr_poll_fds = nr_jtag_enabled * 2;
-	poll_fds_client = &poll_fds[nr_jtag_enabled];
 
-	if (!nr_jtag_enabled) {
+	if (!nr_jtag_enabled)
 		LOG_INF("No JTAG interfaces.");
-		return 0;
-	}
 
-	k_thread_create(&jtag_thread,
-			jtag_thread_stack,
-			CONFIG_JTAG_DAEMON_STACK_SIZE,
-			jtag_daemon_thread,
-			NULL, NULL, NULL,
-			CONFIG_JTAG_DAEMON_PRIORITY, 0, K_NO_WAIT);
-	k_thread_name_set(&jtag_thread, "JTAG server");
+	jtag_server_tcp_init();
 
 	return 0;
 }
