@@ -5,6 +5,9 @@
 #ifndef __POWER_H__
 #define __POWER_H__
 
+#include <zephyr/devicetree.h>
+#include <zephyr/sys/util.h>
+
 int power_init(void);
 int reset_init(void);
 int power_auto_poweron(void);
@@ -44,5 +47,37 @@ int host_power_state(void);
  * behind the BMC's back and its power-good input lags the press.
  */
 int host_power_lockout(bool lockout);
+
+/*
+ * The rail of a wallabmc,power-rail node, which power.c defines, for a
+ * list that is given to power_hold_rails()
+ */
+struct power_rail;
+#define POWER_RAIL(node) UTIL_CAT(power_rail_, DT_DEP_ORD(node))
+#define POWER_RAIL_DECLARE(node) extern const struct power_rail POWER_RAIL(node);
+DT_FOREACH_STATUS_OKAY(wallabmc_power_rail, POWER_RAIL_DECLARE)
+
+/*
+ * For a borrower whose hardware is fed from host rails, which it lists
+ * in the order they come up. Between host_power_lockout(true) and
+ * host_power_lockout(false), bring up the count rails of the list with
+ * the host held in reset, or take them down again (count 0, which does
+ * nothing when none are held). Waits for a power operation in progress.
+ * A rail that does not come up fails the call and takes every rail
+ * down. While rails are held the host still reads as off and a power
+ * off is refused with -EBUSY, so that it cannot cut the borrower's
+ * power: release the rails before the lockout. -EPERM without the
+ * lockout or with rails already held, -EINVAL for a rail that is not in
+ * the power-on sequence, whose power off is what takes a rail down,
+ * -ENOTSUP on a momentary-button board.
+ */
+int power_hold_rails(const struct power_rail *const *rails, unsigned int count);
+
+/*
+ * For the fatal error handler, where nothing may sleep or take a lock:
+ * take down the rails that are held for a borrower, which has stopped
+ * with everything else. A host that is on is left as it is.
+ */
+void power_panic(void);
 
 #endif

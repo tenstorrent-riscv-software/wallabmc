@@ -188,6 +188,7 @@ void k_sys_fatal_error_handler(unsigned int reason,
 	LOG_PANIC();
 	LOG_ERR("Halting system!");
 	(void)irq_lock();
+	power_panic();
 	status_led_panic();
 	for (;;)
 		;
