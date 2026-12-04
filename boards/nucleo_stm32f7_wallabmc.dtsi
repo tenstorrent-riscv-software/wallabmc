@@ -8,6 +8,7 @@
 
     jtag: jtag {
         compatible = "wallabmc,jtag-gpio";
+        label = "Host";
 
         tck-gpios = <&gpioe  2 GPIO_ACTIVE_HIGH>;
         tms-gpios = <&gpioe  3 GPIO_ACTIVE_HIGH>;
