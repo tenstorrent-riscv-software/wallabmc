@@ -10,6 +10,7 @@
 
     jtag: jtag {
         compatible = "wallabmc,jtag-gpio";
+        label = "Host";
 
         // not connected for now
         tck-gpios = <&gpioe  0 GPIO_ACTIVE_HIGH>;
