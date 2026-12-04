@@ -131,6 +131,26 @@
 		mux-select = <&sys_uart_sel0>;
 	};
 
+	/*
+	 * SD slot S2 through mux U20. The BMC takes the slot only while
+	 * the host is off, when the slot, U20 and their pull-ups have no
+	 * power: they are on DVDD_3V3, one of the outputs of the MPM54304,
+	 * so a job holds the rails up as far as that one. Each board lists
+	 * them, as it does its power-on sequence. Disabled here; the SLT
+	 * enables it.
+	 */
+	sd_slot: sd-slot {
+		compatible = "wallabmc,sd-slot";
+		label = "S2";
+		disk = <&sdmmc1>;
+		enable = <&sdio_mux_en>;
+		select = <&sdio_mux_in1 &sdio_mux_in2>;
+		select-mcu = <3>;
+		select-idle = <0>;
+		card-detect = <&sdio1_det>;
+		status = "disabled";
+	};
+
 	aliases {
 		reset-gpio-1 = &sys_rstn;
 		status-led = &green_led;

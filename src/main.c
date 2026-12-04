@@ -24,6 +24,7 @@ LOG_MODULE_REGISTER(wallabmc, LOG_LEVEL_INF);
 #include "rtc.h"
 #include "sensors.h"
 #include "jtag.h"
+#include "sd.h"
 #include "console_logger.h"
 #include "console_bridge.h"
 #include "console_bridge_ws.h"
@@ -188,6 +189,7 @@ void k_sys_fatal_error_handler(unsigned int reason,
 	LOG_PANIC();
 	LOG_ERR("Halting system!");
 	(void)irq_lock();
+	power_panic();
 	status_led_panic();
 	for (;;)
 		;
@@ -481,6 +483,12 @@ int main(void)
 	LOG_DBG("JTAG init");
 	if (jtag_init() < 0) {
 		LOG_ERR("JTAG init failed");
+		fail_status = true;
+	}
+
+	LOG_DBG("SD init");
+	if (sd_slot_init() < 0) {
+		LOG_ERR("SD init failed");
 		fail_status = true;
 	}
 

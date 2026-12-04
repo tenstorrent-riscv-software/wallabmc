@@ -18,6 +18,7 @@ WallaBMC is designed for embedded systems requiring BMC capabilities without the
 * **Persistent Configuration**: Settings stored across reboots
 * **Host Power Control**: Power on/off management for host systems
 * **Host Consoles**: Serial console access
+* **SD Card Imaging**: Write a raw image to a host SD card over the network ([Writing an SD card](#writing-an-sd-card))
 
 ### Hardware Support
 
@@ -250,6 +251,66 @@ certificates](docs/https-certificates.md).
   over-temperature line) asserts, and, with a ``reset-gpio-1`` alias,
   hold the host in reset until the last rail is up; see
   [the bindings](dts/bindings/).
+* ``sd`` shows what the writer of the host's SD card is doing, probes
+  the card and stops a job; see
+  [Writing an SD card](#writing-an-sd-card).
+
+### Writing an SD card
+
+The BMC can write a raw image to the host's SD card while the host is
+off. **Everything on the card is overwritten.**
+[sd-write.py](scripts/sd-write.py) sends the image and checks the
+result:
+
+```
+scripts/sd-write.py --insecure --password-file pw.txt <bmc> os.img
+```
+
+``<bmc>`` is the BMC's address or name, ``pw.txt`` a file that holds
+its admin password and ``os.img`` the image. ``--insecure`` accepts the
+BMC's self-signed certificate. The tool prints how far the upload and
+then the read-back of the card are. Its last line is ``ok, crc32`` and
+a number, once the BMC has written the card, read it back and found it
+the same.
+
+In the BMC shell, ``power state`` says whether the host is off and
+``power off`` turns it off. ``sd status`` shows the progress of a write
+and the last result, ``sd probe`` checks that a card answers without
+writing to it, and ``sd abort`` stops a write.
+
+* Host power on is refused until the write is over.
+* A write that fails part-way leaves the card without a partition
+  table, so that a half-written card does not look like a whole one.
+* If the tool ends with ``sd-write:`` and a reason such as ``card init
+  failed``, or ``sd status`` says that a write has stalled, see
+  [When a write fails or stalls](docs/sd-card.md#when-a-write-fails-or-stalls).
+
+The Atlantis SLT has a slot for this, S2
+([atlantis_slt_mcu.md](boards/atlantis_slt_mcu.md#sd-card-slot)), and
+the Nucleo F7 builds take a card breakout
+([nucleo_f7.md](boards/nucleo_f7.md#sd-card-breakout)). The Atlantis
+EVB describes the same slot and keeps it disabled. On an Atlantis SLT
+whose slot has never been used, validate the slot first: see
+[below](#validating-the-sd-card-slot-at-board-bring-up).
+
+[The SD card writer](docs/sd-card.md) has the rest: what the BMC does
+during a write, the HTTP endpoints, and how to test a change to the
+writer.
+
+### Validating the SD card slot at board bring-up
+
+On a new Atlantis SLT board, validate the slot before the first write.
+[docs/sd-slt.md](docs/sd-slt.md) is the procedure, and its scripts are
+in [scripts/bringup](scripts/bringup/). The validation overwrites the
+card. Read the procedure's "Before you start" first: every use of
+the slot powers part of the host, with the SoC in reset, and that needs
+somebody's leave. The first step then powers the slot for a meter and
+writes nothing. ``<tty>`` is the BMC's serial console, where the test
+types the shell's ``sd`` commands:
+
+```
+scripts/bringup/test-sd.py --tty <tty> <bmc> hold
+```
 
 ## Contributing
 

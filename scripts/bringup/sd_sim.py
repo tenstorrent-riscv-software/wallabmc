@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""sd_sim.py [options] [FAULT ...]
+
+A simulated board with the SD card writer, for trying
+scripts/bringup/test-sd.py and scripts/sd-write.py without a board, and
+for seeing what they say about a faulty one. It answers the writer's HTTP
+endpoints, on 127.0.0.1 only and over plain HTTP, over a card that it
+keeps in RAM or in a file, and the sd commands of the BMC's shell on a
+pseudo-terminal that is its console. scripts/bringup/run_sd_selftest.py
+runs the test against it. docs/sd-slt.md, "Try it without a board", says
+more.
+
+It does not run the firmware, which is tested on QEMU by
+scripts/run_qemu_ci.py and scripts/run_qemu_sd.py. src/sd.c is the
+authority: this follows it state for state and error for error, and knows
+nothing of a real board's timing or wiring.
+
+    sd_sim.py                       a healthy Atlantis SLT with a card in
+                                    slot S2, password sim
+    sd_sim.py no-card               the same board with its slot empty
+    sd_sim.py --nucleo write=300000
+
+It prints the name of its console. Then, in another terminal, with that
+name for TTY:
+
+    scripts/bringup/test-sd.py --tty TTY http://127.0.0.1:8480
+
+A FAULT is a name, some with =VALUE:
+
+    host-on        the host is on: every job is refused
+    power-busy     a host power operation is in progress, whenever asked
+    busy           another client holds the slot, for a measurement
+    no-service     this firmware has no card writer: no /sd
+    https-only     this firmware serves HTTPS, and answers here only with
+                   a redirect to it
+    auto-on        auto power-on is enabled: the host is on after a reset
+    rails          the slot's rail does not come up
+    no-card        the slot is empty
+    no-answer      card detect says a card is there and none answers
+    no-data        a card answers and sends no data: its initialisation
+                   stands still until the SD controller gives up
+    no-detect      this image has no card-detect line, as the stand-in's
+    cd-stuck       card detect says present whatever the slot holds
+    cd-inverted    card detect reads the wrong way round
+    read           no read of the card works: not even the first
+    read=N         a read fails once N bytes of an image are read back
+    write=N        a write fails once N bytes of an image are written
+    verify=OFF     the card does not keep the byte at OFF of what it is
+                   written
+    pattern        data that is all 0f is not taken by the card
+    slow-card      the card takes seven seconds to initialise: longer
+                   than the BMC keeps an upload waiting
+    stall=N        the card stops answering after N bytes of a write: the
+                   job never ends and is reported stalled
+    timeout=N      the card takes no more data after N bytes of a write:
+                   the job stands still until the SD controller gives up,
+                   then fails as a write
+    left           a write that an earlier client left stands still in
+                   the slot, until the SD controller gives up on it
+    reset=N        the BMC resets after N bytes of a write: for 3 s it
+                   answers nothing, then it knows of no job
+    reset-probe    the BMC resets when a probe has brought the rails up
+    hot-reset      the BMC resets when the card is put back into the slot
+    gone=N         after N bytes of a write the BMC is gone for good
+    interlock      host power on is not refused while a job runs
+    off-works      a power off is not refused while a job holds the rail
+    lines=ABCD     the BMC's data lines D0 to D3 reach the card's lines
+                   A, B, C and D (0213: D1 and D2 are swapped): what
+                   the card holds reads differently anywhere else
+    rxerr          the Ethernet driver runs out of receive buffers during
+                   a write of a megabyte or more
+
+POST /sim/card with {"present": false} takes the card out of the slot and
+with true puts it back; GET /sim/state says what the simulated board has
+done. Neither is the firmware's.
+"""
+import argparse
+import base64
+import http.server
+import json
+import os
+import re
+import sys
+import threading
+import time
+import tty
+import zlib
+
+MIB = 1024 * 1024
+SECTOR = 512
+CHUNK = 8192            # CONFIG_APP_SD_CHUNK_SIZE
+UPLOAD_S = 60           # SD_UPLOAD_S
+ROOM_S = 5              # SD_ROOM_MS
+# The errors a job of this board can end in, as src/sd.c spells them
+ERRORS = ("slot power failed", "no card", "card init failed", "read failed", "write failed",
+          "image larger than card", "aborted", "upload stalled", "upload ended early",
+          "verify mismatch")
+
+
+def line_table(to):
+    """The bytes with, in each half, bit i moved to bit to[i]: what a card
+    receives whose line to[i] is the BMC's line i"""
+    def half(x):
+        return sum(((x >> i) & 1) << to[i] for i in range(4))
+    return bytes(half(v >> 4) << 4 | half(v & 15) for v in range(256))
+
+
+class Card:
+    """What the slot holds: megabytes that were written, in RAM or in a file"""
+
+    def __init__(self, size, path):
+        self.size = size
+        self.present = True
+        self.chunks = {}
+        self.fd = None
+        self.written = 0
+        if path:
+            self.fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+    def write(self, off, data):
+        self.written += len(data)
+        if self.fd is not None:
+            os.pwrite(self.fd, data, off)
+            return
+        pos = 0
+        while pos < len(data):
+            c, at = divmod(off + pos, MIB)
+            n = min(MIB - at, len(data) - pos)
+            if c not in self.chunks:
+                self.chunks[c] = bytearray(MIB)
+            self.chunks[c][at:at + n] = data[pos:pos + n]
+            pos += n
+
+    def read(self, off, n):
+        if self.fd is not None:
+            return os.pread(self.fd, n, off).ljust(n, b"\0")
+        out = bytearray()
+        while len(out) < n:
+            c, at = divmod(off + len(out), MIB)
+            m = min(MIB - at, n - len(out))
+            chunk = self.chunks.get(c)
+            out += chunk[at:at + m] if chunk else bytes(m)
+        return bytes(out)
+
+
+class Feed:
+    """The image on its way from the thread of the request to that of the
+    job, as sd_in in src/sd.c: the job says how much it wants and sleeps
+    until it has it, the request sleeps while the job is busy."""
+
+    def __init__(self, size):
+        self.cond = threading.Condition()
+        self.want = 0
+        self.buf = b""
+        self.size = size
+        self.left = size        # bytes the sender still owes
+        self.stamp = 0.0
+        self.open = size > 0
+        self.end = False        # the sender has no more
+        # Once it takes none: None, or what went wrong. A job that is no
+        # write has nothing for a sender that an earlier one left
+        self.ret = None if size else "EPIPE"
+
+    def fill(self, n, aborted, over):
+        """sd_fill(): the next n bytes of the image, or the error the wait
+        for them ended with. over: this job is no longer the BMC's."""
+        with self.cond:
+            self.buf = b""
+            self.want = n
+            self.stamp = time.monotonic()
+            self.cond.notify_all()
+            while len(self.buf) < n:
+                error = None
+                if over():
+                    error = "reset"
+                elif aborted():
+                    error = "aborted"
+                elif self.end:
+                    error = "upload ended early"
+                elif time.monotonic() - self.stamp > UPLOAD_S:
+                    error = "upload stalled"
+                if error:
+                    self.want = 0
+                    self.buf = b""
+                    return None, error
+                self.cond.wait(0.05)
+            data, self.buf, self.want = self.buf, b"", 0
+            return data, None
+
+    def push(self, data):
+        """sd_write_data(): 0 more is wanted, 1 the card has all of the
+        image, or the name of what stopped it"""
+        end = time.monotonic() + ROOM_S     # one limit, however often it waits
+        with self.cond:
+            if self.open and len(data) > self.left:
+                return "EMSGSIZE"
+            while True:
+                if not self.open:
+                    return self.ret if self.ret else "EMSGSIZE" if data else 1
+                if data and len(self.buf) < self.want:
+                    n = min(len(data), self.want - len(self.buf))
+                    self.buf += data[:n]
+                    self.left -= n
+                    self.stamp = time.monotonic()
+                    data = data[n:]
+                    if len(self.buf) == self.want:
+                        self.cond.notify_all()
+                    continue
+                if not data and self.left > 0:
+                    return 0
+                if not self.cond.wait(max(0, end - time.monotonic())) and \
+                        time.monotonic() >= end:
+                    # With every byte handed over, it is the card's last
+                    # write that takes its time
+                    return "ETIMEDOUT" if data else "EINPROGRESS"
+
+    def stop(self):
+        """sd_write_end()"""
+        with self.cond:
+            self.end = True
+            self.cond.notify_all()
+
+    def next(self):
+        """sd_write_next(): the size of the write that takes data and the
+        offset of the next byte it takes, or None where none does"""
+        with self.cond:
+            if self.open and not self.end:
+                return self.size, self.size - self.left
+            return None
+
+    def close(self, ret):
+        """sd_in_close()"""
+        with self.cond:
+            if self.open:
+                self.open = False
+                self.ret = ret
+                self.cond.notify_all()
+
+
+class Board:
+    def __init__(self, a, faults):
+        self.a = a
+        self.f = faults
+        self.card = Card(a.card_size, a.card)
+        self.lock = threading.Lock()
+        self.console = None     # the pty's master end
+        self.verify = False     # the write is, or was, read back
+        self.t0 = time.monotonic()
+        self.down = 0.0         # no HTTP answer until then: a BMC that resets
+        self.power_ups = 0
+        self.jobs = 0
+        self.boot()
+        if "host-on" in faults:
+            self.host_on = True
+        if "no-card" in faults:
+            self.card.present = False
+        self.to_card = self.from_card = None
+        if "lines" in faults:
+            to = [int(c) for c in faults["lines"]]
+            self.to_card = line_table(to)
+            self.from_card = line_table([to.index(i) for i in range(4)])
+        if "busy" in faults:
+            self.state, self.hold = "holding", True
+        if "left" in faults:
+            self.state, self.size, self.stuck = "writing", 4096, True
+            self.alive -= a.stalled_after
+            threading.Thread(target=self.give_up, args=(self.gen,), daemon=True).start()
+
+    def give_up(self, gen):
+        """A write to a card that takes no more data: the job stands still
+        until the SD controller gives up on it"""
+        self.stuck = True
+        time.sleep(self.a.data_timeout)
+        self.log("err", "stm32_sdmmc", "sd write error 4")
+        return self.end(gen, "write failed")
+
+    def boot(self):
+        """What a reset of the BMC leaves"""
+        self.gen = getattr(self, "gen", 0) + 1
+        self.state = "idle"
+        self.result = "none"
+        self.error = ""
+        self.size = 0
+        self.done = 0
+        self.card_size = 0
+        self.crc = 0
+        self.card_detect = ""
+        self.boot_sig = False
+        self.abort = False
+        self.alive = time.monotonic()
+        self.stuck = False
+        self.host_on = False
+        self.rails = False
+        self.hold = False
+        self.feed = Feed(0)
+        self.uploading = False  # a request holds POST /sd/write
+
+    # ---------------------------------------------------------- the console
+
+    def log(self, level, module, text):
+        """A line of the BMC's log, on the console if there is one"""
+        if self.console is None:
+            return
+        t = time.monotonic() - self.t0
+        stamp = "[%02d:%02d:%02d.%03d,000]" % (t // 3600, t // 60 % 60, t % 60, t * 1000 % 1000)
+        os.write(self.console, f"{stamp} <{level}> {module}: {text}\r\n".encode())
+
+    def out(self, text):
+        if self.console is not None:
+            os.write(self.console, (text + "\r\n").encode())
+
+    # --------------------------------------------------------------- status
+
+    def status(self):
+        stalled = self.state != "idle" and (
+            self.stuck and time.monotonic() - self.alive > self.a.stalled_after)
+        return {"slot": self.a.slot, "state": self.state, "stalled": stalled,
+                "host_off": not self.host_on, "size": self.size,
+                "done": min(self.done, self.size), "card_size": self.card_size,
+                "result": self.result, "error": self.error if self.result == "failed" else "",
+                "crc32": "%08x" % self.crc, "card_detect": self.card_detect,
+                "boot_signature": self.boot_sig}
+
+    def start(self, size, verify, probe, hold=0):
+        """sd_start(): None, or the errno of a job that is not taken"""
+        with self.lock:
+            if self.state != "idle":
+                return "EALREADY"
+            if "power-busy" in self.f:
+                return "EBUSY"
+            if self.host_on:
+                return "EPERM"
+            self.state = "starting"
+            self.abort = False
+            self.size = size
+            self.done = 0
+            self.card_size = 0
+            self.crc = 0
+            self.card_detect = ""
+            self.boot_sig = False
+            self.hold = bool(hold)
+            self.verify = verify
+            self.result = "none"
+            self.alive = time.monotonic()
+            self.stuck = False
+            self.jobs += 1
+            self.feed = Feed(size)
+            gen = self.gen
+        threading.Thread(target=self.job, args=(size, verify, probe, hold, gen, self.feed),
+                         daemon=True).start()
+        return None
+
+    # ------------------------------------------------------------------ job
+
+    def wired(self):
+        """Has this image a card-detect line"""
+        return not self.a.nucleo and "no-detect" not in self.f
+
+    def detect(self):
+        if "cd-stuck" in self.f:
+            return True
+        return self.card.present != ("cd-inverted" in self.f)
+
+    def end(self, gen, error):
+        """The end of sd_job(): the slot is given back, then a sender that
+        still waits is told"""
+        if gen != self.gen:
+            return
+        if self.rails:
+            self.rails = False
+            self.log("inf", "wallabmc_power", "Host rails released")
+        if error:
+            self.log("err", "wallabmc_sd", f"{self.a.slot}: {error}")
+        elif self.size and not self.hold:
+            self.log("inf", "wallabmc_sd",
+                     f"{self.a.slot}: wrote {self.size} bytes, crc32 {self.crc:08x}")
+        self.error = error or self.error
+        self.result = "failed" if error else "ok"
+        # In one step, as sd_in_close(): a new job must not come between
+        with self.lock:
+            self.state = "idle"
+            self.feed.close(error)
+
+    def hang(self):
+        """A card that stops answering: the job never ends"""
+        self.stuck = True
+        self.alive = time.monotonic()
+        while True:
+            time.sleep(3600)
+
+    def store(self, off, data):
+        """One write of sectors; False if the card refuses it"""
+        limit = int(self.f["write"]) if "write" in self.f else None
+        if limit is not None and off + len(data) > limit and off:
+            self.log("err", "stm32_sdmmc", "sd write error 2")
+            self.log("err", "wallabmc_sd", f"{self.a.slot}: write of {len(data) // SECTOR} "
+                     f"sectors at {off // SECTOR} failed")
+            return False
+        if "pattern" in self.f and data.count(b"\x0f") == len(data):
+            self.log("err", "stm32_sdmmc", "sd write error 2")
+            return False
+        if "verify" in self.f:
+            at = int(self.f["verify"], 0) - off
+            if 0 <= at < len(data):
+                data = data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
+        if self.to_card:
+            data = data.translate(self.to_card)
+        self.card.write(off, data)
+        return True
+
+    def fetch(self, off, n):
+        data = self.card.read(off, n)
+        return data.translate(self.from_card) if self.from_card else data
+
+    def job(self, size, verify, probe, hold, gen, feed):
+        slot = self.a.slot
+        if not self.a.nucleo:
+            # The slot's rail, with the host held in reset
+            if "rails" in self.f:
+                time.sleep(1.0)
+                self.log("err", "wallabmc_power",
+                         "POWER_5V_EN: PWR_GOOD_5V not good after 1000 ms")
+                self.log("err", "wallabmc_power", "Power on failed at POWER_5V_EN, powering off")
+                return self.end(gen, "slot power failed")
+            self.rails = True
+            self.power_ups += 1
+            self.log("inf", "wallabmc_power", "Host rails held up to MPM54304_EN, host in reset")
+            time.sleep(0.05)
+        if self.wired():
+            self.card_detect = "present" if self.detect() else "absent"
+            if not self.detect() and not hold:
+                return self.end(gen, "no card")
+        if hold:
+            # The slot powered and at the MCU, the card left alone
+            self.state = "holding"
+            self.log("inf", "wallabmc_sd", f"{slot}: held for {hold} s")
+            until = time.monotonic() + hold
+            while time.monotonic() < until:
+                if gen != self.gen:
+                    return None
+                if self.abort:
+                    return self.end(gen, "aborted")
+                time.sleep(0.1)
+                self.alive = time.monotonic()
+                if self.wired():
+                    self.card_detect = "present" if self.detect() else "absent"
+            return self.end(gen, None)
+        if probe and "reset-probe" in self.f:
+            return self.reset()
+        # The card's initialisation
+        time.sleep(7 if "slow-card" in self.f else 0.1)
+        if not self.card.present or "no-answer" in self.f:
+            self.log("err", "stm32_sdmmc", "failed to init stm32_sdmmc (ErrorCode 0x4)")
+            return self.end(gen, "card init failed")
+        if "no-data" in self.f:
+            # Nothing comes on D0: the SD controller waits out its time limit
+            self.stuck = True
+            self.alive = time.monotonic()
+            time.sleep(self.a.data_timeout)
+            self.log("err", "stm32_sdmmc",
+                     "failed to configure wide bus operation (ErrorCode 0x8)")
+            return self.end(gen, "card init failed")
+        self.card_size = self.card.size
+
+        if probe:
+            if "read" in self.f and self.f["read"] is True:
+                self.log("err", "stm32_sdmmc", "sd read error 2")
+                self.log("err", "wallabmc_sd", f"{slot}: read of 1 sectors at 0 failed")
+                return self.end(gen, "read failed")
+            self.boot_sig = self.fetch(0, SECTOR)[510:] == b"\x55\xaa"
+            self.log("inf", "wallabmc_sd",
+                     f"{slot}: {self.card.size // MIB} MiB card, sector 0 "
+                     f"{'ends' if self.boot_sig else 'does not end'} in 55 AA")
+            return self.end(gen, None)
+
+        if size > self.card.size:
+            return self.end(gen, "image larger than card")
+
+        self.state = "writing"
+        self.log("inf", "wallabmc_sd", f"{slot}: writing {size} bytes")
+        crc = 0
+        sector0 = b""
+        got = 0
+        rate = self.a.rate * MIB
+        while got < size:
+            buf, error = feed.fill(min(CHUNK, size - got), lambda: self.abort,
+                                   lambda: gen != self.gen)
+            if error == "reset":
+                return None
+            if error:
+                return self.end(gen, error)
+            self.alive = time.monotonic()
+            crc = zlib.crc32(buf, crc)
+            padded = buf.ljust(-(-len(buf) // SECTOR) * SECTOR, b"\0")
+            if got == 0:
+                # Sector 0 is zeroed with the first data and written last
+                sector0 = padded[:SECTOR]
+                padded = bytes(SECTOR) + padded[SECTOR:]
+            for name in ("stall", "reset", "gone"):
+                if name in self.f and got + len(buf) > int(self.f[name]) and got:
+                    if name == "stall":
+                        self.hang()
+                    if name == "gone":
+                        os._exit(0)
+                    return self.reset()
+            if "timeout" in self.f and got + len(buf) > int(self.f["timeout"]) and got:
+                self.alive = time.monotonic()
+                return self.give_up(gen)
+            if not self.store(got, padded):
+                return self.end(gen, "write failed")
+            got += len(buf)
+            self.done = got
+            self.alive = time.monotonic()
+            if rate:
+                time.sleep(len(buf) / rate)
+            if "rxerr" in self.f and size >= MIB and got % MIB < CHUNK:
+                self.log("err", "eth_stm32_hal", "Failed to obtain RX buffer")
+        self.crc = crc
+        if not self.store(0, sector0):
+            return self.end(gen, "write failed")
+
+        if verify:
+            # The sender is told at once: the read-back is not its to wait for
+            self.done = 0
+            self.state = "verifying"
+            feed.close(None)
+            error = None
+            back = 0
+            off = 0
+            while off < size:
+                n = min(CHUNK // 2, size - off)
+                if gen != self.gen:
+                    return None
+                if self.abort:
+                    error = "aborted"
+                    break
+                if "read" in self.f and (self.f["read"] is True or
+                                         off + n > int(self.f["read"])):
+                    self.log("err", "stm32_sdmmc", "sd read error 2")
+                    self.log("err", "wallabmc_sd", f"{slot}: read of "
+                             f"{-(-n // SECTOR)} sectors at {off // SECTOR} failed")
+                    error = "read failed"
+                    break
+                back = zlib.crc32(self.fetch(off, n), back)
+                off += n
+                self.done = off
+                self.alive = time.monotonic()
+                if rate:
+                    time.sleep(n / rate)
+            if not error and back != crc:
+                error = "verify mismatch"
+            if error:
+                # Best effort: do not leave a bad image that looks whole
+                self.store(0, bytes(SECTOR))
+                return self.end(gen, error)
+        return self.end(gen, None)
+
+    def reset(self):
+        """A BMC that resets: silent for 3 s, then as after a boot"""
+        self.down = time.monotonic() + 3
+        self.feed.close("reset")
+        self.boot()
+        self.out("*** Booting MCUboot sim ***")
+        self.t0 = time.monotonic()
+        self.log("inf", "wallabmc", "BMC boot complete")
+        if "auto-on" in self.f:
+            self.host_on = True
+            self.log("inf", "wallabmc_power", "System Power State changed to: ON")
+
+    # ---------------------------------------------------------------- power
+
+    def power(self, on):
+        """Redfish On and ForceOff: the HTTP status"""
+        with self.lock:
+            if on:
+                if self.state != "idle" and "interlock" not in self.f:
+                    self.log("wrn", "wallabmc_power", "Host power on locked out")
+                    return 503
+                if self.a.nucleo:
+                    # No power-good input is wired on the stand-in
+                    self.log("err", "wallabmc_power",
+                             "Power on failed at POWER_5V_EN, powering off")
+                    return 500
+                if not self.host_on:
+                    self.log("inf", "wallabmc_power", "System Power State changed to: ON")
+                self.host_on = True
+                return 204
+            if self.rails and "off-works" not in self.f:
+                self.log("wrn", "wallabmc_power",
+                         "Host rails held for a borrower; power off refused")
+                return 503
+            self.rails = False
+            if self.host_on:
+                self.log("inf", "wallabmc_power", "System Power State changed to: OFF")
+            self.host_on = False
+            return 204
+
+
+def handler_for(board, auth):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def answer(self, code, body=None, whole=True):
+            """whole=False: as the BMC answers before it has the whole body
+            of a request: chunked, without the chunk that ends an answer,
+            and the connection closed behind it"""
+            data = json.dumps(body).encode() if body is not None else b""
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            if whole:
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return None
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            if data:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self.close_connection = True
+            return None
+
+        def gone(self):
+            """True while the BMC resets: the connection is dropped unanswered"""
+            if time.monotonic() < board.down:
+                self.close_connection = True
+                return True
+            return False
+
+        def do_GET(self):
+            if self.gone():
+                return None
+            if self.path == "/sim/state":
+                return self.answer(200, {
+                    "jobs": board.jobs, "power_ups": board.power_ups, "rails": board.rails,
+                    "state": board.state,
+                    "written": board.card.written, "host_on": board.host_on,
+                    "card_present": board.card.present,
+                    "sector0": board.card.read(0, SECTOR).hex()})
+            if "https-only" in board.f:
+                return self.answer(308)
+            if self.path == "/sd/write" and "no-service" not in board.f:
+                return self.answer(405)
+            if self.path not in ("/sd", "/redfish/v1/Managers/bmc",
+                                 "/redfish/v1/Systems/system") or \
+                    (self.path == "/sd" and "no-service" in board.f):
+                return self.answer(404)
+            if self.headers.get("Authorization") != auth:
+                return self.answer(401)
+            if self.path == "/sd":
+                return self.answer(200, board.status())
+            if self.path == "/redfish/v1/Systems/system":
+                return self.answer(200, {
+                    "PowerState": "On" if board.host_on else "Off",
+                    "PowerRestorePolicy": "AlwaysOn" if "auto-on" in board.f
+                    else "AlwaysOff"})
+            return self.answer(200, {"FirmwareVersion": "sim"})
+
+        def upload(self):
+            """POST /sd/write: the body, the image or one piece of it, goes
+            to the job as it arrives. The answers are those of
+            sd_write_handler() in src/redfish.c."""
+            path, _, query = self.path.partition("?")
+            try:
+                size = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                size = 0
+            # An answer that does not wait for the body is not a whole one
+            early = size > 0
+            if self.headers.get("Authorization") != auth:
+                return self.answer(401, whole=not early)
+            if "?" in self.path and query not in ("verify=0", "verify=1"):
+                board.log("err", "redfish_app", "SD write: Bad query")
+                return self.answer(400, board.status(), not early)
+            if size <= 0:
+                return self.answer(411, board.status())
+            at, total = 0, size
+            rng = self.headers.get("Content-Range")
+            if rng is not None:
+                m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", rng)
+                if not m or not int(m.group(1)) <= int(m.group(2)) < int(m.group(3)):
+                    return self.answer(416, board.status(), False)
+                at, last, total = (int(g) for g in m.groups())
+                if size != last - at + 1:
+                    return self.answer(400, board.status(), False)
+            feed = board.feed
+            if at:
+                # The next piece of the write that is under way, or of none
+                if feed.next() != (total, at):
+                    board.log("err", "redfish_app",
+                              f"SD write: Piece at {at} of {total} out of order")
+                    return self.answer(409, board.status(), False)
+            else:
+                # A new image: one in pieces that is under way is given up
+                was = feed.next()
+                if was:
+                    board.log("wrn", "redfish_app",
+                              f"SD write: Given up at {was[1]} of {was[0]} bytes")
+                    feed.stop()
+                    for _ in range(30):
+                        if board.state == "idle":
+                            break
+                        time.sleep(0.1)
+                why = board.start(total, query != "verify=0", False)
+                if why:
+                    return self.answer({"EALREADY": 409, "EPERM": 409, "EBUSY": 503}[why],
+                                       board.status(), False)
+                feed = board.feed
+            ret = 0
+            left = size
+            # The web server closes a connection that brings nothing
+            self.connection.settimeout(board.a.idle)
+            while left and ret == 0:
+                try:
+                    piece = self.rfile.read1(min(4096, left))
+                except OSError:
+                    piece = b""
+                if not piece or time.monotonic() < board.down:
+                    # The client went away, or the BMC did
+                    feed.stop()
+                    self.close_connection = True
+                    return None
+                left -= len(piece)
+                ret = feed.push(piece)
+            if ret == "reset":
+                self.close_connection = True
+                return None
+            if ret == 1:
+                # A read-back of a few sectors may be over already, and
+                # have failed
+                st = board.status()
+                return self.answer(500 if st["state"] == "idle" and st["result"] == "failed"
+                                   else 202 if board.verify else 200, st)
+            if ret == "EINPROGRESS":
+                # The card is slow with the last of it: GET /sd says how it ends
+                return self.answer(202, board.status())
+            if ret == 0 and rng is not None:
+                # The job has the piece, and waits for the next one
+                return self.answer(204)
+            # Whatever stopped the write, this sender has no more for it
+            feed.stop()
+            return self.answer({"ETIMEDOUT": 503, "EMSGSIZE": 400,
+                                "image larger than card": 413}.get(ret, 500),
+                               board.status(), left == 0)
+
+        def do_POST(self):
+            if self.gone():
+                return None
+            if self.path.partition("?")[0] == "/sd/write" and \
+                    "no-service" not in board.f and "https-only" not in board.f:
+                # One request at a time has the resource: the web server
+                # turns a second one away itself, with no status
+                with board.lock:
+                    taken, board.uploading = board.uploading, True
+                if taken:
+                    # In the web server's words: no body, no length, and
+                    # the connection closed behind it
+                    self.wfile.write(b"HTTP/1.1 409 Conflict\r\n\r\n")
+                    self.close_connection = True
+                    return None
+                try:
+                    return self.upload()
+                finally:
+                    board.uploading = False
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if self.gone():
+                return None
+            if self.path == "/sim/card":
+                board.card.present = bool(json.loads(raw)["present"])
+                if board.card.present and "hot-reset" in board.f:
+                    board.reset()
+                return self.answer(204)
+            if "https-only" in board.f:
+                return self.answer(308)
+            # A probe, a hold and an abort are the shell's
+            if not self.path.endswith(("/Manager.Reset", "/ComputerSystem.Reset")):
+                return self.answer(404)
+            if self.headers.get("Authorization") != auth:
+                return self.answer(401)
+            if self.path.endswith("Manager.Reset"):
+                try:
+                    kind = json.loads(raw)["ResetType"]
+                except (ValueError, KeyError, TypeError):
+                    return self.answer(400)
+                if kind != "ForceRestart":
+                    return self.answer(400)
+                # The BMC resets without an answer
+                board.log("wrn", "wallabmc", "Rebooting BMC")
+                board.reset()
+                self.close_connection = True
+                return None
+            if self.path.endswith("ComputerSystem.Reset"):
+                try:
+                    kind = json.loads(raw)["ResetType"]
+                except (ValueError, KeyError, TypeError):
+                    return self.answer(400)
+                if kind not in ("On", "ForceOff"):
+                    return self.answer(400)
+            return self.answer(board.power(kind == "On"))
+
+    return Handler
+
+
+def shell(board, master):
+    """The commands scripts/bringup/test-sd.py types, answered as the BMC's shell does"""
+    buf = b""
+    while True:
+        buf += os.read(master, 1024)
+        while b"\r" in buf:
+            raw, buf = buf.split(b"\r", 1)
+            words = raw.decode(errors="replace").split()
+            cmd = " ".join(words)
+            host = "on" if board.host_on else "off"
+            st = board.status()
+            if cmd == "power state":
+                board.out("Host power state: " + host)
+            elif cmd == "sd status":
+                board.out(f"{st['slot']}: {st['state']}, host {host}")
+                if st["result"] == "ok" and st["size"]:
+                    board.out(f"last job: ok, {st['size']} bytes, crc32 {st['crc32']}")
+                elif st["result"] == "ok":
+                    board.out(f"last job: {'hold' if board.hold else 'probe'} ok")
+                elif st["result"] == "failed":
+                    board.out(f"last job: failed: {st['error']} (err=-5)")
+                else:
+                    board.out("last job: none")
+            elif cmd == "sd probe" or words[:2] == ["sd", "hold"]:
+                probe = cmd == "sd probe"
+                what = "sd probe" if probe else "sd hold"
+                try:
+                    seconds = 0 if probe else int(words[2]) if len(words) > 2 else 60
+                    if not probe and not 1 <= seconds <= 600:
+                        raise ValueError
+                except ValueError:
+                    board.out("sd hold failed: 1 to 600 seconds (err=-22)")
+                    continue
+                why = board.start(0, False, probe, seconds)
+                if why:
+                    board.out(f"{what} failed: " + {
+                        "EALREADY": "a job is already running (err=-120)",
+                        "EPERM": "host is not off (err=-1)",
+                        "EBUSY": "host power operation in progress (err=-16)"}[why])
+                    continue
+                # sd_wait(): 30 s for a probe to end, or for a hold to start
+                until = time.monotonic() + 30
+                while (board.state == "starting" or (probe and board.state != "idle")) and \
+                        time.monotonic() < until:
+                    time.sleep(0.01)
+                if board.state == "starting" or (probe and board.state != "idle"):
+                    board.out(f"{what} still {'running' if probe else 'starting'}, "
+                              "see sd status")
+                elif board.result == "failed":
+                    board.out(f"{what} failed: {board.error} (err=-5)")
+                elif probe:
+                    board.out(f"card: {board.card_size // SECTOR} sectors "
+                              f"({board.card_size // MIB} MiB)")
+                else:
+                    board.out(f"{st['slot']}: held for {seconds} s, sd abort ends it")
+            elif cmd == "sd abort":
+                board.abort = True
+            elif cmd == "bmc reboot":
+                board.log("wrn", "wallabmc", "Rebooting BMC")
+                board.reset()
+            elif cmd:
+                board.out(words[0] + ": command not found")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("faults", nargs="*", metavar="FAULT")
+    ap.add_argument("--http", type=int, default=8480, metavar="PORT",
+                    help="the port of the HTTP endpoints (8480; 0: any free one)")
+    ap.add_argument("--idle", type=float, default=30, metavar="S",
+                    help="seconds after which the web server closes a connection\n"
+                         "that brings nothing (30, as a BMC with its web interface)")
+    ap.add_argument("--password", default="sim", help="the admin password (sim)")
+    ap.add_argument("--nucleo", action="store_true",
+                    help="the NUCLEO stand-in: no card detect, no rail for the slot,\n"
+                         "and a host that does not power on")
+    ap.add_argument("--card", metavar="FILE",
+                    help="keep the card in FILE, for the --check-card of\n"
+                         "scripts/bringup/test-sd.py")
+    ap.add_argument("--card-size", type=int, default=15634268160, metavar="BYTES",
+                    help="the size the card reports (15634268160)")
+    ap.add_argument("--rate", type=float, default=8, metavar="MIB",
+                    help="megabytes a second the card writes and reads (8; 0: no\n"
+                         "time at all)")
+    ap.add_argument("--data-timeout", type=float, default=179, metavar="S",
+                    help="seconds after which the SD controller gives up on data\n"
+                         "that does not come (179, as at 24 MHz)")
+    ap.add_argument("--stalled-after", type=float, default=15, metavar="S",
+                    help="seconds after which a job that does not move is reported\n"
+                         "stalled (15, as the firmware)")
+    a = ap.parse_args()
+    a.slot = "S2"
+    known = __doc__.split("A FAULT is a name")[1].split("POST /sim")[0]
+    faults = {}
+    for word in a.faults:
+        name, eq, value = word.partition("=")
+        if f"\n    {name}" not in known:
+            ap.error(f"{word}: no such fault, --help names them")
+        faults[name] = value if eq else True
+
+    board = Board(a, faults)
+    # A pseudo-terminal that is the BMC's console, for --tty
+    master, slave = os.openpty()
+    tty.setraw(slave)
+    board.console = master
+    print(f"console {os.ttyname(slave)}", flush=True)
+    threading.Thread(target=shell, args=(board, master), daemon=True).start()
+    auth = "Basic " + base64.b64encode(b"admin:" + a.password.encode()).decode()
+    http.server.ThreadingHTTPServer.allow_reuse_address = True
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", a.http), handler_for(board, auth))
+    print(f"SD card writer on http://127.0.0.1:{srv.server_address[1]}, password "
+          f"{a.password}", flush=True)
+    board.out("*** Booting MCUboot sim ***")
+    board.log("inf", "wallabmc", "BMC boot complete")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
