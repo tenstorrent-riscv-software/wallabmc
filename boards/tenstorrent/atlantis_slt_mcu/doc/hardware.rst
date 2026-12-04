@@ -220,7 +220,8 @@ Implemented in WallaBMC
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sdio_mux_*`` + gpio-hogs
-     - SD slot S2 given to the SoC (all low)
+     - SD slot S2 given to the SoC (all low); also the mux lines of the
+       disabled ``sd-slot`` node
 
 Defined in the DTS, not yet used
 --------------------------------
@@ -248,7 +249,8 @@ Defined in the DTS, not yet used
      - STM_SDIO_*
      - ``sdmmc1`` (disabled)
      -
-     - MCU access to SD slot S2 when the mux selects it
+     - MCU access to SD slot S2 when the mux selects it; the ``disk`` of
+       the disabled ``sd-slot`` node
    * - PA8 / PA9
      - SDIO0_DET / SDIO1_DET
      - ``sdio0_det`` / ``sdio1_det``
@@ -673,6 +675,41 @@ Boot flash and SD muxes
   U20, both slots and their pull-ups are on DVDD_3V3 and are dead until
   MPM54304 is enabled, so the card-detect inputs read low until then.
 
+The ``sd-slot`` node in
+``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` describes S2 for
+the BMC's SD card writer (``sd`` shell command, ``scripts/sd-write.py``):
+``sdmmc1`` in 4-bit mode at 24 MHz, U20 switched to the MCU (IN1 = IN2 =
+1) for the length of a write, a probe or a hold with EN released around
+each change, and card detect on PA9. It is disabled, and so is
+``sdmmc1``.
+
+The writer takes the slot only while the host is off, when S2, U20 and
+the pull-ups have no power. So the node lists the rails they need
+(``power-on-sequence = <&p5v &vcore_0v8 &mpm54304>``), and for the
+length of a job the writer has them brought up with SYS_RSTN asserted:
+steps 1 to 3 of the table under "SoC rails controlled by the MCU", P5V,
+VCORE_0V8 and the MPM54304. The DDR and PCIe rails stay off and the
+handshakes low; what else P5V feeds has power meanwhile. The BMC logs
+``Host rails held up to MPM54304_EN, host in reset``, reads card detect
+50 ms later, and at the end of the job takes the three rails down again
+(``Host rails released``). ``power state`` says off throughout; ``power
+on`` is refused until the job is over, and so is ``power off``, which
+would take the rail away under the card. A step that fails logs what
+``power on`` logs for it and fails the job with ``slot power failed``.
+
+A job lasts as long as its sender takes, and one whose card stops
+answering after a transfer does not end: the rails stay up until ``sd
+abort`` ends the first and a reset of the BMC the second. A BMC that
+stops on a fatal error takes the held rails down first. How long the
+SoC may be held in this state is not documented, not for a second
+either: the rail order is kept and no times between rails are
+specified. Listing every rail of the board's sequence in the node gives
+the SoC every rail instead, still in reset. ``sd hold`` takes the slot
+and leaves the card alone, for a meter on the rail, the mux lines and
+card detect.
+
+The writer has not run on this board.
+
 I2C buses
 =========
 
@@ -935,6 +972,8 @@ Feature work
    brought back after a BMC reset, which powers it off.
 #. TMP117 and EEPROM support on ``i2c2`` (board temperature, identity).
 #. PMBus telemetry over ``i2c4`` when J67/J68 give the bus to the MCU.
-#. QSPI flash programming and SD slot S2 access through the muxes.
+#. QSPI flash programming through its mux.
+#. Enable the ``sd-slot`` node, once slot S2 can be validated on a
+   board.
 #. RTC on the LSE crystal once Y13 is verified.
 #. Report the fault inputs and the last trip in the shell and Redfish.

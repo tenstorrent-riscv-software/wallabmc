@@ -72,7 +72,11 @@ this variant does not cover them:
   ST-Link in bypass mode (Atlantis has a crystal).
 
 The clock tree (216 MHz), RTC on LSI, ADC and the WallaBMC Kconfig options
-are the same on all three.
+are the same on all three, but for the firmware update, which only the
+plain `nucleo_f767zi` has, and for the SD card writer (`CONFIG_APP_SD`):
+both Nucleo builds have it for a card breakout on CN8, and it takes about
+14 KiB of RAM. Atlantis leaves it out as long as its `sd-slot` node is
+disabled.
 
 ### Keeping the boards in sync
 
@@ -113,7 +117,8 @@ Rules:
    deleted nodes still exist and that no new F767-only node has been added
    to `stm32f765.dtsi` or `stm32f767.dtsi`.
 5. Do not use this variant to work around a limit. If something does not
-   fit, it will not fit on Atlantis either.
+   fit, it will not fit on Atlantis either, give or take the SD card
+   writer above.
 6. Update the tables in this file in the same commit as the change.
 
 To check, build both and compare:

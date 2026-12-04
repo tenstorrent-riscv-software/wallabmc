@@ -27,3 +27,11 @@
 		fault = <&tj_max>;
 	};
 };
+
+/*
+ * The rails of SD slot S2, which is disabled here: the sequence above as
+ * far as the slot's
+ */
+&sd_slot {
+	power-on-sequence = <&p5v &vcore_0v8 &mpm54304>;
+};
