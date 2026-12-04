@@ -1185,6 +1185,7 @@ static int manager_patch_handler(struct http_resource_user_data *user_data)
 	struct redfish_manager payload;
 	int ret;
 
+	memset(&payload, 0, sizeof(payload));
 	ret = json_obj_parse(user_data->data_buffer, user_data->data_len,
 			     manager_descr, ARRAY_SIZE(manager_descr), &payload);
 	if (ret < 0) {
