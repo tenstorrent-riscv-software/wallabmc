@@ -199,10 +199,11 @@ config NET_BUF_TX_COUNT
 	default 96 if APP_CRYPTO
 	default 64
 
+# One for the HTTPS listener and one per client it has accepted
 config NET_SOCKETS_TLS_MAX_CONTEXTS
 	int
 	depends on APP_CRYPTO
-	default 6
+	default $(add, 1, $(N_HTTP_CLIENTS))
 
 config APP_HTTP_BULK_UPLOAD
 	bool "Support large uploads (e.g., firmware) via HTTP/HTTPS"
