@@ -717,7 +717,10 @@ the MCU's six SDMMC1 pins have its internal pull-ups on them, and with
 the host off they rest on a mux without supply. A hold does not
 initialise the card and leaves the pins alone.
 
-The writer has not run on this board.
+The writer has not run on this board. ``docs/sd-slt.md`` is the
+procedure that validates the path, with
+``scripts/bringup/test-sd.py``: the SD card items of the bring-up
+checklist below are its steps.
 
 I2C buses
 =========
@@ -967,29 +970,43 @@ Bring-up checklist
    With J81 fitted and J51 open the x16 slot PERST# must follow it.
 #. Measure SYS_RSTN with a USB-C cable on J71 to an idle host (Known
    issues).
-#. SD card slot S2: this item and the three after it. Before the first
-   job of the SD card writer, ask whether the SoC may be held with P5V,
-   VCORE_0V8 and the outputs of the MPM54304 up and in reset, and for
-   how long: ``sd probe`` holds it so for about a second, a write for
-   as long as its image takes. Check in the datasheet of U20, a
-   TS3A27518E, that its signal pins may be at 3.3 V while it has no
-   supply: from the first probe or write that reaches a card on, the
-   MCU's pull-ups are on CMD, CLK and D0 to D3.
-#. With the host off, run ``sd hold`` on the BMC's shell: it brings up
-   steps 1 to 3 with SYS_RSTN asserted, turns the mux and leaves the
-   card alone for a minute. Measure meanwhile: 3.3 V at S2, PE8 low,
-   PG3 and PG4 high, PG5 high, and PA9 low with a card in the slot and
-   high without, which ``sd status`` reports as the BMC reads it.
-   Nothing has tried a card pushed into the slot while it is held: to
-   be careful, run it once with a card and once without. If card
-   detect reads the other way round, ``sdio1_det`` in
-   ``atlantis_mcu.dtsi`` needs ``GPIO_ACTIVE_HIGH``. Before and after:
-   PE8, PG3 and PG4 low, and DVDD_3V3 at 0 V.
-#. With a card in slot S2 that may be overwritten, run ``sd probe``:
-   the BMC also initialises the card and reads one sector. Nothing is
-   written. Afterwards, with the host off, measure DVDD_3V3 again: it
-   must be at 0 V. If it is not, the MCU's pull-ups feed the rail
-   through U20.
+#. SD card slot S2: this item and the four after it. ``docs/sd-slt.md``
+   has them as steps, with what the commands need, what they print and
+   what to do when one fails; ``<bmc>`` is the BMC's address. Before
+   the first job of the SD card writer, ask whether the SoC may be held
+   with P5V, VCORE_0V8 and the outputs of the MPM54304 up and in
+   reset, and for how long: a probe holds it so for about a second,
+   and the longest job of the validation, which writes 64 MiB and reads
+   it back, took 103 s on a NUCLEO-F756ZG stand-in and has not been
+   timed on this board. Check in the datasheet of U20, a TS3A27518E,
+   that its signal pins may be at 3.3 V while it has no supply: from the
+   first probe or write that reaches a card on, the MCU's pull-ups are
+   on CMD, CLK and D0 to D3.
+#. With the host off, run ``scripts/bringup/test-sd.py --tty <tty>
+   <bmc> hold``, with the BMC's console for ``<tty>``:
+   the BMC brings up steps 1 to 3 with SYS_RSTN asserted, turns the mux
+   and leaves the card alone for a minute, or with ``hold:300`` for
+   five. Measure meanwhile: 3.3 V at S2, PE8 low, PG3 and PG4 high, PG5
+   high, and PA9 low with a card in the slot and high without, which
+   the run reports as the BMC reads it. Nothing has tried a card
+   pushed into the slot while it is held: to be careful, run it once
+   with a card and once without. If card detect reads the other way
+   round, ``sdio1_det`` in ``atlantis_mcu.dtsi`` needs
+   ``GPIO_ACTIVE_HIGH``. Before and after: PE8, PG3 and PG4 low, and
+   DVDD_3V3 at 0 V.
+#. With a card of 64 MiB or more in slot S2 that may be overwritten,
+   run ``scripts/bringup/test-sd.py --tty <tty> <bmc> probe``: the BMC
+   also initialises the card and reads one sector, four times, and the
+   run says what to look at when that fails. Nothing is written.
+   Afterwards, with the host off, measure DVDD_3V3 again: it must be
+   at 0 V. If it is not, the MCU's pull-ups feed the rail through U20.
+#. Run ``scripts/bringup/test-sd.py --tty <tty> <bmc>``: it overwrites
+   the card, with data patterns and a 64 MiB image at the slot's 24
+   MHz, and has the card taken out and put back. Then read the card in
+   a card reader on a computer with ``scripts/bringup/test-sd.py
+   --check-card /dev/sdX``, as root and with the card's device for
+   ``/dev/sdX``: data lines swapped between the MCU and the slot show
+   only there.
 #. Write an image with ``scripts/sd-write.py``, as "Writing an SD card"
    in the README says, and have the SoC read it from slot S2: the only
    proof that the mux gives the slot back. Which J42 setting boots from

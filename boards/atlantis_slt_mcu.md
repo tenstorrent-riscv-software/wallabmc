@@ -30,11 +30,13 @@ so for the length of a write the BMC brings up P5V, VCORE_0V8 and the
 MPM54304 with the SoC held in reset. Host power on and power off are
 refused until it is done.
 
-Before the first write on a new board, see the SD card items of the
-bring-up checklist in the
-[hardware reference](tenstorrent/atlantis_slt_mcu/doc/hardware.rst):
-they start with two questions to ask, since nothing in this repository
-says how long the SoC may be held in that state.
+On a new board, validate the slot before the first write:
+[docs/sd-slt.md](../docs/sd-slt.md) is the procedure, with
+`scripts/bringup/test-sd.py`, which overwrites the card. It starts
+with questions to ask, since nothing in this repository says how
+long the SoC may be held in that state. Its steps are also the SD card
+items of the bring-up checklist in the
+[hardware reference](tenstorrent/atlantis_slt_mcu/doc/hardware.rst).
 
 ### Building
 ```

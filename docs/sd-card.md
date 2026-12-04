@@ -5,8 +5,10 @@ off. This page is the reference for that: how to write an image, what
 the BMC does meanwhile, the HTTP endpoints, the boards that have a
 slot and the tests.
 
-To write a card you only need the command in the README:
-[Writing an SD card](../README.md#writing-an-sd-card).
+- To write a card you only need the command in the README:
+  [Writing an SD card](../README.md#writing-an-sd-card).
+- To validate the SD card slot of a new Atlantis SLT board at
+  bring-up, see [sd-slt.md](sd-slt.md).
 
 Contents:
 
@@ -273,6 +275,8 @@ enabled.
 | --- | --- | --- | --- |
 | [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` image | The jobs that need no image, on a RAM disk: the slot's rail held up with the host in reset, a probe, a hold, and host power on and off refused meanwhile | yes |
 | [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` image with the Redfish server | The HTTP endpoints, over plain HTTP: images that are whole, in pieces, cut, aborted or turned down, HTTP/2 with frames of its own and with curl, the shell's `sd` commands beside an upload, and `sd-write.py` | no |
+| [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card, over HTTPS: the tests of the set `firmware`, which `test-sd.py --list` names | no |
+| [run_sd_selftest.py](../scripts/bringup/run_sd_selftest.py) | No board. pyserial, as the test itself | `test-sd.py` itself, against the simulated board [sd_sim.py](../scripts/bringup/sd_sim.py). It does not run `src/sd.c` | no |
 
 To test a change to `src/sd.c` or to its handler in `src/redfish.c`
 without a board:
@@ -288,3 +292,23 @@ port 5023 free. Then build the image for `run_qemu_sd.py` and run it:
 both lines. Only this second test sends an image through
 `POST /sd/write`, because the image that CI builds has no HTTP server.
 Its image has no TLS, so neither QEMU test sends an image over HTTPS.
+
+With a board, run `scripts/bringup/test-sd.py --tty TTY BMC firmware`.
+`BMC` is the BMC's address and `TTY` its serial console, where the
+test types the shell's `sd` commands. [sd-slt.md](sd-slt.md) says what
+the run needs and how to read its result, and
+[sd-nucleo.md](sd-nucleo.md) describes the bench the tests were
+written on: a NUCLEO-F756ZG with an SD card breakout that stands in
+for the Atlantis SLT.
+
+After a change to `scripts/bringup/test-sd.py` or to `sd_sim.py`, run
+`scripts/bringup/run_sd_selftest.py`. It runs the test against
+simulated boards, a healthy one and one or more for each fault, and
+checks the verdicts, the explanations and what the simulated board was
+left with. It takes under two minutes, and about four with `--slow`,
+which adds, among others, the only case for the fault `busy`; its
+`--help` says more. A pass says that the test reports what the
+simulated board does. The simulated board was written from the same
+reading of `src/sd.c` as the test and knows nothing of a real board's
+wiring or timing, and no self-test can say that an explanation is
+true.
