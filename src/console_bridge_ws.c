@@ -125,9 +125,9 @@ again:
 	ret = websocket_recv_msg(ws->fds[0].fd, buf, size,
 				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
 	if (ret < 0) {
+		if ((ret == -EAGAIN || ret == -EWOULDBLOCK) && !block)
+			return -EAGAIN;  /* nothing more is ready: the drain below stops here */
 		LOG_DBG("Websocket client error %d", ret);
-		if (ret == -EAGAIN && !block)
-			return -EAGAIN;
 		ws_end_client_connection(ws);
 		return ret;
 	} else if (message_type & WEBSOCKET_FLAG_CLOSE) {
@@ -236,15 +236,46 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		return;
 	}
 
-	k_mutex_lock(&ws->lock, K_FOREVER);
-	if (evt->event.fd == ws->fds[0].fd) {
-		ret = ws_recv(ws, ws_recv_buf, sizeof(ws_recv_buf), false);
-	}
-	k_mutex_unlock(&ws->lock);
+	/*
+	 * Drain all that is ready, not one read's worth: the websocket code
+	 * holds a frame the TLS layer has already taken off the socket, so
+	 * POLLIN does not fire again for the rest of it. A frame bigger than
+	 * the read buffer -- a YMODEM block sent to the host, say -- would
+	 * otherwise reach the UART only as far as its first read until the
+	 * next frame arrived to trigger another callback, which stop-and-wait
+	 * YMODEM, with nothing following a block until it is acked, never
+	 * sends. ws_recv returns -EAGAIN once nothing is left.
+	 */
+	do {
+		k_mutex_lock(&ws->lock, K_FOREVER);
+		if (evt->event.fd == ws->fds[0].fd) {
+			ret = ws_recv(ws, ws_recv_buf, sizeof(ws_recv_buf), false);
+		} else {
+			ret = 0;
+		}
+		k_mutex_unlock(&ws->lock);
 
-	/* Not under the lock: the write waits for the UART */
-	if (ret > 0)
-		console_write(ws->c, ws_recv_buf, ret);
+		/* Not under the lock: the write waits for the UART */
+		if (ret > 0) {
+			ssize_t wrote = console_write(ws->c, ws_recv_buf, ret);
+			if (wrote < ret) {
+				/*
+				 * The UART timed out mid-write. Writing on would
+				 * put the next bytes where the dropped ones should
+				 * be and silently desync the stream, so end the
+				 * client instead and let it reconnect and retry.
+				 */
+				LOG_WRN("%s console: UART wrote %d of %d, ending the client",
+					ws->c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
+				k_mutex_lock(&ws->lock, K_FOREVER);
+				if (evt->event.fd == ws->fds[0].fd) {
+					ws_end_client_connection(ws);
+				}
+				k_mutex_unlock(&ws->lock);
+				return;
+			}
+		}
+	} while (ret > 0);
 }
 
 /*
