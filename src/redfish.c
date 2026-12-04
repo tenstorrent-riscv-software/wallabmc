@@ -42,6 +42,7 @@
 #include "vpd.h"
 #include "git_sha.h"
 #include "https_cert.h"
+#include "console_logger.h"
 
 LOG_MODULE_REGISTER(redfish_app, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -549,7 +550,14 @@ static const struct json_obj_descr member_descr[] = {
 				  odata_id, JSON_TOK_STRING),
 };
 
-#define REDFISH_COLLECTION_MEMBERS_MAX 1
+/* A collection has one member, or a serial interface per host console */
+#ifdef CONFIG_APP_CONSOLE_LOGGER
+#define REDFISH_SERIAL_INTERFACES	NCONSOLE
+#else
+#define REDFISH_SERIAL_INTERFACES	0
+#endif
+
+#define REDFISH_COLLECTION_MEMBERS_MAX MAX(1, REDFISH_SERIAL_INTERFACES)
 
 /* Collection of members */
 struct redfish_collection {
@@ -1141,6 +1149,7 @@ struct redfish_manager {
 	const char *firmware_version;
 	struct redfish_manager_oem oem;
 	struct redfish_link ethernet_interfaces;
+	struct redfish_link serial_interfaces;
 	struct redfish_manager_actions actions;
 };
 static const struct json_obj_descr manager_descr[] = {
@@ -1153,6 +1162,7 @@ static const struct json_obj_descr manager_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager, "FirmwareVersion", firmware_version, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "Oem", oem, manager_oem_descr),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "EthernetInterfaces", ethernet_interfaces, link_descr),
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "SerialInterfaces", serial_interfaces, link_descr),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "Actions", actions, manager_actions_descr),
 };
 
@@ -1210,6 +1220,9 @@ static int manager_get_handler(struct http_resource_user_data *user_data)
 		} },
 		.ethernet_interfaces = {
 			.odata_id = "/redfish/v1/Managers/bmc/EthernetInterfaces",
+		},
+		.serial_interfaces = {
+			.odata_id = "/redfish/v1/Managers/bmc/SerialInterfaces",
 		},
 		.actions = {
 			.reset_action = {
@@ -1633,6 +1646,166 @@ static int manager_reset_post_handler(struct http_resource_user_data *user_data)
 REDFISH_HANDLER(manager_reset, "/redfish/v1/Managers/bmc/Actions/Manager.Reset",
 		true, /* require auth */
 		NULL, NULL, manager_reset_post_handler);
+
+/*** /redfish/v1/Managers/bmc/SerialInterfaces ***/
+/* The host consoles: a SerialInterface per console, named by its label */
+#define SERIAL_INTERFACES_URL		"/redfish/v1/Managers/bmc/SerialInterfaces"
+#define SERIAL_INTERFACE_URL(node)	SERIAL_INTERFACES_URL "/" DT_PROP(node, label)
+#define SERIAL_INTERFACE_MEMBER(node)	{ .odata_id = SERIAL_INTERFACE_URL(node) },
+
+/* GET /redfish/v1/Managers/bmc/SerialInterfaces */
+static int serial_collection_get_handler(struct http_resource_user_data *user_data)
+{
+	const struct redfish_collection serial_collection = {
+		.odata_id = SERIAL_INTERFACES_URL,
+		.odata_type = "#SerialInterfaceCollection.SerialInterfaceCollection",
+		.name = "Serial Interface Collection",
+		.members_count = REDFISH_SERIAL_INTERFACES,
+#ifdef CONFIG_APP_CONSOLE_LOGGER
+		.members = {
+			DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, SERIAL_INTERFACE_MEMBER)
+		},
+#endif
+		.members_len = REDFISH_SERIAL_INTERFACES,
+	};
+	int ret;
+
+	ret = json_obj_encode(collection_descr, ARRAY_SIZE(collection_descr),
+			      &serial_collection, user_data_json_append, user_data);
+	if (ret < 0) {
+		LOG_ERR("Failed to encode serial interfaces collection: %d", ret);
+		return HTTP_500_INTERNAL_SERVER_ERROR;
+	}
+
+	return 0;
+}
+
+REDFISH_HANDLER(serial_interfaces, SERIAL_INTERFACES_URL,
+		true, /* require auth */
+		serial_collection_get_handler, NULL, NULL);
+
+/*** /redfish/v1/Managers/bmc/SerialInterfaces/<console label> ***/
+
+#ifdef CONFIG_APP_CONSOLE_LOGGER
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+struct redfish_serial_oem_wallabmc {
+	const char *odata_type;
+	const char *web_socket_uri;
+};
+static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
+				  "@odata.type", odata_type, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
+				  "WebSocketUri", web_socket_uri, JSON_TOK_STRING),
+};
+struct redfish_serial_oem {
+	struct redfish_serial_oem_wallabmc wallabmc;
+};
+static const struct json_obj_descr serial_oem_descr[] = {
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem, "WallaBMC",
+				    wallabmc, serial_oem_wallabmc_descr),
+};
+#endif
+
+struct redfish_serial_interface {
+	const char *odata_id;
+	const char *odata_type;
+	const char *id;
+	const char *name;
+	bool interface_enabled;
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+	struct redfish_serial_oem oem;
+#endif
+	const char *bit_rate;
+};
+/* BitRate stays last: serial_interface_get() leaves it out for a rate the schema lacks */
+static const struct json_obj_descr serial_interface_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.id", odata_id, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.type", odata_type, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Id", id, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Name", name, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "InterfaceEnabled", interface_enabled, JSON_TOK_TRUE),
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_interface, "Oem", oem, serial_oem_descr),
+#endif
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "BitRate", bit_rate, JSON_TOK_STRING),
+};
+
+/*
+ * GET of any member. A get handler is not told its URL, so each member has
+ * its own, made by SERIAL_INTERFACE_DEFINE(), which passes the console's
+ * label and URL on.
+ */
+static int serial_interface_get(struct http_resource_user_data *user_data,
+				const char *label, const char *odata_id)
+{
+	/* The rates the schema's BitRate enumeration has */
+	static const uint32_t bit_rates[] = {
+		1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400,
+	};
+	struct redfish_serial_interface serial_interface = {
+		.odata_id = odata_id,
+		.odata_type = "#SerialInterface.v1_3_0.SerialInterface",
+		.id = label,
+		.name = label,
+	};
+	size_t descr_len = ARRAY_SIZE(serial_interface_descr);
+	const struct console *c = NULL;
+	char bit_rate[11];
+	int ret;
+
+	for (int i = 0; i < NCONSOLE; i++) {
+		if (!strcmp(consoles[i].name, label))
+			c = &consoles[i];
+	}
+	if (!c)
+		return HTTP_404_NOT_FOUND;
+
+	serial_interface.interface_enabled = c->ready;
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+	serial_interface.oem.wallabmc.odata_type = "#WallaBMC.v1_0_0.SerialInterface";
+	serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
+#endif
+	for (size_t i = 0; i < ARRAY_SIZE(bit_rates); i++) {
+		if (c->baud == bit_rates[i]) {
+			snprintf(bit_rate, sizeof(bit_rate), "%u", (unsigned int)c->baud);
+			serial_interface.bit_rate = bit_rate;
+		}
+	}
+	if (!serial_interface.bit_rate)
+		descr_len--;
+
+	ret = json_obj_encode(serial_interface_descr, descr_len, &serial_interface,
+			      user_data_json_append, user_data);
+	if (ret < 0) {
+		LOG_ERR("Failed to encode serial interface %s: %d", label, ret);
+		return HTTP_500_INTERNAL_SERVER_ERROR;
+	}
+
+	return 0;
+}
+
+/*
+ * A resource has a static path, so there is one per console, generated
+ * from the devicetree; the node's ordinal makes the names unique. The
+ * names go through REDFISH_HANDLER, which expands them before
+ * REDFISH_HANDLER_SIZED pastes.
+ */
+#define SERIAL_INTERFACE(node)		UTIL_CAT(serial_interface_, DT_DEP_ORD(node))
+#define SERIAL_INTERFACE_GET(node)	UTIL_CAT(serial_interface_get_, DT_DEP_ORD(node))
+
+#define SERIAL_INTERFACE_DEFINE(node)						\
+static int SERIAL_INTERFACE_GET(node)(struct http_resource_user_data *user_data) \
+{										\
+	return serial_interface_get(user_data, DT_PROP(node, label),		\
+				    SERIAL_INTERFACE_URL(node));		\
+}										\
+REDFISH_HANDLER(SERIAL_INTERFACE(node), SERIAL_INTERFACE_URL(node),		\
+		true, /* require auth */					\
+		SERIAL_INTERFACE_GET(node), NULL, NULL)
+
+DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, SERIAL_INTERFACE_DEFINE)
+#endif /* CONFIG_APP_CONSOLE_LOGGER */
 
 /*** /redfish/v1/Systems ***/
 /* GET /redfish/v1/Systems */

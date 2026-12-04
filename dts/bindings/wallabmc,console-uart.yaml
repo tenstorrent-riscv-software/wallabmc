@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  A host serial console the BMC captures from a UART. src/console_logger.c
+  keeps a ring of what the UART receives and, with CONSOLE_BRIDGE and
+  APP_WEB_TERMINAL_HOST_SERIAL, serves it raw on a TCP port and on a
+  websocket. The first node in the devicetree gets TCP port 22, the next
+  23 and so on. The websocket is /console/ and the label in lower case.
+
+  Example:
+
+    console_host: console-host {
+        compatible = "wallabmc,console-uart";
+        label = "Host";
+        uart = <&usart3>;
+        mux-select = <&sys_uart_sel0>;
+    };
+
+compatible: "wallabmc,console-uart"
+
+include: base.yaml
+
+properties:
+  label:
+    type: string
+    required: true
+    description: |
+      Name of the console as people read it, such as "Host": the web UI
+      shows it, and log lines and thread names carry it. As written it
+      is the Id and Name of the console's Redfish SerialInterface and
+      ends its URL; in lower case it ends the console's websocket path,
+      /console/host. Keep to letters, digits and dashes, and do not give
+      two consoles of a board labels that differ only in case.
+
+  uart:
+    type: phandle
+    required: true
+    description: |
+      The UART node. Its current-speed is the baud rate (115200 if it
+      has none); the format is 8N1 without flow control.
+
+  mux-select:
+    type: phandle
+    description: |
+      Node with a gpios property that routes the UART to the MCU when
+      driven active. Driven active at init and left there; consoles
+      that share a mux may name the same node.

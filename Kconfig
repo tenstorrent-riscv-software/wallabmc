@@ -14,6 +14,9 @@ osource "$(KCONFIG_BINARY_DIR)/Kconfig.dts"
 # JTAG chains: the wallabmc,jtag-gpio nodes of the devicetree
 N_JTAGS := $(dt_compat_enabled_num,$(DT_COMPAT_WALLABMC_JTAG_GPIO))
 
+# Host consoles: the wallabmc,console-uart nodes of the devicetree
+N_CONSOLES := $(dt_compat_enabled_num,$(DT_COMPAT_WALLABMC_CONSOLE_UART))
+
 # This UUID should not be changed, it is a namespace from which
 # to generate other UUIDs for WallaBMC.
 config WALLABMC_UUID_NS
@@ -392,8 +395,7 @@ config APP_WEB_TERMINAL_BMC_SHELL
 config APP_WEB_TERMINAL_HOST_SERIAL
 	bool "Host serial websocket and webui terminal"
 	default y
-	select APP_CONSOLE_LOGGER
-	depends on APP_WEB_TERMINAL
+	depends on APP_WEB_TERMINAL && APP_CONSOLE_LOGGER
 
 if APP_WEB_TERMINAL_HOST_SERIAL
 config CONSOLE_BRIDGE_WS_STACK_SIZE
@@ -467,26 +469,37 @@ config NET_SOCKETS_SERVICE_STACK_SIZE
 	default 3072 if APP_CRYPTO
 	default 1536
 
-# Each JTAG chain has a TCP listener and one client at a time
+# Each JTAG chain has a TCP listener and one client at a time. Each host
+# console has the same for its raw TCP port, and the connection of its
+# websocket client
 config NET_MAX_CONTEXTS
 	int
 	depends on HTTP_SERVER
-	default $(add, 10, $(mul, 2, $(N_JTAGS)))
+	default $(add, 7, $(mul, 2, $(N_JTAGS)), $(mul, 3, $(N_CONSOLES)))
 
 config NET_MAX_CONN
 	int
 	depends on HTTP_SERVER
-	default $(add, 14, $(mul, 2, $(N_JTAGS)))
+	default $(add, 11, $(mul, 2, $(N_JTAGS)), $(mul, 3, $(N_CONSOLES)))
 
 config ZVFS_EVENTFD_MAX
 	int
 	depends on HTTP_SERVER
 	default 4
 
+# The socket service thread polls one entry for the websocket of each host
+# console, two for the shell's, one for the DNS resolver and its own eventfd
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER
-	default 8
+	default $(max, 8, $(add, 4, $(N_CONSOLES)))
+
+# Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
+# Each host console needs one too, and one has to stay free: a new client
+# gets its websocket before it can take the place of an old one.
+config WEBSOCKET_MAX_CONTEXTS
+	int
+	default $(add, 3, $(N_CONSOLES)) if APP_WEB_TERMINAL_HOST_SERIAL
 
 config PERSISTENT_STORAGE
 	bool "Persistent storage for config"
@@ -618,28 +631,29 @@ config APP_STACK_DEBUG
 	select THREAD_ANALYZER_RUN_UNLOCKED
 
 config APP_CONSOLE_LOGGER
-	bool "Console logger (capture host console uart)"
+	bool "Console logger (capture the wallabmc,console-uart UARTs)"
+	depends on DT_HAS_WALLABMC_CONSOLE_UART_ENABLED
 	default y
 	select SERIAL
 	select UART_INTERRUPT_DRIVEN
 
 if APP_CONSOLE_LOGGER
 config APP_CONSOLE_LOG_SIZE
-	int "Console log size"
+	int "Console log size, per console"
 	range 64 65536
 	default 2048
 endif
 
 config CONSOLE_BRIDGE
-	bool "Console bridge (host console to TCP port 22)"
+	bool "Console bridge (raw TCP server per console)"
 	default y
 	depends on APP_CONSOLE_LOGGER
 
 if CONSOLE_BRIDGE
 
 config CONSOLE_BRIDGE_STACK_SIZE
-	int "Console bridge daemon stack size"
-	default 1024
+	int "Console bridge stack size, per thread"
+	default 2048
 
 config CONSOLE_BRIDGE_PRIORITY
 	int "Console bridge daemon priority"

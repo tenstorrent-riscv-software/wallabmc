@@ -46,8 +46,13 @@
 		};
 	};
 
+	console_host: console-host {
+		compatible = "wallabmc,console-uart";
+		label = "Host";
+		uart = <&uart0>;
+	};
+
 	aliases {
-		host-console-uart = &uart0;
 		power-gpio-1 = &host_pwrbtn;
 		reset-gpio-1 = &host_sysreset;
 		status-led = &yellow_led;

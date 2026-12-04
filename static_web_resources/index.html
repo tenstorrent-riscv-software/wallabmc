@@ -288,8 +288,7 @@
 					<button type="button" class="nav-item" data-sec="host-control">Host Control</button>
 					<button type="button" class="nav-item hidden" id="nav-sensors" data-sec="sensors">Sensors</button>
 					<button type="button" class="nav-item" data-sec="password">Change Password</button>
-					<button type="button" class="nav-item" data-sec="host-console">Host Console</button>
-					<button type="button" class="nav-item" data-sec="bmc-console">BMC Console</button>
+					<button type="button" class="nav-item" id="nav-bmc-console" data-sec="bmc-console">BMC Console</button>
 				</nav>
 
 				<main class="content">
@@ -451,7 +450,7 @@
 						</form>
 					</section>
 
-					<!-- Shared Terminal (Host Console & BMC Console) -->
+					<!-- Shared Terminal (host consoles & BMC Console) -->
 					<section id="sec-terminal" class="hidden">
 						<div class="term-win" id="term-win">
 							<div class="term-hdr">
@@ -465,7 +464,6 @@
 									<button type="button" class="secondary" id="term-reconnect">Reconnect</button>
 								</div>
 							</div>
-							<div id="term-host-console" class="term-body hidden"></div>
 							<div id="term-bmc-console" class="term-body hidden"></div>
 						</div>
 					</section>
@@ -823,8 +821,8 @@
 			}
 		}
 
+		// The host consoles are added at login, from the Manager's SerialInterfaces
 		const CONSOLES = {
-			'host-console': { path: '/console/host', title: 'Host Serial Console', prompt: '' },
 			'bmc-console': { path: '/console/bmc', title: 'BMC Console', prompt: '\x1b[1;32mWelcome to WallaBMC 🦘\x1b[0m\n\x1b[1;32mbmc:~$\x1b[0m ' },
 		};
 
@@ -845,6 +843,42 @@
 			}
 			state.terms[sec] = new WSConsole(path, container, title, prompt);
 			state.terms[sec].keep = $('term-keep').checked;
+		}
+
+		function removeConsoles() {
+			for (const [sec, c] of Object.entries(CONSOLES)) {
+				if (!c.host)
+					continue;
+				closeTerm(sec);
+				$(`term-${sec}`).remove();
+				document.querySelector(`.nav-item[data-sec="${sec}"]`).remove();
+				delete CONSOLES[sec];
+			}
+		}
+
+		// A nav item and a terminal per host console: the Manager's SerialInterfaces
+		// that started and have a websocket, Oem.WallaBMC.WebSocketUri
+		async function loadConsoles() {
+			removeConsoles();
+			const list = await api(`${state.paths.mgr}/SerialInterfaces`).catch(() => null);
+			for (const [i, m] of (list?.Members || []).entries()) {
+				const s = await api(m['@odata.id']).catch(() => null);
+				const path = s?.Oem?.WallaBMC?.WebSocketUri;
+				if (s?.InterfaceEnabled !== true || typeof path !== 'string')
+					continue;
+				const sec = `console-${i}`;
+				CONSOLES[sec] = { path, title: `${s.Name} Serial Console`, prompt: '', host: true };
+				const btn = document.createElement('button');
+				btn.type = 'button';
+				btn.className = 'nav-item';
+				btn.dataset.sec = sec;
+				btn.textContent = `${s.Name} Console`;
+				$('nav-bmc-console').before(btn);
+				const body = document.createElement('div');
+				body.id = `term-${sec}`;
+				body.className = 'term-body hidden';
+				$('term-bmc-console').before(body);
+			}
 		}
 
 		$('term-reconnect').onclick = () => openTerm(state.activeSec);
@@ -987,6 +1021,7 @@
 				show('nav-sensors', Boolean(p.sensorTemp));
 
 				state.data.netProto = await api(p.netProto);
+				await loadConsoles();
 
 				show('login-section', false);
 				show('dashboard-section', true);
@@ -1016,6 +1051,7 @@
 		function logout(errMsg = '') {
 			stopPolling();
 			Object.keys(CONSOLES).forEach(closeTerm);
+			removeConsoles();
 			$('term-keep').checked = false;
 			state.samples = [];
 			state.auth = state.wsAuth = null;
