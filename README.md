@@ -235,6 +235,30 @@ has kept, the last ``CONFIG_APP_CONSOLE_LOG_SIZE`` bytes, so that what the host
 printed before anyone was connected isn't lost; the web UI's terminal does
 this.
 
+### JTAG
+
+Each ``wallabmc,jtag-gpio`` devicetree node is a chain the BMC bit-bangs for
+OpenOCD's ``remote_bitbang`` driver, served raw on a TCP port, 7777 for the
+first node and the next port for the next, and on a websocket, /jtag/ and
+the node's ``label`` in lower case, which takes the admin password like the
+consoles; ``CONFIG_JTAG_SERVER_TCP`` and ``CONFIG_JTAG_SERVER_WS`` build each
+in, as ``CONFIG_CONSOLE_BRIDGE`` and ``CONFIG_APP_WEB_TERMINAL_HOST_SERIAL`` do
+for the consoles, the raw TCP port off by default where the websocket is
+built. Redfish lists the chains in the manager's NetworkProtocol under
+``Oem.WallaBMC.JTAG``, each with its name, whether it is served, the path of
+its websocket and, with ``CONFIG_JTAG_SERVER_TCP``, its port:
+
+```
+$ curl -sk -u admin:$PW https://wallabmc.local.net/redfish/v1/Managers/bmc/NetworkProtocol | jq .Oem.WallaBMC.JTAG
+[
+  {
+    "Name": "Ascalon",
+    "ProtocolEnabled": true,
+    "WebSocketUri": "/jtag/ascalon"
+  }
+]
+```
+
 ### HTTPS certificates
 
 With ``CONFIG_APP_HTTPS`` each BMC generates its own HTTPS key on first boot
