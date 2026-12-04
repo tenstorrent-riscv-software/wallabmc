@@ -1120,9 +1120,26 @@ static const struct json_obj_descr manager_actions_descr[] = {
 				    reset_action, reset_action_descr),
 };
 
+/* Manager: CommandShell nested object, for the BMC shell on the network */
+struct redfish_command_shell {
+	bool service_enabled;
+	int32_t max_concurrent_sessions;
+	const char *connect_types[2];
+	size_t connect_types_len;
+};
+static const struct json_obj_descr command_shell_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_command_shell, "ServiceEnabled",
+				  service_enabled, JSON_TOK_TRUE),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_command_shell, "MaxConcurrentSessions",
+				  max_concurrent_sessions, JSON_TOK_NUMBER),
+	JSON_OBJ_DESCR_ARRAY_NAMED(struct redfish_command_shell, "ConnectTypesSupported",
+				   connect_types, 2, connect_types_len, JSON_TOK_STRING),
+};
+
 struct redfish_manager_oem_wallabmc {
 	const char *odata_type;
 	const char *zephyr_version;
+	const char *command_shell_web_socket_uri;
 };
 static const struct json_obj_descr manager_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager_oem_wallabmc,
@@ -1131,6 +1148,11 @@ static const struct json_obj_descr manager_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager_oem_wallabmc,
 				   "ZephyrVersion", zephyr_version,
 				   JSON_TOK_STRING),
+#ifdef CONFIG_SHELL_BACKEND_WEBSOCKET
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager_oem_wallabmc,
+				   "CommandShellWebSocketUri", command_shell_web_socket_uri,
+				   JSON_TOK_STRING),
+#endif
 };
 struct redfish_manager_oem {
 	struct redfish_manager_oem_wallabmc wallabmc;
@@ -1147,6 +1169,7 @@ struct redfish_manager {
 	const char *uuid;
 	const char *date_time;
 	const char *firmware_version;
+	struct redfish_command_shell command_shell;
 	struct redfish_manager_oem oem;
 	struct redfish_link ethernet_interfaces;
 	struct redfish_link serial_interfaces;
@@ -1160,6 +1183,7 @@ static const struct json_obj_descr manager_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager, "UUID", uuid, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager, "DateTime", date_time, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager, "FirmwareVersion", firmware_version, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "CommandShell", command_shell, command_shell_descr),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "Oem", oem, manager_oem_descr),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "EthernetInterfaces", ethernet_interfaces, link_descr),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "SerialInterfaces", serial_interfaces, link_descr),
@@ -1218,6 +1242,9 @@ static int manager_get_handler(struct http_resource_user_data *user_data)
 		.oem = { .wallabmc = {
 			.odata_type = "#WallaBMC.v1_0_0.WallaBMC",
 			.zephyr_version = BANNER_VERSION,
+#ifdef CONFIG_SHELL_BACKEND_WEBSOCKET
+			.command_shell_web_socket_uri = "/" CONFIG_SHELL_WEBSOCKET_ENDPOINT_URL,
+#endif
 		} },
 		.ethernet_interfaces = {
 			.odata_id = "/redfish/v1/Managers/bmc/EthernetInterfaces",
@@ -1235,7 +1262,20 @@ static int manager_get_handler(struct http_resource_user_data *user_data)
 			},
 		},
 	};
+	struct redfish_command_shell *shell = &manager.command_shell;
 	int ret;
+
+	/*
+	 * Each shell that is built serves one client at a time. That holds
+	 * for the websocket even where both HTTP services are built: their
+	 * backends share a socket service, which polls the last client only.
+	 */
+	if (IS_ENABLED(CONFIG_SHELL_BACKEND_WEBSOCKET))
+		shell->connect_types[shell->connect_types_len++] = "Oem";
+	if (IS_ENABLED(CONFIG_SHELL_BACKEND_TELNET))
+		shell->connect_types[shell->connect_types_len++] = "Telnet";
+	shell->max_concurrent_sessions = shell->connect_types_len;
+	shell->service_enabled = shell->connect_types_len > 0;
 
 	ret = get_bmc_uuid_string(&manager.uuid);
 	if (ret < 0) {

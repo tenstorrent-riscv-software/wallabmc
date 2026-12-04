@@ -207,6 +207,9 @@ It needs the admin password, and gives the same commands as the serial
 console, so by default the shell is available over the network. Build with
 ``CONFIG_APP_WEB_TERMINAL_BMC_SHELL=n`` to keep it off the network. See
 [Where the shell is available](docs/https-certificates.md#where-the-shell-is-available).
+Redfish describes it as the ``CommandShell`` of ``/redfish/v1/Managers/bmc``,
+with ``Oem`` in ``ConnectTypesSupported`` for the websocket, and gives the
+path in ``Oem.WallaBMC.CommandShellWebSocketUri``.
 
 ### Host serial consoles
 

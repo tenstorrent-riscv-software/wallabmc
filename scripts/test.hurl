@@ -220,6 +220,16 @@ HTTP 200
 [Asserts]
 jsonpath "$.Oem.WallaBMC.RawTcpPort" == 22
 
+# Requires the BMC shell's websocket (not built with
+# CONFIG_APP_WEB_TERMINAL_BMC_SHELL=n).
+GET {{base}}/redfish/v1/Managers/bmc
+HTTP 200
+[Asserts]
+jsonpath "$.CommandShell.ServiceEnabled" == true
+jsonpath "$.CommandShell.MaxConcurrentSessions" >= 1
+jsonpath "$.CommandShell.ConnectTypesSupported[0]" == "Oem"
+jsonpath "$.Oem.WallaBMC.CommandShellWebSocketUri" == "/console/bmc"
+
 # Requires CONFIG_APP_SENSORS (absent on builds without sensor support).
 GET {{base}}/redfish/v1/Chassis/1/Sensors/TempBmc
 HTTP 200
