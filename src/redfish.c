@@ -16,6 +16,7 @@
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/http/server.h>
 #include <zephyr/net/http/service.h>
+#include <zephyr/net/socket.h>
 #include <zephyr/net/tls_credentials.h>
 #include <zephyr/data/json.h>
 #include <zephyr/drivers/gpio.h>
@@ -27,6 +28,8 @@
 #include <zephyr/dfu/flash_img.h>
 #include <zephyr/dfu/mcuboot.h>
 #endif
+#include <errno.h>
+#include <stdlib.h>
 #include <time.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +42,7 @@
 #include "power.h"
 #include "time.h"
 #include "sensors.h"
+#include "sd.h"
 #include "vpd.h"
 #include "git_sha.h"
 #include "https_cert.h"
@@ -3117,6 +3121,17 @@ REDFISH_HANDLER_SIZED(replace_certificate,
 		      USER_DATA_BUFFER_GET_SIZE, USER_DATA_BUFFER_CERT_POST_SIZE);
 #endif /* CONFIG_APP_HTTPS_PUBLIC_KEY */
 
+#ifdef CONFIG_APP_HTTP_BULK_UPLOAD
+/*
+ * For the bodies that are taken as they arrive, a firmware or a card image:
+ * the length, and the range that makes a request one piece of an image.
+ */
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_length, "content-length");
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_range, "content-range");
+BUILD_ASSERT(CONFIG_HTTP_SERVER_CAPTURE_HEADER_COUNT >= 5,
+	     "no room for the Content-Length and Content-Range of an upload");
+#endif
+
 #ifdef CONFIG_APP_MCUBOOT_UPDATE
 /*** /redfish/v1/UpdateService ***/
 
@@ -3182,7 +3197,6 @@ REDFISH_HANDLER(update_service, "/redfish/v1/UpdateService",
 
 /*** UpdateService HttpPushUri ***/
 
-HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_length, "content-length");
 static size_t get_content_length(const struct http_client_ctx *client)
 {
 	size_t header_count = client->header_capture_ctx.count;
@@ -3216,7 +3230,6 @@ static size_t get_content_length(const struct http_client_ctx *client)
  * Returns 0 with the fields filled, -ENOENT without the header, -EINVAL if
  * it's malformed or the range doesn't fit the total.
  */
-HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_range, "content-range");
 static int get_content_range(const struct http_client_ctx *client,
 			     size_t *first, size_t *last, size_t *total)
 {
@@ -3489,6 +3502,513 @@ REDFISH_HANDLER_RAW(update_service_upload, UPDATE_SERVICE_PUSH_URI,
 		update_service_upload_post_handler);
 
 #endif /* CONFIG_APP_MCUBOOT_UPDATE */
+
+#ifdef CONFIG_APP_SD
+/*** /sd: SD card writes; not Redfish ***/
+
+struct sd_json_status {
+	const char *slot;
+	const char *state;
+	bool stalled;
+	bool host_off;
+	uint64_t size;
+	uint64_t done;
+	uint64_t card_size;
+	const char *result;
+	const char *error;
+	const char *crc32;
+	const char *card_detect;
+	bool boot_signature;
+};
+static const struct json_obj_descr sd_status_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, slot, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, state, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, stalled, JSON_TOK_TRUE),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, host_off, JSON_TOK_TRUE),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, size, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, done, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, card_size, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, result, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, error, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, crc32, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, card_detect, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct sd_json_status, boot_signature, JSON_TOK_TRUE),
+};
+
+/* The slot and its latest job into st, and as JSON into user_data */
+static int sd_status_encode(struct http_resource_user_data *user_data, struct sd_status *st)
+{
+	char crc32[9];
+
+	sd_get_status(st);
+	snprintf(crc32, sizeof(crc32), "%08x", st->crc32);
+
+	struct sd_json_status status = {
+		.slot = st->name,
+		.state = st->state_name,
+		.stalled = st->stalled,
+		.host_off = host_power_state() == 0,
+		.size = st->size,
+		.done = st->done,
+		.card_size = st->card_size,
+		.result = st->result < 0 ? "failed" : st->result == 0 ? "ok" : "none",
+		.error = st->result < 0 ? st->error : "",
+		.crc32 = crc32,
+		.card_detect = st->card_detect < 0 ? "" :
+			       st->card_detect ? "present" : "absent",
+		.boot_signature = st->boot_sig,
+	};
+
+	return json_obj_encode(sd_status_descr, ARRAY_SIZE(sd_status_descr),
+			       &status, user_data_json_append, user_data);
+}
+
+/* GET /sd */
+static int sd_get_handler(struct http_resource_user_data *user_data)
+{
+	struct sd_status st;
+	int ret;
+
+	ret = sd_status_encode(user_data, &st);
+	if (ret < 0) {
+		LOG_ERR("Failed to encode SD status: %d", ret);
+		return HTTP_500_INTERNAL_SERVER_ERROR;
+	}
+
+	return 0;
+}
+
+REDFISH_HANDLER(sd, "/sd",
+		true, /* require auth */
+		sd_get_handler, NULL, NULL);
+
+/* What a write that could not start is answered with */
+static int sd_start_status(int err)
+{
+	switch (err) {
+	case -EALREADY:
+	case -EPERM:
+		return HTTP_409_CONFLICT;
+	case -EBUSY:
+	case -ENODEV:
+		return HTTP_503_SERVICE_UNAVAILABLE;
+	default:
+		return HTTP_400_BAD_REQUEST;
+	}
+}
+
+/*
+ * POST /sd/write: the image is the body of the request, as a firmware
+ * image is that of a push to the UpdateService, and goes to the card as
+ * it arrives. As a firmware image it can also come in pieces, each a
+ * request with a Content-Range, "bytes first-last/total", in order. A
+ * request without one, or with one that starts at 0, starts a write.
+ * Any other must be the next piece of the write that is under way: the
+ * card writer knows where that stands, and nothing of it is kept here
+ * between two requests.
+ *
+ * This is the HTTP server's thread, and it sleeps while the card is
+ * busy with what it has: for the milliseconds a card write takes, and
+ * for five seconds at most where the card stops taking data. The
+ * server answers nobody else for that long.
+ *
+ * 204: the piece is taken and the next one is expected. Every other
+ * answer but a 401 has the status of GET /sd as its body. 202: the BMC
+ * has the image, writes the last of it if the card is slow and reads
+ * the card back; GET /sd says how that ends. 200: done, for a write
+ * without the read-back (/sd/write?verify=0 on the request that starts
+ * it). Any other answer: the image is not on the card, or did not read
+ * back as it was written, and where a job had started the body's
+ * "error" says why. Such an answer does not wait for the rest of the
+ * body: the server cannot end an answer before the request has ended,
+ * so the connection is closed behind it.
+ */
+static struct {
+	const struct http_client_ctx *client;	/* whose request this is */
+	int stream;	/* its HTTP/2 stream, 0 over HTTP/1 */
+	bool active;	/* a write of this resource's takes the body */
+	bool answered;	/* the request has its answer */
+	bool piece;	/* the body is one piece of the image */
+	uint64_t left;	/* bytes of the body that have not come yet */
+} sd_upload;
+
+/* The length of the body; 0 without the header or with one that is no number */
+static uint64_t sd_content_length(const struct http_client_ctx *client)
+{
+	const struct http_header *headers = client->header_capture_ctx.headers;
+
+	for (size_t i = 0; i < client->header_capture_ctx.count; i++) {
+		const char *value = headers[i].value;
+		unsigned long long len;
+		char *end;
+
+		if (strcmp(headers[i].name, "content-length") != 0 ||
+		    !isdigit((unsigned char)value[0])) {
+			continue;
+		}
+
+		errno = 0;
+		len = strtoull(value, &end, 10);
+		if (*end == '\0' && errno == 0) {
+			return len;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * The Content-Range that makes the request one piece of an image, read
+ * as get_content_range() reads that of a firmware image, but in 64
+ * bits: a card image can be larger than 4 GiB. Returns 0 with the
+ * fields filled, -ENOENT without the header, -EINVAL for one that is
+ * malformed or whose range does not fit its total.
+ */
+static int sd_content_range(const struct http_client_ctx *client,
+			    uint64_t *first, uint64_t *last, uint64_t *total)
+{
+	const struct http_header *headers = client->header_capture_ctx.headers;
+	uint64_t *const field[] = { first, last, total };
+	static const char after[] = { '-', '/', '\0' };
+
+	for (size_t i = 0; i < client->header_capture_ctx.count; i++) {
+		const char *p = headers[i].value;
+
+		if (strcmp(headers[i].name, "content-range") != 0) {
+			continue;
+		}
+		if (strncmp(p, "bytes ", 6) != 0) {
+			return -EINVAL;
+		}
+		p += 6;
+
+		for (size_t n = 0; n < ARRAY_SIZE(field); n++) {
+			char *end;
+
+			/* A digit first: strtoull() would take a sign and wrap */
+			if (!isdigit((unsigned char)*p)) {
+				return -EINVAL;
+			}
+			errno = 0;
+			*field[n] = strtoull(p, &end, 10);
+			if (errno != 0 || *end != after[n]) {
+				return -EINVAL;
+			}
+			p = end + 1;
+		}
+
+		return *last < *first || *last >= *total ? -EINVAL : 0;
+	}
+
+	return -ENOENT;
+}
+
+/*
+ * The request has the answer that is in response_ctx. One that turns
+ * the image down before its body has ended would hold the connection,
+ * and with it this resource, until the client sends more or the server
+ * loses patience: a client that waits for a word before it sends its
+ * body, as curl does with a large one, sends nothing. So the connection
+ * is closed for reading, which the server takes for the client's end.
+ */
+static int sd_upload_answered(struct http_client_ctx *client,
+			      enum http_transaction_status status,
+			      const struct http_response_ctx *response_ctx)
+{
+	sd_upload.answered = true;
+	if (response_ctx->status >= HTTP_400_BAD_REQUEST &&
+	    status != HTTP_SERVER_REQUEST_DATA_FINAL) {
+		(void)zsock_shutdown(client->fd, ZSOCK_SHUT_RD);
+	}
+
+	return 0;
+}
+
+/*
+ * Answer with the status of the slot. code 0: the BMC has the image;
+ * 500: the job has failed, and its error may make that another code.
+ */
+static int sd_upload_answer(struct http_client_ctx *client,
+			    enum http_transaction_status status,
+			    struct http_response_ctx *response_ctx, int code)
+{
+	static const struct http_header headers[] = {
+		{ .name = "content-type", .value = "application/json" },
+		{ .name = "cache-control", .value = "no-cache" },
+	};
+	/* Static: the server sends it once this handler has returned */
+	static uint8_t buf[384];
+	static struct http_resource_user_data body = {
+		.data_buffer = buf,
+		.size = sizeof(buf),
+	};
+	struct sd_status st;
+
+	body.data_len = 0;
+	if (sd_status_encode(&body, &st) < 0) {
+		LOG_ERR("Failed to encode SD status");
+		body.data_len = 0;
+	}
+
+	if (code == 0) {
+		/* A read-back of a few sectors may be over already, and have failed */
+		code = st.state == SD_IDLE && st.result < 0 ? HTTP_500_INTERNAL_SERVER_ERROR :
+		       st.verify ? HTTP_202_ACCEPTED : HTTP_200_OK;
+	}
+	if (code == HTTP_500_INTERNAL_SERVER_ERROR && st.result == -EFBIG) {
+		/* The image is larger than the card */
+		code = HTTP_413_PAYLOAD_TOO_LARGE;
+	}
+
+	response_ctx->status = code;
+	response_ctx->headers = headers;
+	response_ctx->header_count = ARRAY_SIZE(headers);
+	response_ctx->body = body.data_buffer;
+	response_ctx->body_len = body.data_len;
+	/*
+	 * Without final_chunk: where the request has ended, the server
+	 * calls once more and that call ends the answer. Over HTTP/2 an
+	 * answer whose body ends the stream itself is never followed by
+	 * HTTP_SERVER_TRANSACTION_COMPLETE, and the resource stays with
+	 * the connection for as long as that is open.
+	 */
+
+	return sd_upload_answered(client, status, response_ctx);
+}
+
+/*
+ * A write that was told that no more comes gives the slot back within
+ * a moment: wait for that, so that the write which follows it can start
+ */
+static void sd_wait_idle(void)
+{
+	struct sd_status st;
+
+	for (int i = 0; i < 30; i++) {
+		sd_get_status(&st);
+		if (st.state == SD_IDLE) {
+			break;
+		}
+		k_msleep(100);
+	}
+}
+
+static int sd_write_handler(struct http_client_ctx *client,
+			    enum http_transaction_status status,
+			    const struct http_request_ctx *request_ctx,
+			    struct http_response_ctx *response_ctx,
+			    void *user_data)
+{
+	int stream = client->current_stream != NULL ? client->current_stream->stream_id : 0;
+	bool over = status == HTTP_SERVER_TRANSACTION_ABORTED ||
+		    status == HTTP_SERVER_TRANSACTION_COMPLETE;
+	bool first = !over && request_ctx->headers_status != HTTP_HEADER_STATUS_NONE;
+	int ret;
+
+	ARG_UNUSED(user_data);
+
+	/*
+	 * The server lets one client at a time start a request here, and
+	 * the login is checked where a request starts. But it also hands on
+	 * the body of a PUT or a PATCH that comes with "Upgrade: h2c", after
+	 * it has answered that request 405 itself and without a look at who
+	 * holds the resource. So a call that starts no request belongs to
+	 * the upload only if it comes from the upload's client: another
+	 * sender has passed no login, and must neither get its bytes into
+	 * the image nor end the upload.
+	 */
+	if (!first && client != sd_upload.client) {
+		return over ? 0 : -ENOTCONN;
+	}
+
+	if (over) {
+		if (sd_upload.active) {
+			/* The client went away */
+			sd_write_end();
+		}
+		memset(&sd_upload, 0, sizeof(sd_upload));
+		return 0;
+	}
+
+	/*
+	 * Headers come with the first call of a request. Over HTTP/2 they
+	 * come again: with every piece of a request that began as HTTP/1.1
+	 * and was upgraded, and as trailers. Those are of the stream that
+	 * this request is known by, and are no new request.
+	 */
+	if (first && stream != 0 && stream == sd_upload.stream &&
+	    client == sd_upload.client && (sd_upload.active || sd_upload.answered)) {
+		first = false;
+	}
+
+	if (first) {
+		const char *query = strchr(client->url_buffer, '?');
+		uint64_t at = 0, last = 0, total = 0;
+		uint64_t length, size, next;
+		int rcvbuf = SD_RCVBUF;
+		bool verify;
+
+		/*
+		 * An upload before this one that got neither of the calls
+		 * above is over as well: the server makes none for an HTTP/2
+		 * stream that the client resets.
+		 */
+		if (sd_upload.active) {
+			sd_write_end();
+		}
+		memset(&sd_upload, 0, sizeof(sd_upload));
+		sd_upload.client = client;
+		sd_upload.stream = stream;
+
+		if (validate_auth(client) < 0) {
+			LOG_ERR("Failed to authenticate");
+			set_unauth_response(client, response_ctx);
+			return sd_upload_answered(client, status, response_ctx);
+		}
+
+		verify = query == NULL || strcmp(query, "?verify=1") == 0;
+		if (!verify && strcmp(query, "?verify=0") != 0) {
+			LOG_ERR("SD write: Bad query");
+			return sd_upload_answer(client, status, response_ctx,
+						HTTP_400_BAD_REQUEST);
+		}
+
+		/*
+		 * A piece whose Content-Range the server did not keep would
+		 * be written to the card as an image of its own. The server
+		 * drops a header that finds no slot or no room, or whose
+		 * value is too long for it, and does not say which header
+		 * that was.
+		 */
+		if (request_ctx->headers_status == HTTP_HEADER_STATUS_DROPPED) {
+			LOG_ERR("SD write: Header dropped, longer than %d characters? "
+				"It may be a Content-Range",
+				CONFIG_HTTP_SERVER_MAX_HEADER_LEN - 1);
+			return sd_upload_answer(client, status, response_ctx,
+						HTTP_400_BAD_REQUEST);
+		}
+
+		length = sd_content_length(client);
+		if (length == 0) {
+			LOG_ERR("SD write: No content-length");
+			return sd_upload_answer(client, status, response_ctx,
+						HTTP_411_LENGTH_REQUIRED);
+		}
+
+		ret = sd_content_range(client, &at, &last, &total);
+		if (ret == -EINVAL) {
+			LOG_ERR("SD write: Bad content-range");
+			return sd_upload_answer(client, status, response_ctx,
+						HTTP_416_RANGE_NOT_SATISFIABLE);
+		}
+		sd_upload.piece = ret == 0;
+		if (sd_upload.piece && length != last - at + 1) {
+			LOG_ERR("SD write: Content-range does not match the content-length");
+			return sd_upload_answer(client, status, response_ctx,
+						HTTP_400_BAD_REQUEST);
+		}
+
+		if (sd_upload.piece && at != 0) {
+			/* The next piece of the write that is under way, or of none */
+			if (sd_write_next(&size, &next) < 0 || size != total || next != at) {
+				LOG_ERR("SD write: Piece at %llu of %llu out of order", at,
+					total);
+				return sd_upload_answer(client, status, response_ctx,
+							HTTP_409_CONFLICT);
+			}
+		} else {
+			/*
+			 * A new image. One in pieces that is under way is
+			 * given up for it, as the UpdateService gives up a
+			 * firmware image: its sender may be gone for good.
+			 */
+			if (sd_write_next(&size, &next) == 0) {
+				LOG_WRN("SD write: Given up at %llu of %llu bytes", next,
+					size);
+				sd_write_end();
+				sd_wait_idle();
+			}
+
+			ret = sd_write_start(sd_upload.piece ? total : length, verify);
+			if (ret < 0) {
+				return sd_upload_answer(client, status, response_ctx,
+							sd_start_status(ret));
+			}
+		}
+		sd_upload.active = true;
+		sd_upload.left = length;
+		/*
+		 * The image must not fill the pool while the card is busy.
+		 * Only Zephyr's own TCP keeps what it receives there.
+		 */
+		if (!IS_ENABLED(CONFIG_NET_SOCKETS_OFFLOAD) &&
+		    zsock_setsockopt(client->fd, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVBUF,
+				     &rcvbuf, sizeof(rcvbuf)) < 0) {
+			LOG_WRN("SD write: receive window not set (err=%d)", -errno);
+		}
+	} else if (sd_upload.answered) {
+		/*
+		 * The request goes on behind its answer. Its end ends the
+		 * answer; more of its body ends the connection, and
+		 * -ENOTCONN is the error the server does not log.
+		 */
+		if (status == HTTP_SERVER_REQUEST_DATA_FINAL) {
+			response_ctx->final_chunk = true;
+			return 0;
+		}
+		/* Trailers bring no data, and the end of the request follows */
+		return request_ctx->data_len > 0 ? -ENOTCONN : 0;
+	} else if (!sd_upload.active) {
+		return -ENOTCONN;
+	}
+
+	if (request_ctx->data_len > sd_upload.left) {
+		/* The body is longer than it said */
+		ret = -EMSGSIZE;
+	} else {
+		sd_upload.left -= request_ctx->data_len;
+		ret = sd_write_data(request_ctx->data, request_ctx->data_len);
+	}
+	if (ret == 1) {
+		/* At once: an HTTP/2 client may end its body in a frame of its own */
+		sd_upload.active = false;
+		return sd_upload_answer(client, status, response_ctx, 0);
+	}
+	if (ret == -EINPROGRESS) {
+		/* The card is slow with the last of it: GET /sd says how it ends */
+		sd_upload.active = false;
+		return sd_upload_answer(client, status, response_ctx, HTTP_202_ACCEPTED);
+	}
+	if (ret == 0 && sd_upload.piece && sd_upload.left == 0) {
+		/*
+		 * The card writer has the piece, and waits for the next
+		 * one. At once, as above.
+		 */
+		sd_upload.active = false;
+		response_ctx->status = HTTP_204_NO_CONTENT;
+		return sd_upload_answered(client, status, response_ctx);
+	}
+	if (ret == 0 && status == HTTP_SERVER_REQUEST_DATA_FINAL) {
+		/* The body was shorter than it said */
+		ret = -EMSGSIZE;
+	}
+	if (ret < 0) {
+		/* Whatever stopped the write, this sender has no more for it */
+		sd_write_end();
+		sd_upload.active = false;
+		return sd_upload_answer(client, status, response_ctx,
+					ret == -ETIMEDOUT ? HTTP_503_SERVICE_UNAVAILABLE :
+					ret == -EMSGSIZE ? HTTP_400_BAD_REQUEST :
+					HTTP_500_INTERNAL_SERVER_ERROR);
+	}
+
+	return 0;
+}
+
+REDFISH_HANDLER_RAW(sd_write, "/sd/write",
+		    BIT(HTTP_POST), NULL,
+		    sd_write_handler);
+#endif /* CONFIG_APP_SD */
 
 /*** /redfish/v1/$metadata ***/
 static const uint8_t redfish_metadata_xml_gz[] = {

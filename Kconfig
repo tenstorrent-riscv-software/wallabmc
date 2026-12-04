@@ -213,6 +213,7 @@ config APP_HTTP_BULK_UPLOAD
 # requests the BMC gets fit in 4 KiB, Redfish and curl with auth headers
 # need more than 1500 bytes, and a firmware upload is sent in records or
 # requests that fit, see the UpdateService upload handler.
+# An SD card image is sent the same way, see APP_SD.
 config MBEDTLS_SSL_IN_CONTENT_LEN
 	int
 	depends on APP_CRYPTO
@@ -649,14 +650,26 @@ config APP_SD
 	default y
 	select DISK_ACCESS
 	select CRC
+	select APP_HTTP_BULK_UPLOAD if REDFISH
+	select NET_CONTEXT_RCVBUF if REDFISH
 	help
 	  Write a raw image to the card in the wallabmc,sd-slot devicetree
-	  node. Host power on is refused for the length of the write, which
-	  the BMC can only promise where it drives the host power level:
-	  not with a momentary power button (APP_HOST_POWER_PULSE).
+	  node. The image is the body of an HTTP POST to /sd/write. Host
+	  power on is refused for the length of the write, which the BMC
+	  can only promise where it drives the host power level: not with
+	  a momentary power button (APP_HOST_POWER_PULSE).
 
-	  The sd shell command has the jobs that bring no image: a probe
-	  of the card, a hold of the slot and the abort of a job.
+	  Over HTTPS a client must send the image in TLS records that fit
+	  MBEDTLS_SSL_IN_CONTENT_LEN, as scripts/sd-write.py does. A client
+	  that cannot bound its records, as a browser, sends the image in
+	  pieces, each a request with a Content-Range, as it does a
+	  firmware image.
+
+	  The HTTP endpoints are part of the Redfish server and need
+	  REDFISH: without it only the sd shell command is there, which
+	  also has the jobs that bring no image: a probe of the card, a
+	  hold of the slot and the abort of a job.
+	  docs/sd-card.md describes the writer.
 
 if APP_SD
 

@@ -14,6 +14,8 @@
  * the card. Sector 0 is zeroed with the first data written and gets its
  * content last, so a card whose write did not finish has no partition
  * table rather than half an image that looks whole.
+ *
+ * docs/sd-card.md has the endpoints and the tests.
  */
 #include <zephyr/kernel.h>
 
