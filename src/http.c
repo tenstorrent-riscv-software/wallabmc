@@ -31,7 +31,7 @@ BUILD_ASSERT(IS_ENABLED(CONFIG_APP_HTTP) || IS_ENABLED(CONFIG_APP_HTTPS),
 
 static uint16_t http_service_port = 80;
 HTTP_SERVICE_DEFINE(http_service, NULL, &http_service_port,
-		    3, 10, NULL, NULL, NULL);
+		    CONFIG_APP_HTTP_SERVICE_CLIENTS, 10, NULL, NULL, NULL);
 
 #if defined(CONFIG_APP_HTTP)
 #if defined(CONFIG_SHELL_BACKEND_WEBSOCKET)
@@ -251,7 +251,8 @@ static const sec_tag_t sec_tag_list_verify_none[] = {
 
 static uint16_t https_service_port = 443;
 HTTPS_SERVICE_DEFINE(https_service, NULL, &https_service_port,
-		     3, 10, NULL, NULL, NULL, sec_tag_list_verify_none,
+		     CONFIG_APP_HTTP_SERVICE_CLIENTS, 10, NULL, NULL, NULL,
+		     sec_tag_list_verify_none,
 		     sizeof(sec_tag_list_verify_none));
 
 #if defined(CONFIG_SHELL_BACKEND_WEBSOCKET)

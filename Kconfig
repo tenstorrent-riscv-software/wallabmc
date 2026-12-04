@@ -17,6 +17,12 @@ N_JTAGS := $(dt_compat_enabled_num,$(DT_COMPAT_WALLABMC_JTAG_GPIO))
 # Host consoles: the wallabmc,console-uart nodes of the devicetree
 N_CONSOLES := $(dt_compat_enabled_num,$(DT_COMPAT_WALLABMC_CONSOLE_UART))
 
+# Clients that each HTTP service serves at a time. It is a number here and
+# not an option because $(add, ...) is worked out while Kconfig reads this
+# file, before any option has a value: APP_HTTP_SERVICE_CLIENTS passes it
+# on to the code. Only ZVFS_POLL_MAX follows it so far.
+N_HTTP_CLIENTS := 3
+
 # This UUID should not be changed, it is a namespace from which
 # to generate other UUIDs for WallaBMC.
 config WALLABMC_UUID_NS
@@ -364,6 +370,13 @@ config HTTP_SERVER_MAX_CLIENTS
 	int
 	default 8 if APP_WEB
 
+# The most clients that port 80 and, with APP_HTTPS, port 443 each serve
+# at a time: N_HTTP_CLIENTS, above
+config APP_HTTP_SERVICE_CLIENTS
+	int
+	depends on HTTP_SERVER
+	default $(N_HTTP_CLIENTS)
+
 # The web UI polls Redfish every 10 s. With the 10 s Zephyr default the
 # server drops the idle connection just before each poll, so every poll
 # needs a new connection and TLS handshake.
@@ -487,12 +500,20 @@ config ZVFS_EVENTFD_MAX
 	depends on HTTP_SERVER
 	default 4
 
+# The HTTP server polls its stop eventfd, the listening socket of each
+# service and every client in one call, and src/http.c has two services
+# with APP_HTTPS. With fewer entries than that the poll fails once enough
+# clients are connected, and the server closes every connection and
+# starts again.
 # The socket service thread polls one entry for the websocket of each host
 # console, two for the shell's, one for the DNS resolver and its own eventfd
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER
-	default $(max, 8, $(add, 4, $(N_CONSOLES)))
+	default $(max, 8, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
+		       $(add, 4, $(N_CONSOLES))) if APP_HTTPS
+	default $(max, 8, $(add, 2, $(N_HTTP_CLIENTS)), \
+		       $(add, 4, $(N_CONSOLES)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
 # Each host console needs one too, and one has to stay free: a new client
