@@ -213,6 +213,23 @@ jsonpath "$.InterfaceEnabled" == true
 jsonpath "$.Oem.WallaBMC['@odata.type']" == "#WallaBMC.v1_0_0.SerialInterface"
 jsonpath "$.Oem.WallaBMC.WebSocketUri" == "/console/host"
 
+# Requires a host console and its TCP port (absent on builds without a
+# console node or with CONFIG_CONSOLE_BRIDGE=n).
+GET {{base}}/redfish/v1/Managers/bmc/SerialInterfaces/Host
+HTTP 200
+[Asserts]
+jsonpath "$.Oem.WallaBMC.RawTcpPort" == 22
+
+# Requires the BMC shell's websocket (not built with
+# CONFIG_APP_WEB_TERMINAL_BMC_SHELL=n).
+GET {{base}}/redfish/v1/Managers/bmc
+HTTP 200
+[Asserts]
+jsonpath "$.CommandShell.ServiceEnabled" == true
+jsonpath "$.CommandShell.MaxConcurrentSessions" >= 1
+jsonpath "$.CommandShell.ConnectTypesSupported[0]" == "Oem"
+jsonpath "$.Oem.WallaBMC.CommandShellWebSocketUri" == "/console/bmc"
+
 # Requires CONFIG_APP_SENSORS (absent on builds without sensor support).
 GET {{base}}/redfish/v1/Chassis/1/Sensors/TempBmc
 HTTP 200

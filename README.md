@@ -207,6 +207,9 @@ It needs the admin password, and gives the same commands as the serial
 console, so by default the shell is available over the network. Build with
 ``CONFIG_APP_WEB_TERMINAL_BMC_SHELL=n`` to keep it off the network. See
 [Where the shell is available](docs/https-certificates.md#where-the-shell-is-available).
+Redfish describes it as the ``CommandShell`` of ``/redfish/v1/Managers/bmc``,
+with ``Oem`` in ``ConnectTypesSupported`` for the websocket, and gives the
+path in ``Oem.WallaBMC.CommandShellWebSocketUri``.
 
 ### Host serial consoles
 
@@ -217,8 +220,9 @@ websocket, ws or wss if ``CONFIG_APP_HTTPS`` (e.g.,
 next 23, and the websocket of a node is /console/ and its ``label`` in lower
 case. Redfish lists the consoles under
 ``/redfish/v1/Managers/bmc/SerialInterfaces``, each with the path of its
-websocket in ``Oem.WallaBMC.WebSocketUri``, and the web UI shows a terminal
-for each. Boards with one console have "Host", on port 22 and
+websocket in ``Oem.WallaBMC.WebSocketUri`` and its TCP port in
+``Oem.WallaBMC.RawTcpPort``, and the web UI shows a terminal for each.
+Boards with one console have "Host", on port 22 and
 /console/host; the Atlantis boards add "RCPU", on port 23 and
 /console/rcpu. See
 [the bindings](dts/bindings/).

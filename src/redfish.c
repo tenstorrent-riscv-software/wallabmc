@@ -1120,9 +1120,26 @@ static const struct json_obj_descr manager_actions_descr[] = {
 				    reset_action, reset_action_descr),
 };
 
+/* Manager: CommandShell nested object, for the BMC shell on the network */
+struct redfish_command_shell {
+	bool service_enabled;
+	int32_t max_concurrent_sessions;
+	const char *connect_types[2];
+	size_t connect_types_len;
+};
+static const struct json_obj_descr command_shell_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_command_shell, "ServiceEnabled",
+				  service_enabled, JSON_TOK_TRUE),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_command_shell, "MaxConcurrentSessions",
+				  max_concurrent_sessions, JSON_TOK_NUMBER),
+	JSON_OBJ_DESCR_ARRAY_NAMED(struct redfish_command_shell, "ConnectTypesSupported",
+				   connect_types, 2, connect_types_len, JSON_TOK_STRING),
+};
+
 struct redfish_manager_oem_wallabmc {
 	const char *odata_type;
 	const char *zephyr_version;
+	const char *command_shell_web_socket_uri;
 };
 static const struct json_obj_descr manager_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager_oem_wallabmc,
@@ -1131,6 +1148,11 @@ static const struct json_obj_descr manager_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager_oem_wallabmc,
 				   "ZephyrVersion", zephyr_version,
 				   JSON_TOK_STRING),
+#ifdef CONFIG_SHELL_BACKEND_WEBSOCKET
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager_oem_wallabmc,
+				   "CommandShellWebSocketUri", command_shell_web_socket_uri,
+				   JSON_TOK_STRING),
+#endif
 };
 struct redfish_manager_oem {
 	struct redfish_manager_oem_wallabmc wallabmc;
@@ -1147,6 +1169,7 @@ struct redfish_manager {
 	const char *uuid;
 	const char *date_time;
 	const char *firmware_version;
+	struct redfish_command_shell command_shell;
 	struct redfish_manager_oem oem;
 	struct redfish_link ethernet_interfaces;
 	struct redfish_link serial_interfaces;
@@ -1160,6 +1183,7 @@ static const struct json_obj_descr manager_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager, "UUID", uuid, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager, "DateTime", date_time, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager, "FirmwareVersion", firmware_version, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "CommandShell", command_shell, command_shell_descr),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "Oem", oem, manager_oem_descr),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "EthernetInterfaces", ethernet_interfaces, link_descr),
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager, "SerialInterfaces", serial_interfaces, link_descr),
@@ -1185,6 +1209,7 @@ static int manager_patch_handler(struct http_resource_user_data *user_data)
 	struct redfish_manager payload;
 	int ret;
 
+	memset(&payload, 0, sizeof(payload));
 	ret = json_obj_parse(user_data->data_buffer, user_data->data_len,
 			     manager_descr, ARRAY_SIZE(manager_descr), &payload);
 	if (ret < 0) {
@@ -1217,6 +1242,9 @@ static int manager_get_handler(struct http_resource_user_data *user_data)
 		.oem = { .wallabmc = {
 			.odata_type = "#WallaBMC.v1_0_0.WallaBMC",
 			.zephyr_version = BANNER_VERSION,
+#ifdef CONFIG_SHELL_BACKEND_WEBSOCKET
+			.command_shell_web_socket_uri = "/" CONFIG_SHELL_WEBSOCKET_ENDPOINT_URL,
+#endif
 		} },
 		.ethernet_interfaces = {
 			.odata_id = "/redfish/v1/Managers/bmc/EthernetInterfaces",
@@ -1234,7 +1262,20 @@ static int manager_get_handler(struct http_resource_user_data *user_data)
 			},
 		},
 	};
+	struct redfish_command_shell *shell = &manager.command_shell;
 	int ret;
+
+	/*
+	 * Each shell that is built serves one client at a time. That holds
+	 * for the websocket even where both HTTP services are built: their
+	 * backends share a socket service, which polls the last client only.
+	 */
+	if (IS_ENABLED(CONFIG_SHELL_BACKEND_WEBSOCKET))
+		shell->connect_types[shell->connect_types_len++] = "Oem";
+	if (IS_ENABLED(CONFIG_SHELL_BACKEND_TELNET))
+		shell->connect_types[shell->connect_types_len++] = "Telnet";
+	shell->max_concurrent_sessions = shell->connect_types_len;
+	shell->service_enabled = shell->connect_types_len > 0;
 
 	ret = get_bmc_uuid_string(&manager.uuid);
 	if (ret < 0) {
@@ -1687,16 +1728,23 @@ REDFISH_HANDLER(serial_interfaces, SERIAL_INTERFACES_URL,
 /*** /redfish/v1/Managers/bmc/SerialInterfaces/<console label> ***/
 
 #ifdef CONFIG_APP_CONSOLE_LOGGER
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+/* Where the console is served goes in an OEM object: the schema has no property for it */
 struct redfish_serial_oem_wallabmc {
 	const char *odata_type;
 	const char *web_socket_uri;
+	int32_t raw_tcp_port;
 };
 static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
 				  "@odata.type", odata_type, JSON_TOK_STRING),
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
 				  "WebSocketUri", web_socket_uri, JSON_TOK_STRING),
+#endif
+#ifdef CONFIG_CONSOLE_BRIDGE
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
+				  "RawTcpPort", raw_tcp_port, JSON_TOK_NUMBER),
+#endif
 };
 struct redfish_serial_oem {
 	struct redfish_serial_oem_wallabmc wallabmc;
@@ -1705,7 +1753,6 @@ static const struct json_obj_descr serial_oem_descr[] = {
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem, "WallaBMC",
 				    wallabmc, serial_oem_wallabmc_descr),
 };
-#endif
 
 struct redfish_serial_interface {
 	const char *odata_id;
@@ -1713,9 +1760,7 @@ struct redfish_serial_interface {
 	const char *id;
 	const char *name;
 	bool interface_enabled;
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
 	struct redfish_serial_oem oem;
-#endif
 	const char *bit_rate;
 };
 /* BitRate stays last: serial_interface_get() leaves it out for a rate the schema lacks */
@@ -1725,9 +1770,7 @@ static const struct json_obj_descr serial_interface_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Id", id, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Name", name, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "InterfaceEnabled", interface_enabled, JSON_TOK_TRUE),
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_interface, "Oem", oem, serial_oem_descr),
-#endif
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "BitRate", bit_rate, JSON_TOK_STRING),
 };
 
@@ -1762,10 +1805,11 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
 		return HTTP_404_NOT_FOUND;
 
 	serial_interface.interface_enabled = c->ready;
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
 	serial_interface.oem.wallabmc.odata_type = "#WallaBMC.v1_0_0.SerialInterface";
-	serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
-#endif
+	if (IS_ENABLED(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL))
+		serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
+	if (IS_ENABLED(CONFIG_CONSOLE_BRIDGE))
+		serial_interface.oem.wallabmc.raw_tcp_port = console_bridge_port(c);
 	for (size_t i = 0; i < ARRAY_SIZE(bit_rates); i++) {
 		if (c->baud == bit_rates[i]) {
 			snprintf(bit_rate, sizeof(bit_rate), "%u", (unsigned int)c->baud);

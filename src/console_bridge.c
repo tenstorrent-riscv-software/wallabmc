@@ -223,6 +223,11 @@ static void console_bridge_daemon_thread(void *a, void *unused1, void *unused2)
 	close(server_fd);
 }
 
+uint16_t console_bridge_port(const struct console *c)
+{
+	return CONSOLE_BRIDGE_PORT + (c - consoles);
+}
+
 int console_bridge_init(void)
 {
 	int i;
@@ -232,7 +237,7 @@ int console_bridge_init(void)
 		char name[24];
 
 		b->c = &consoles[i];
-		b->port = CONSOLE_BRIDGE_PORT + i;
+		b->port = console_bridge_port(b->c);
 		k_mutex_init(&b->lock);
 		b->client_fd = -1;
 		if (!b->c->ready)

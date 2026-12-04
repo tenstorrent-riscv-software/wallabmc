@@ -73,7 +73,7 @@ resource.
 
 WallaBMC exposes an OEM object under `Managers/bmc`, and one under each
 member of `Managers/bmc/SerialInterfaces`, where it carries the websocket
-path of that host console:
+path and the raw TCP port of that host console, each if it is built:
 
 ```
 WARN - /Oem/WallaBMC ([Object]): Schema Error: Unable to locate the
