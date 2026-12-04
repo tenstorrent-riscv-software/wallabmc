@@ -642,6 +642,42 @@ config JTAG_DAEMON_PRIORITY
 
 endif
 
+config APP_SD
+	bool "Write images to an SD card slot"
+	depends on DT_HAS_WALLABMC_SD_SLOT_ENABLED
+	depends on !APP_HOST_POWER_PULSE
+	default y
+	select DISK_ACCESS
+	select CRC
+	help
+	  Write a raw image to the card in the wallabmc,sd-slot devicetree
+	  node. Host power on is refused for the length of the write, which
+	  the BMC can only promise where it drives the host power level:
+	  not with a momentary power button (APP_HOST_POWER_PULSE).
+
+	  The sd shell command has the jobs that bring no image: a probe
+	  of the card, a hold of the slot and the abort of a job.
+
+if APP_SD
+
+config APP_SD_CHUNK_SIZE
+	int "Bytes per card write"
+	default 8192
+	help
+	  A multiple of 1024. One buffer of this size is the only copy of
+	  the image data the BMC holds. The read-back uses it as two
+	  halves, so a card read is half this size.
+
+config APP_SD_STACK_SIZE
+	int "SD thread stack size"
+	default 2048
+
+config APP_SD_SUM_STACK_SIZE
+	int "SD checksum thread stack size"
+	default 1024
+
+endif
+
 # use `kernel thread stack` shell command
 config APP_STACK_DEBUG
 	bool

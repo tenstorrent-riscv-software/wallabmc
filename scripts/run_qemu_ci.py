@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: © 2025-2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import subprocess
 import sys
+import threading
 import time
 import os
 
@@ -18,10 +20,51 @@ def getline(proc, procname, start_time, timeout_sec):
     return line
 
 
+def uart_cmd(proc, cmd, start_time, timeout_sec):
+    """Type a command at the UART shell, return its output up to the next prompt."""
+    proc.stdin.write(cmd + "\n")
+    proc.stdin.flush()
+
+    text = ""
+    try:
+        while True:
+            if time.time() - start_time > timeout_sec:
+                print("\n!!! [Test Runner] TIMEOUT: Test took too long !!!")
+                raise RuntimeError(f"Timed out waiting for '{cmd}' to finish.")
+            c = proc.stdout.read(1)
+            if not c:
+                raise RuntimeError(f"Broken pipe waiting for '{cmd}' to finish.")
+            # The prompt ends no line, and the shell colours it
+            text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text + c)
+            # With its newline: a log line may hold the command's words
+            echo = text.find(cmd + "\n")
+            if echo >= 0 and text.endswith("uart:~$ "):
+                return text[echo + len(cmd):]
+    finally:
+        # Also when it fails: this is where a fault shows
+        for line in text.splitlines():
+            print(f"|BMC|{line.rstrip()}") # Print to CI logs
+
+
+def expect(out, want):
+    if want not in out:
+        raise RuntimeError(f"Expected '{want}'")
+
+
+def sd_status(proc, start_time, timeout_sec):
+    """Return 'sd status' once the job is over."""
+    for _ in range(10):
+        out = uart_cmd(proc, "sd status", start_time, timeout_sec)
+        if ": idle" in out:
+            break
+        time.sleep(0.2)
+    return out
+
+
 def run_qemu_ci():
     # --- CONFIGURATION ---
     # Load from CI environment variables or use defaults for local testing
-    timeout_sec = int(os.environ.get("TEST_TIMEOUT", "30"))
+    timeout_sec = int(os.environ.get("TEST_TIMEOUT", "60"))
 
     # How long to wait after sending 'shutdown' before forcing a kill
     grace_period = 1.0
@@ -33,6 +76,7 @@ def run_qemu_ci():
 
     qemu_proc = None
     telnet_proc = None
+    watchdog = None
 
     print(f"--- [Test Runner] Starting Cycle ---")
 
@@ -47,6 +91,14 @@ def run_qemu_ci():
             text=True,
             bufsize=0 # Unbuffered I/O
         )
+
+        # A BMC that has stopped printing would block a read for ever
+        def give_up():
+            print("\n!!! [Test Runner] TIMEOUT: killing QEMU !!!")
+            qemu_proc.kill()
+
+        watchdog = threading.Timer(timeout_sec + 5, give_up)
+        watchdog.start()
 
         start_time = time.time()
         shutdown_sent_time = None
@@ -71,13 +123,41 @@ def run_qemu_ci():
             if "uart:~$" in line:
                 seen_prompt = True
 
-        qemu_proc.stdin.write("power on\n")
-        qemu_proc.stdin.flush()
+        # The RAM disk that stands in for an SD card
+        out = uart_cmd(qemu_proc, "sd probe", start_time, timeout_sec)
+        expect(out, "card: 4 sectors")
 
-        while True:
-            line = getline(qemu_proc, "BMC", start_time, timeout_sec)
-            if "uart:~$" in line:
-                break
+        # The slot held for a meter, the card left alone
+        out = uart_cmd(qemu_proc, "sd hold 1", start_time, timeout_sec)
+        expect(out, "ramdisk: held for 1 s")
+        out = sd_status(qemu_proc, start_time, timeout_sec)
+        expect(out, "last job: hold ok")
+
+        out = uart_cmd(qemu_proc, "sd hold 30", start_time, timeout_sec)
+        expect(out, "ramdisk: held for 30 s")
+
+        # Host power on is refused while a job holds the slot
+        out = uart_cmd(qemu_proc, "power on", start_time, timeout_sec)
+        expect(out, "power on failed (err=-16)")
+
+        # And so is a power off, which would cut the slot's rail
+        out = uart_cmd(qemu_proc, "power off", start_time, timeout_sec)
+        expect(out, "power off failed (err=-16)")
+
+        uart_cmd(qemu_proc, "sd abort", start_time, timeout_sec)
+        out = sd_status(qemu_proc, start_time, timeout_sec)
+        expect(out, "last job: failed: aborted")
+
+        # A job that is over gives the host back
+        out = uart_cmd(qemu_proc, "power on", start_time, timeout_sec)
+        if "power on failed" in out:
+            raise RuntimeError("Host power on refused after the SD job.")
+        out = uart_cmd(qemu_proc, "power state", start_time, timeout_sec)
+        expect(out, "Host power state: on")
+
+        # And the slot is the host's while it is on
+        out = uart_cmd(qemu_proc, "sd probe", start_time, timeout_sec)
+        expect(out, "host is not off")
 
         # Network is up, run telnet
         print(f"--- [Test Runner] Network up. Connecting telnet... ---")
@@ -110,6 +190,8 @@ def run_qemu_ci():
         raise
 
     finally:
+        if watchdog:
+            watchdog.cancel()
         if qemu_proc and qemu_proc.poll() is None:
             print("--- [Test Runner] Cleaning up QEMU ---")
             qemu_proc.terminate()
