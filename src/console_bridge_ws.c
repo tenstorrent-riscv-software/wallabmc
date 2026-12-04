@@ -125,9 +125,9 @@ again:
 	ret = websocket_recv_msg(ws->fds[0].fd, buf, size,
 				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
 	if (ret < 0) {
+		if ((ret == -EAGAIN || ret == -EWOULDBLOCK) && !block)
+			return -EAGAIN;  /* nothing is ready */
 		LOG_DBG("Websocket client error %d", ret);
-		if (ret == -EAGAIN && !block)
-			return -EAGAIN;
 		ws_end_client_connection(ws);
 		return ret;
 	} else if (message_type & WEBSOCKET_FLAG_CLOSE) {
@@ -242,8 +242,24 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	k_mutex_unlock(&ws->lock);
 
 	/* Not under the lock: the write waits for the UART */
-	if (ret > 0)
-		console_write(ws->c, ws_recv_buf, ret);
+	if (ret > 0) {
+		ssize_t wrote = console_write(ws->c, ws_recv_buf, ret);
+		if (wrote < ret) {
+			/*
+			 * The UART timed out mid-write. Writing on would put
+			 * the next bytes where the dropped ones should be and
+			 * silently desync the stream, so end the client instead
+			 * and let it reconnect and retry.
+			 */
+			LOG_WRN("%s console: UART wrote %d of %d, ending the client",
+				ws->c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
+			k_mutex_lock(&ws->lock, K_FOREVER);
+			if (evt->event.fd == ws->fds[0].fd) {
+				ws_end_client_connection(ws);
+			}
+			k_mutex_unlock(&ws->lock);
+		}
+	}
 }
 
 /*
