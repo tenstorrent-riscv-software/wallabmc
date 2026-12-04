@@ -20,7 +20,7 @@ N_CONSOLES := $(dt_compat_enabled_num,$(DT_COMPAT_WALLABMC_CONSOLE_UART))
 # Clients that each HTTP service serves at a time. It is a number here and
 # not an option because $(add, ...) is worked out while Kconfig reads this
 # file, before any option has a value: APP_HTTP_SERVICE_CLIENTS passes it
-# on to the code. Only ZVFS_POLL_MAX follows it so far.
+# on to the code, and the pools below that are sized from it follow it.
 N_HTTP_CLIENTS := 3
 
 # This UUID should not be changed, it is a namespace from which
@@ -199,10 +199,11 @@ config NET_BUF_TX_COUNT
 	default 96 if APP_CRYPTO
 	default 64
 
+# One for the HTTPS listener and one per client it has accepted
 config NET_SOCKETS_TLS_MAX_CONTEXTS
 	int
 	depends on APP_CRYPTO
-	default 6
+	default $(add, 1, $(N_HTTP_CLIENTS))
 
 config APP_HTTP_BULK_UPLOAD
 	bool "Support large uploads (e.g., firmware) via HTTP/HTTPS"
