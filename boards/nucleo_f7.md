@@ -58,7 +58,8 @@ card: <n> sectors (<m> MiB)
 ``card init failed`` points at 3V3, GND, CMD or CLK, a probe that stands
 still for minutes before it fails at D0, and ``read failed`` at D1 to D3.
 The breakout has run on these pins of a NUCLEO-F756ZG that ran the
-Atlantis SLT image; the builds of this page have not run with it.
+Atlantis SLT image ([sd-nucleo.md](../docs/sd-nucleo.md)); the builds of
+this page have not run with it.
 
 ### Building
 ```

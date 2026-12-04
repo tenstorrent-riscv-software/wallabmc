@@ -1,0 +1,55 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Test-only overlay: run the atlantis_slt_mcu image on a NUCLEO-F756ZG
+ * standing in for the board (see docs/sd-nucleo.md). Pass as
+ * EXTRA_DTC_OVERLAY_FILE to the application and to MCUboot.
+ */
+
+/ {
+	chosen {
+		/* ST-Link VCP is USART3 (PD8/PD9); Atlantis uses UART8 */
+		zephyr,console = &usart3;
+		zephyr,shell-uart = &usart3;
+	};
+};
+
+/* The ST-Link MCO feeds 8 MHz into OSC_IN; there is no crystal */
+&clk_hse {
+	hse-bypass;
+};
+
+/* LAN8742A in RMII mode at address 0, no reset GPIO */
+/delete-node/ &eth_phy;
+
+&mac {
+	pinctrl-0 = <&eth_rxd0_pc4 &eth_rxd1_pc5 &eth_ref_clk_pa1
+		     &eth_crs_dv_pa7 &eth_tx_en_pg11 &eth_txd0_pg13
+		     &eth_txd1_pb13>;
+	phy-connection-type = "rmii";
+	phy-handle = <&eth_phy>;
+};
+
+&mdio {
+	eth_phy: ethernet-phy@0 {
+		compatible = "ethernet-phy";
+		reg = <0x00>;
+	};
+};
+
+/*
+ * The Ascalon JTAG chain is on PG9 to PG13, and PG11 and PG13 are the
+ * RMII TX_EN and TXD0 above: its daemon would make them inputs
+ */
+&jtag_ascalon {
+	status = "disabled";
+};
+
+/*
+ * The Host console is on USART3, which the shell has here: it goes to
+ * UART8, which the shell has on the board
+ */
+&console_host {
+	uart = <&uart8>;
+};
