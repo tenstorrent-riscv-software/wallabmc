@@ -136,8 +136,8 @@
 	 * the host is off, when the slot, U20 and their pull-ups have no
 	 * power: they are on DVDD_3V3, one of the outputs of the MPM54304,
 	 * so a job holds the rails up as far as that one. Each board lists
-	 * them, as it does its power-on sequence. Disabled: it has not run
-	 * on a board.
+	 * them, as it does its power-on sequence. Disabled here; the SLT
+	 * enables it.
 	 */
 	sd_slot: sd-slot {
 		compatible = "wallabmc,sd-slot";

@@ -285,9 +285,11 @@ writing to it, and ``sd abort`` stops a write.
   failed``, or ``sd status`` says that a write has stalled, see
   [When a write fails or stalls](docs/sd-card.md#when-a-write-fails-or-stalls).
 
-The Nucleo F7 builds take a card breakout for this
+The Atlantis SLT has a slot for this, S2
+([atlantis_slt_mcu.md](boards/atlantis_slt_mcu.md#sd-card-slot)), and
+the Nucleo F7 builds take a card breakout
 ([nucleo_f7.md](boards/nucleo_f7.md#sd-card-breakout)). The Atlantis
-boards describe their slot S2 and keep it disabled.
+EVB describes the same slot and keeps it disabled.
 
 [The SD card writer](docs/sd-card.md) has the rest: what the BMC does
 during a write, the HTTP endpoints, and how to test a change to the

@@ -249,7 +249,8 @@ properties.
 
 | Board | Its slot |
 | --- | --- |
-| Atlantis SLT and EVB | Slot S2, behind a mux and on a host rail: described and kept disabled |
+| Atlantis SLT | Slot S2, behind a mux and on a host rail: [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md#sd-card-slot) |
+| Atlantis EVB | The same slot, described and kept disabled |
 | Nucleo F7 builds | A card breakout on jumper wires: [nucleo_f7.md](../boards/nucleo_f7.md#sd-card-breakout) |
 | `qemu_cortex_m3` | A RAM disk of four sectors: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#sd-card-writer) |
 
@@ -261,6 +262,8 @@ enabled.
   cannot keep the host off, and the option is not offered.
 - The HTTP endpoints need `CONFIG_REDFISH`. A build without it has
   only the `sd` shell command.
+- On the Atlantis SLT image the writer takes about 14 KiB of RAM and
+  20 KiB of flash.
 - The chunk buffer, 8 KiB, is in the DTCM on the STM32F7 boards and not
   in their main RAM, where the Atlantis SLT image has no room for it.
 

@@ -29,9 +29,15 @@
 };
 
 /*
- * The rails of SD slot S2, which is disabled here: the sequence above as
- * far as the slot's
+ * SD slot S2 for the BMC's card writer (src/sd.c). The slot, its mux
+ * and their pull-ups are on DVDD_3V3: a job brings up the rails of the
+ * sequence above as far as the slot's, with the SoC held in reset.
  */
+&sdmmc1 {
+	status = "okay";
+};
+
 &sd_slot {
 	power-on-sequence = <&p5v &vcore_0v8 &mpm54304>;
+	status = "okay";
 };

@@ -737,9 +737,11 @@ length of a write, a probe or a hold with EN released around each change,
 card detect on PA9, and the rails that S2 and U20 need
 (``power-on-sequence``, the board's own as far as the MPM54304): the
 writer takes the slot only while the host is off, and brings those
-rails up, with the SoC held in reset, for the length of a job. The
-node is disabled, and so is ``sdmmc1``: the writer has not run on this
-board.
+rails up, with the SoC held in reset, for the length of a job. The SLT
+enables the node. Here it is disabled, and so is ``sdmmc1``, until the
+path has run on an SLT: enabling it is ``status = "okay"`` for both in
+``boards/atlantis_evb_mcu.overlay``, where the slot's sequence starts
+with the ATX supply, and the checks of the SLT's bring-up checklist.
 
 I2C buses
 =========
