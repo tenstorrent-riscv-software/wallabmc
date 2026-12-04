@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  An SD card slot the BMC can write an image to. src/sd.c takes the slot
+  for the length of one job, a write, a probe of the card or a hold for
+  a meter, and only while the host is off: it locks host power on out,
+  brings up the host rails the slot is powered from
+  (power-on-sequence), points the board mux (select) at the MCU, writes
+  the image it is sent, and gives the slot back. Without effect on a
+  board with a momentary power button (CONFIG_APP_HOST_POWER_PULSE),
+  where the BMC cannot keep the host off. One node can be enabled.
+  docs/sd-card.md describes the writer.
+
+  Example:
+
+    sd_slot: sd-slot {
+        compatible = "wallabmc,sd-slot";
+        label = "S2";
+        disk = <&sdmmc1>;
+        enable = <&sdio_mux_en>;
+        select = <&sdio_mux_in1 &sdio_mux_in2>;
+        select-mcu = <3>;
+        select-idle = <0>;
+        card-detect = <&sdio1_det>;
+        power-on-sequence = <&p5v &vcore_0v8 &mpm54304>;
+    };
+
+compatible: "wallabmc,sd-slot"
+
+include: base.yaml
+
+properties:
+  label:
+    type: string
+    description: Name used in log messages.
+
+  disk:
+    type: phandle
+    required: true
+    description: |
+      Node whose driver registers the card as a disk, such as the SD
+      host controller. Its disk-name is used, "SD" without one. The
+      node must be enabled.
+
+  enable:
+    type: phandle
+    description: |
+      Node with a gpios property that connects the mux when active. It
+      is released while the select lines change so the bus is never
+      split, and is active otherwise.
+
+  select:
+    type: phandles
+    description: |
+      Mux select lines, bit 0 first and four at most, that route the
+      slot between the host and the MCU. Driven to select-mcu during a
+      job and to select-idle, or left as inputs, otherwise.
+
+  select-mcu:
+    type: int
+    description: |
+      Value written to the select lines during a job: bit i sets
+      line i active. Required with select.
+
+  select-idle:
+    type: int
+    description: |
+      Value written to the select lines otherwise. Without it the lines
+      are left as inputs.
+
+  card-detect:
+    type: phandle
+    description: |
+      Node with a gpios property that is active when a card is present.
+      It is read at the start of a job, once the slot has power. Without
+      it a missing card is found by failing to initialise it.
+
+  power-on-sequence:
+    type: phandles
+    description: |
+      The wallabmc,power-rail nodes the slot is powered from, in the
+      order they are brought up, for a slot, mux or card-detect pull-up
+      that has no power while the host is off. Each must also be in the
+      power-on-sequence of the wallabmc,power-sequencer, and a job is
+      refused where one is not. A job brings them up with the host held
+      in reset, and takes them down again before it gives the slot back;
+      a power off is refused meanwhile. Without it the slot is taken to
+      have power whenever the BMC has.
