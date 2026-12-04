@@ -1688,16 +1688,23 @@ REDFISH_HANDLER(serial_interfaces, SERIAL_INTERFACES_URL,
 /*** /redfish/v1/Managers/bmc/SerialInterfaces/<console label> ***/
 
 #ifdef CONFIG_APP_CONSOLE_LOGGER
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+/* Where the console is served goes in an OEM object: the schema has no property for it */
 struct redfish_serial_oem_wallabmc {
 	const char *odata_type;
 	const char *web_socket_uri;
+	int32_t raw_tcp_port;
 };
 static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
 				  "@odata.type", odata_type, JSON_TOK_STRING),
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
 				  "WebSocketUri", web_socket_uri, JSON_TOK_STRING),
+#endif
+#ifdef CONFIG_CONSOLE_BRIDGE
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
+				  "RawTcpPort", raw_tcp_port, JSON_TOK_NUMBER),
+#endif
 };
 struct redfish_serial_oem {
 	struct redfish_serial_oem_wallabmc wallabmc;
@@ -1706,7 +1713,6 @@ static const struct json_obj_descr serial_oem_descr[] = {
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem, "WallaBMC",
 				    wallabmc, serial_oem_wallabmc_descr),
 };
-#endif
 
 struct redfish_serial_interface {
 	const char *odata_id;
@@ -1714,9 +1720,7 @@ struct redfish_serial_interface {
 	const char *id;
 	const char *name;
 	bool interface_enabled;
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
 	struct redfish_serial_oem oem;
-#endif
 	const char *bit_rate;
 };
 /* BitRate stays last: serial_interface_get() leaves it out for a rate the schema lacks */
@@ -1726,9 +1730,7 @@ static const struct json_obj_descr serial_interface_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Id", id, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Name", name, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "InterfaceEnabled", interface_enabled, JSON_TOK_TRUE),
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_interface, "Oem", oem, serial_oem_descr),
-#endif
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "BitRate", bit_rate, JSON_TOK_STRING),
 };
 
@@ -1763,10 +1765,11 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
 		return HTTP_404_NOT_FOUND;
 
 	serial_interface.interface_enabled = c->ready;
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
 	serial_interface.oem.wallabmc.odata_type = "#WallaBMC.v1_0_0.SerialInterface";
-	serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
-#endif
+	if (IS_ENABLED(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL))
+		serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
+	if (IS_ENABLED(CONFIG_CONSOLE_BRIDGE))
+		serial_interface.oem.wallabmc.raw_tcp_port = console_bridge_port(c);
 	for (size_t i = 0; i < ARRAY_SIZE(bit_rates); i++) {
 		if (c->baud == bit_rates[i]) {
 			snprintf(bit_rate, sizeof(bit_rate), "%u", (unsigned int)c->baud);
