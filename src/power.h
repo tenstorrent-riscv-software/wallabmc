@@ -35,4 +35,14 @@ int power_force_off(void);
  */
 int host_power_state(void);
 
+/*
+ * Lock host power on out while a borrower holds host hardware. Setting
+ * it succeeds only when no power operation is in progress (-EBUSY) and
+ * the host is off (-EPERM). Until it is cleared every power on returns
+ * -EBUSY. Clearing never fails and may be done from another thread. Not
+ * on a momentary-button board (-ENOTSUP): the button can be pressed
+ * behind the BMC's back and its power-good input lags the press.
+ */
+int host_power_lockout(bool lockout);
+
 #endif
