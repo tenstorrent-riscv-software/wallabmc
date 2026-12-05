@@ -214,11 +214,12 @@ path in ``Oem.WallaBMC.CommandShellWebSocketUri``.
 ### Host serial consoles
 
 Each ``wallabmc,console-uart`` devicetree node is a host UART the BMC logs
-into a ring buffer and serves raw on a TCP port (``nc <bmc> 22``) and on a
-websocket, ws or wss if ``CONFIG_APP_HTTPS`` (e.g.,
-``wss://wallabmc.local.net/console/host``). The first node has port 22, the
-next 23, and the websocket of a node is /console/ and its ``label`` in lower
-case. Redfish lists the consoles under
+into a ring buffer and serves on a websocket, ws or wss if
+``CONFIG_APP_HTTPS`` (e.g.,
+``wss://wallabmc.local.net/console/host``), and raw on a TCP port with
+``CONFIG_CONSOLE_BRIDGE``, off by default when the websocket is built (``nc
+<bmc> 22``). The websocket of a node is /console/ and its ``label`` in lower
+case, and the first node has port 22, the next 23. Redfish lists the consoles under
 ``/redfish/v1/Managers/bmc/SerialInterfaces``, each with the path of its
 websocket in ``Oem.WallaBMC.WebSocketUri`` and its TCP port in
 ``Oem.WallaBMC.RawTcpPort``, and the web UI shows a terminal for each.
@@ -226,6 +227,110 @@ Boards with one console have "Host", on port 22 and
 /console/host; the Atlantis boards add "RCPU", on port 23 and
 /console/rcpu. See
 [the bindings](dts/bindings/).
+
+### Console history
+
+Add ``?history=1`` to the websocket URL to first get the console output the BMC
+has kept, the last ``CONFIG_APP_CONSOLE_LOG_SIZE`` bytes, so that what the host
+printed before anyone was connected isn't lost; the web UI's terminal does
+this.
+
+### Console input pacing
+
+The BMC passes input to the host only as fast as the UART sends it, and it
+answers a websocket ping only once it has sent the input that came before
+the ping. A client that sends a lot of input, such as a file piped to the
+console, can wait for the pong after each piece before sending the next,
+so that the input doesn't pile up ahead of the BMC and reaching the end of
+it means the BMC has it all. ``scripts/ws-pipe.py`` does this. It connects
+a console websocket to a terminal, a pipeline, a command or a socket:
+
+```
+scripts/ws-pipe.py -k wss://wallabmc.local.net/console/host
+cat commands.txt | scripts/ws-pipe.py -k wss://wallabmc.local.net/console/host
+```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. The BMC shell
+websocket doesn't answer pings, so input to it isn't paced.
+
+### JTAG
+
+Each ``wallabmc,jtag-gpio`` devicetree node is a chain the BMC bit-bangs for
+OpenOCD's ``remote_bitbang`` driver, served raw on a TCP port, 7777 for the
+first node and the next port for the next, and on a websocket, /jtag/ and
+the node's ``label`` in lower case, which takes the admin password like the
+consoles; ``CONFIG_JTAG_SERVER_TCP`` and ``CONFIG_JTAG_SERVER_WS`` build each
+in, as ``CONFIG_CONSOLE_BRIDGE`` and ``CONFIG_APP_WEB_TERMINAL_HOST_SERIAL`` do
+for the consoles, the raw TCP port off by default where the websocket is
+built. Redfish lists the chains in the manager's NetworkProtocol under
+``Oem.WallaBMC.JTAG``, each with its name, whether it is served, its port and
+the path of its websocket:
+
+```
+$ curl -sk -u admin:$PW https://wallabmc.local.net/redfish/v1/Managers/bmc/NetworkProtocol | jq .Oem.WallaBMC.JTAG
+[
+  {
+    "Name": "Ascalon",
+    "ProtocolEnabled": true,
+    "Port": 7777,
+    "WebSocketUri": "/jtag/ascalon"
+  }
+]
+```
+
+### Terminal UI
+
+``scripts/wallabmctl.py`` is a terminal UI for a BMC and its host. It brings the
+host consoles, BMC shell and JTAG websockets out to local TCP ports, one
+client at a time, for a terminal program or OpenOCD's ``remote_bitbang``,
+and shows the host's power state and the BMC's firmware version from
+Redfish. Up and Down select through its menus, the endpoints, the host
+control and the BMC control, and Enter opens the selected endpoint's menu,
+or does the selected action: host power on, off, cycle or reset, or a BMC
+reboot, each after a confirmation, or a firmware update, which asks for
+the image, offering the last one so that Enter uploads a new build of it,
+typed with Tab completion or picked from a tree of the directory typed so
+far, and uploads it with ``fw-upload.py`` for the BMC reboot to install.
+An endpoint's menu takes the terminal to the console, until Enter ~ .
+brings it back, logs the console to a file, arms the YMODEM sender with a
+file, picked as the image is, or disconnects the endpoint's local client.
+q quits. It needs the ``websockets`` and ``textual`` packages:
+
+```
+scripts/wallabmctl.py -k wallabmc.local.net
+openocd -c 'set BMC 127.0.0.1' -f boards/tenstorrent/common/openocd/ascalon-bmc.cfg
+nc 127.0.0.1 5001
+```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. The BMC
+shell is on local port 5000, the host consoles that Redfish lists on 5001
+upward in that order, and the JTAG chains it lists on 7777 upward, the
+numbers of the BMC's own TCP ports; the first ports are at the top of the
+script. Host console input is paced by pings as above; BMC shell and JTAG
+input isn't. An endpoint the BMC serves only on its raw TCP port, its
+websocket not built in, is reached on that port instead, with no password
+and no TLS, which the State column shows as ``raw TCP``: no latency is
+measured, and input is paced by TCP alone. The BMC shell has no such
+fallback, Redfish not giving its telnet port.
+
+An endpoint's websocket is held while anything wants it: the terminal or
+a local client, a log file, or an armed YMODEM sender, so that a console
+is logged, and a receiver on the host served, with nobody attached. A
+websocket lost to a BMC reboot is reconnected, which the terminal, the
+client and the log hear of in lines like ``[<----- BMC connection lost,
+reconnecting ----->]``, that the BMC's own output can't be mistaken for;
+what the BMC said meanwhile is missed. One the BMC closes, as it does when
+another client takes the console, is let go, and the endpoint's menu then
+offers to take the console back.
+
+Armed, the YMODEM sender watches the host console for a receiver asking
+for a file, U-Boot's ``loady`` or lrzsz's ``rb`` on the host: once it has
+asked three times over at least two seconds with nothing else said, the
+sender announces it on the console, sends the file, at the UART's speed,
+and gives the console back; the terminal, the client and the log see the
+announcements and the progress and nothing else of the transfer, and
+Ctrl-C aborts it. The sender stays armed for the next receiver until
+disarmed, so a build loads boot after boot.
 
 ### HTTPS certificates
 

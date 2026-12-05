@@ -15,36 +15,14 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 
 #include <zephyr/posix/fcntl.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/net/socket.h>
+#include <zephyr/sys/barrier.h>
 #include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
-#include <sys/socket.h>
 
-#define JTAG_PORT 7777
-#define JTAG_MAX_SELECT 4
-#define JTAG_CMD_BUF 64
-
-struct jtag {
-	const char *name;
-	uint16_t port;
-	struct gpio_dt_spec tck;
-	struct gpio_dt_spec tms;
-	struct gpio_dt_spec tdi;
-	struct gpio_dt_spec tdo;
-	struct gpio_dt_spec trst;	/* port NULL without a trst line */
-	struct gpio_dt_spec select[JTAG_MAX_SELECT];
-	uint8_t nselect;
-	uint8_t select_mcu;
-	int8_t select_idle;		/* -1 leaves the lines as inputs */
-	int tck_prev;
-	int tms_prev;
-	int tdi_prev;
-	bool srst_warned;
-	bool swd_warned;
-	struct k_thread thread;
-	char thread_name[24];
-};
+#include "jtag.h"
+#include "jtag_server_tcp.h"
+#include "jtag_server_ws.h"
 
 #define NODE_NAME(node) DT_PROP_OR(node, label, DT_NODE_FULL_NAME(node))
 #define JTAG_SELECT(node, prop, idx)						\
@@ -81,43 +59,48 @@ static struct jtag jtags[] = {
 	DT_FOREACH_STATUS_OKAY(wallabmc_jtag_gpio, JTAG_DEFINE)
 };
 
-#define NJTAG DT_NUM_INST_STATUS_OKAY(wallabmc_jtag_gpio)
-K_THREAD_STACK_ARRAY_DEFINE(jtag_stacks, NJTAG, CONFIG_JTAG_DAEMON_STACK_SIZE);
+static struct jtag *jtags_enabled[NJTAG];
+static int nr_jtag_enabled;
 
-static inline void set_tck(struct jtag *jtag, int state)
+int jtag_get_nr_enabled(void)
 {
-	if (jtag->tck_prev != state) {
-		gpio_pin_set_dt(&jtag->tck, state);
-		jtag->tck_prev = state;
-	}
+	return nr_jtag_enabled;
 }
 
-static inline void set_tms(struct jtag *jtag, int state)
+/* The nth served chain */
+struct jtag *jtag_get_port(unsigned n)
 {
-	if (jtag->tms_prev != state) {
-		gpio_pin_set_dt(&jtag->tms, state);
-		jtag->tms_prev = state;
-	}
+	if (n >= nr_jtag_enabled)
+		return NULL;
+	return jtags_enabled[n];
 }
 
-static inline void set_tdi(struct jtag *jtag, int state)
+/* The nth node in the devicetree, served or not */
+struct jtag *jtag_get_node(unsigned n)
 {
-	if (jtag->tdi_prev != state) {
-		gpio_pin_set_dt(&jtag->tdi, state);
-		jtag->tdi_prev = state;
-	}
+	if (n >= NJTAG)
+		return NULL;
+	return &jtags[n];
 }
 
-static inline int get_tdo(struct jtag *jtag)
+bool jtag_port_claim(struct jtag *jtag)
 {
-	return gpio_pin_get_dt(&jtag->tdo);
+	if (jtag->claimed)
+		return false;
+	jtag->claimed = true;
+	return true;
+}
+
+void jtag_port_release(struct jtag *jtag)
+{
+	jtag->claimed = false;
 }
 
 /*
  * Point the mux at the MCU (value = select_mcu) or back to its idle
  * source; a negative value leaves the lines as inputs.
  */
-static void jtag_select(struct jtag *jtag, int value)
+void jtag_select(struct jtag *jtag, int value)
 {
 	for (int i = 0; i < jtag->nselect; i++) {
 		gpio_flags_t flags = GPIO_INPUT;
@@ -131,7 +114,7 @@ static void jtag_select(struct jtag *jtag, int value)
 }
 
 /* Make the JTAG pins high impedance */
-static void jtag_pins_disable(struct jtag *jtag)
+void jtag_pins_disable(struct jtag *jtag)
 {
 	gpio_pin_configure_dt(&jtag->tck, GPIO_INPUT);
 	gpio_pin_configure_dt(&jtag->tms, GPIO_INPUT);
@@ -143,7 +126,7 @@ static void jtag_pins_disable(struct jtag *jtag)
 }
 
 /* Drive TCK and TDI low, TMS high and release TRST */
-static void jtag_pins_enable(struct jtag *jtag)
+void jtag_pins_enable(struct jtag *jtag)
 {
 	gpio_pin_configure_dt(&jtag->tck, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&jtag->tms, GPIO_OUTPUT_ACTIVE);
@@ -155,8 +138,6 @@ static void jtag_pins_enable(struct jtag *jtag)
 
 	/* Reset cached pin states */
 	jtag->tck_prev = -1;
-	jtag->tms_prev = -1;
-	jtag->tdi_prev = -1;
 	jtag->srst_warned = false;
 	jtag->swd_warned = false;
 }
@@ -176,222 +157,150 @@ static bool jtag_pins_ready(struct jtag *jtag)
 	return ready;
 }
 
-static int jtag_send_all(int fd, const char *buf, size_t len)
+static inline int jtag_get_tdo(struct jtag *jtag)
 {
-	while (len > 0) {
-		int rc = send(fd, buf, len, 0);
+	return gpio_pin_get_dt(&jtag->tdo);
+}
 
-		if (rc <= 0) {
-			return -1;
-		}
-		buf += rc;
-		len -= rc;
+static void jtag_set_pins(struct jtag *jtag, uint8_t pins)
+{
+	int tdi = !!(pins & 0x01);
+	int tms = !!(pins & 0x02);
+	int tck = !!(pins & 0x04);
+
+	/*
+	 * If JTAG pins are on the same GPIO port, they can be set atomically.
+	 * It seems TCK should probably not be set at the same time though.
+	 */
+	if (jtag->tms.port == jtag->tdi.port) {
+		gpio_port_pins_t mask = BIT(jtag->tms.pin) | BIT(jtag->tdi.pin);
+		gpio_port_value_t val = 0;
+
+		/* Respect GPIO_ACTIVE_LOW flags from devicetree */
+		if (jtag->tms.dt_flags & GPIO_ACTIVE_LOW)
+			tms = !tms;
+		if (jtag->tdi.dt_flags & GPIO_ACTIVE_LOW)
+			tdi = !tdi;
+
+		if (tms)
+			val |= BIT(jtag->tms.pin);
+		if (tdi)
+			val |= BIT(jtag->tdi.pin);
+
+		gpio_port_set_masked_raw(jtag->tms.port, mask, val);
+	} else {
+		gpio_pin_set_dt(&jtag->tms, tms);
+		gpio_pin_set_dt(&jtag->tdi, tdi);
 	}
 
-	return 0;
+	if (tck != jtag->tck_prev) {
+		if (tck == 1) {
+			/*
+			 * Ensure rising edge is not seen before other pins.
+			 * May be important for JTAG pins on different GPIO ports.
+			 */
+			barrier_dmem_fence_full();
+		}
+		gpio_pin_set_dt(&jtag->tck, tck);
+		jtag->tck_prev = tck;
+		if (tck == 0) {
+			/*
+			 * Ensure edge falls before other pins are subsequently
+			 * programmed.
+			 */
+			barrier_dmem_fence_full();
+		}
+	}
 }
 
 /*
- * Serve one client. OpenOCD writes commands in bursts and reads the
- * replies to its 'R' commands afterwards, so replies are collected and
- * sent once per received chunk. Every command is one byte and the only
- * bytes ever sent back are the '0' or '1' answers to 'R' and the '0'
- * that refuses an SWD read.
+ * Perform an OpenOCD remote_bitbang command.
+ * Returns false on quit.
  */
-static void handle_client(struct jtag *jtag, int client_fd)
+bool jtag_remote_bitbang(struct jtag *jtag, char cmd, bool *has_reply, char *reply)
 {
-	/*
-	 * Improve performance by enabling TCP_NODELAY (ie disabling Nagle)
-	 */
-	int opt = 1;
-	if (setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("%s: failed to set TCP_NODELAY: %d", jtag->name, errno);
-	}
+	*has_reply = false;
 
-	/*
-	 * A peer that vanishes without closing would otherwise hold the
-	 * chain and the mux for ever. prj.conf has the probe times.
-	 */
-	if (setsockopt(client_fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("%s: failed to set SO_KEEPALIVE: %d", jtag->name, errno);
-	}
+	switch (cmd) {
+	/* Blink, ignore */
+	case 'b':
+	case 'B':
+		break;
 
-	LOG_INF("%s: client connected", jtag->name);
+	/* Write: bit 2 TCK, bit 1 TMS, bit 0 TDI */
+	case '0':
+	case '1':
+	case '2':
+	case '3':
+	case '4':
+	case '5':
+	case '6':
+	case '7':
+		jtag_set_pins(jtag, cmd & 0x7);
+		break;
 
-	jtag_pins_enable(jtag);
-	jtag_select(jtag, jtag->select_mcu);
+	/* Read */
+	case 'R':
+		*reply = jtag_get_tdo(jtag) ? '1' : '0';
+		*has_reply = true;
+		break;
 
-	bool finished = false;
-	while (!finished) {
-		unsigned char cmds[JTAG_CMD_BUF];
-		char replies[JTAG_CMD_BUF];
-		size_t nreplies = 0;
-		int rc;
+	/* Quit */
+	case 'Q':
+		LOG_INF("%s: client quit", jtag->name);
+		return false;
 
-		rc = recv(client_fd, cmds, sizeof(cmds), 0);
-		if (rc <= 0) {
-			if (rc == 0) {
-				LOG_INF("%s: client disconnected", jtag->name);
-			} else {
-				LOG_WRN("%s: client recv() error: %d", jtag->name, errno);
-			}
-			break;
+	/* Reset: bit 1 TRST, bit 0 SRST, 1 = asserted */
+	case 'r':
+	case 's':
+	case 't':
+	case 'u': {
+		int trst = (cmd - 'r') & 0x02;
+		int srst = (cmd - 'r') & 0x01;
+
+		if (jtag->trst.port != NULL) {
+			gpio_pin_set_dt(&jtag->trst, trst ? 1 : 0);
 		}
-
-		for (int n = 0; n < rc && !finished; n++) {
-			unsigned char cmd = cmds[n];
-
-			switch (cmd) {
-			/* Blink, ignore */
-			case 'b':
-			case 'B':
-				break;
-
-			/* Write: bit 2 TCK, bit 1 TMS, bit 0 TDI */
-			case '0':
-			case '1':
-			case '2':
-			case '3':
-			case '4':
-			case '5':
-			case '6':
-			case '7': {
-				/*
-				 * We may be able to remove the lock, or
-				 * perhaps change our priority to K_PRIO_COOP()
-				 */
-				unsigned int key = irq_lock();
-
-				set_tms(jtag, cmd & 0x02);
-				set_tdi(jtag, cmd & 0x01);
-				/* Write tck last */
-				set_tck(jtag, cmd & 0x04);
-				irq_unlock(key);
-				break;
-			}
-
-			/* Read */
-			case 'R':
-				replies[nreplies++] = get_tdo(jtag) ? '1' : '0';
-				break;
-
-			/* Quit */
-			case 'Q':
-				LOG_INF("%s: client quit", jtag->name);
-				finished = true;
-				break;
-
-			/* Reset: bit 1 TRST, bit 0 SRST, 1 = asserted */
-			case 'r':
-			case 's':
-			case 't':
-			case 'u': {
-				int trst = (cmd - 'r') & 0x02;
-				int srst = (cmd - 'r') & 0x01;
-
-				if (jtag->trst.port != NULL) {
-					gpio_pin_set_dt(&jtag->trst, trst ? 1 : 0);
-				}
-				if (srst && !jtag->srst_warned) {
-					LOG_WRN("%s: SRST unsupported, use the power and reset commands",
-						jtag->name);
-					jtag->srst_warned = true;
-				}
-				break;
-			}
-
-			/* Sleep, only with "remote_bitbang use_remote_sleep on" */
-			case 'Z':
-			case 'D': /* pre-release spelling of 'Z' */
-				k_busy_wait(1000);
-				break;
-			case 'z':
-				k_busy_wait(1);
-				break;
-
-			/* SWD: answer its read so OpenOCD fails instead of hanging */
-			case 'c':
-				replies[nreplies++] = '0';
-				__fallthrough;
-			case 'O':
-			case 'o':
-			case 'd':
-			case 'e':
-			case 'f':
-			case 'g':
-				if (!jtag->swd_warned) {
-					LOG_WRN("%s: SWD unsupported", jtag->name);
-					jtag->swd_warned = true;
-				}
-				break;
-
-			default:
-				LOG_WRN("%s: unknown command: 0x%02x", jtag->name, cmd);
-				break; /* Unknown command, don't disconnect */
-			}
+		if (srst && !jtag->srst_warned) {
+			LOG_WRN("%s: SRST unsupported, use the power and reset commands",
+				jtag->name);
+			jtag->srst_warned = true;
 		}
+		break;
+	}
 
-		if (nreplies > 0 && jtag_send_all(client_fd, replies, nreplies) < 0) {
-			LOG_WRN("%s: client send() error: %d", jtag->name, errno);
-			finished = true;
+	/* Sleep, only with "remote_bitbang use_remote_sleep on" */
+	case 'Z':
+	case 'D': /* pre-release spelling of 'Z' */
+		k_busy_wait(1000);
+		break;
+	case 'z':
+		k_busy_wait(1);
+		break;
+
+	/* SWD: answer its read so OpenOCD fails instead of hanging */
+	case 'c':
+		*reply = '0';
+		*has_reply = true;
+		__fallthrough;
+	case 'O':
+	case 'o':
+	case 'd':
+	case 'e':
+	case 'f':
+	case 'g':
+		if (!jtag->swd_warned) {
+			LOG_WRN("%s: SWD unsupported", jtag->name);
+			jtag->swd_warned = true;
 		}
+		break;
+
+	default:
+		LOG_WRN("%s: unknown command: 0x%02x", jtag->name, cmd);
+		break; /* Unknown command, don't disconnect */
 	}
 
-	jtag_select(jtag, jtag->select_idle);
-	jtag_pins_disable(jtag);
-}
-
-static void jtag_daemon_thread(void *a, void *b, void *c)
-{
-	struct jtag *jtag = a;
-	int server_fd;
-	struct sockaddr_in server_addr;
-
-	/* Pins float and the mux idles until someone connects */
-	jtag_pins_disable(jtag);
-	jtag_select(jtag, jtag->select_idle);
-
-	server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	if (server_fd < 0) {
-		LOG_ERR("%s: socket() failed: %d", jtag->name, errno);
-		return;
-	}
-
-	memset(&server_addr, 0, sizeof(server_addr));
-	server_addr.sin_family = AF_INET;
-	server_addr.sin_port = htons(jtag->port);
-	server_addr.sin_addr.s_addr = INADDR_ANY;
-
-	if (bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-		LOG_ERR("%s: bind() failed: %d", jtag->name, errno);
-		close(server_fd);
-		return;
-	}
-
-	if (listen(server_fd, 1) < 0) {
-		LOG_ERR("%s: listen() failed: %d", jtag->name, errno);
-		close(server_fd);
-		return;
-	}
-
-	LOG_INF("%s: JTAG daemon listening on port %u", jtag->name, jtag->port);
-
-	while (1) {
-		struct sockaddr_in client_addr;
-		socklen_t client_addr_len = sizeof(client_addr);
-		int client_fd;
-
-		client_fd = accept(server_fd, (struct sockaddr *)&client_addr,
-				   &client_addr_len);
-		if (client_fd < 0) {
-			LOG_ERR("%s: accept() failed: %d", jtag->name, errno);
-			continue;
-		}
-
-		handle_client(jtag, client_fd);
-
-		close(client_fd);
-	}
+	return true;
 }
 
 int jtag_init(void)
@@ -399,20 +308,25 @@ int jtag_init(void)
 	for (size_t i = 0; i < NJTAG; i++) {
 		struct jtag *jtag = &jtags[i];
 
-		jtag->port = JTAG_PORT + i;
-
 		if (!jtag_pins_ready(jtag)) {
 			LOG_ERR("%s: JTAG GPIO devices not ready, chain not served", jtag->name);
 			continue;
 		}
 
-		snprintf(jtag->thread_name, sizeof(jtag->thread_name), "jtag %s", jtag->name);
-		k_thread_create(&jtag->thread, jtag_stacks[i],
-				K_THREAD_STACK_SIZEOF(jtag_stacks[i]),
-				jtag_daemon_thread, jtag, NULL, NULL,
-				CONFIG_JTAG_DAEMON_PRIORITY, 0, K_NO_WAIT);
-		k_thread_name_set(&jtag->thread, jtag->thread_name);
+		/* Pins float and the mux idles until someone connects */
+		jtag_pins_disable(jtag);
+		jtag_select(jtag, jtag->select_idle);
+
+		jtag->enabled = true;
+		jtags_enabled[nr_jtag_enabled] = jtag;
+		nr_jtag_enabled++;
 	}
+
+	if (!nr_jtag_enabled)
+		LOG_INF("No JTAG interfaces.");
+
+	jtag_server_tcp_init();
+	jtag_server_ws_init();
 
 	return 0;
 }

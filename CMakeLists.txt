@@ -99,8 +99,20 @@ target_sources_ifdef(CONFIG_APP_WEB app PRIVATE
 	src/web.c
 )
 
+target_sources_ifdef(CONFIG_HTTP_SERVER_WEBSOCKET app PRIVATE
+	src/websocket.c
+)
+
 target_sources_ifdef(CONFIG_JTAG app PRIVATE
 	src/jtag.c
+)
+
+target_sources_ifdef(CONFIG_JTAG_SERVER_TCP app PRIVATE
+	src/jtag_server_tcp.c
+)
+
+target_sources_ifdef(CONFIG_JTAG_SERVER_WS app PRIVATE
+	src/jtag_server_ws.c
 )
 
 target_sources_ifdef(CONFIG_APP_CONSOLE_LOGGER app PRIVATE

@@ -43,6 +43,8 @@
 #include "git_sha.h"
 #include "https_cert.h"
 #include "console_logger.h"
+#include "jtag.h"
+#include "jtag_server_ws.h"
 
 LOG_MODULE_REGISTER(redfish_app, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -1556,6 +1558,51 @@ static const struct json_obj_descr https_descr[] = {
 };
 #endif
 
+#if defined(CONFIG_JTAG)
+/*
+ * The JTAG chains, each served to OpenOCD's remote_bitbang on a TCP port
+ * with JTAG_SERVER_TCP and a websocket with JTAG_SERVER_WS, in devicetree
+ * order. The schema has no JTAG, so they
+ * are a WallaBMC extension, shaped like its protocols: a chain whose GPIOs
+ * were not ready is listed as not enabled, with port 0.
+ */
+struct redfish_jtag {
+	const char *name;
+	bool protocol_enabled;
+	int32_t port;
+	const char *web_socket_uri;
+};
+static const struct json_obj_descr jtag_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_jtag, "Name", name, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_jtag, "ProtocolEnabled", protocol_enabled, JSON_TOK_TRUE),
+#ifdef CONFIG_JTAG_SERVER_TCP
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_jtag, "Port", port, JSON_TOK_NUMBER),
+#endif
+#ifdef CONFIG_JTAG_SERVER_WS
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_jtag, "WebSocketUri", web_socket_uri, JSON_TOK_STRING),
+#endif
+};
+struct redfish_network_protocol_oem_wallabmc {
+	const char *odata_type;
+	struct redfish_jtag jtag[NJTAG];
+	size_t jtag_count;
+};
+static const struct json_obj_descr network_protocol_oem_wallabmc_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_network_protocol_oem_wallabmc,
+				  "@odata.type", odata_type, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_OBJ_ARRAY_NAMED(struct redfish_network_protocol_oem_wallabmc,
+				       "JTAG", jtag, NJTAG, jtag_count,
+				       jtag_descr, ARRAY_SIZE(jtag_descr)),
+};
+struct redfish_network_protocol_oem {
+	struct redfish_network_protocol_oem_wallabmc wallabmc;
+};
+static const struct json_obj_descr network_protocol_oem_descr[] = {
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_network_protocol_oem, "WallaBMC",
+				    wallabmc, network_protocol_oem_wallabmc_descr),
+};
+#endif
+
 /* NetworkProtocol */
 struct redfish_network_protocol {
 	const char *odata_type;
@@ -1564,6 +1611,9 @@ struct redfish_network_protocol {
 #if defined(CONFIG_APP_HTTPS_PUBLIC_KEY)
 	struct redfish_https https;
 #endif
+#if defined(CONFIG_JTAG)
+	struct redfish_network_protocol_oem oem;
+#endif
 };
 static const struct json_obj_descr network_protocol_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_network_protocol, "@odata.type", odata_type, JSON_TOK_STRING),
@@ -1571,6 +1621,9 @@ static const struct json_obj_descr network_protocol_descr[] = {
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_network_protocol, "NTP", ntp, ntp_descr),
 #if defined(CONFIG_APP_HTTPS_PUBLIC_KEY)
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_network_protocol, "HTTPS", https, https_descr),
+#endif
+#if defined(CONFIG_JTAG)
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_network_protocol, "Oem", oem, network_protocol_oem_descr),
 #endif
 };
 
@@ -1632,6 +1685,25 @@ static int network_protocol_get_handler(struct http_resource_user_data *user_dat
 		network_protocol.ntp.ntp_servers[0] = config_bmc_ntp_server();
 		network_protocol.ntp.ntp_servers_count = 1;
 	}
+
+#if defined(CONFIG_JTAG)
+	network_protocol.oem.wallabmc.odata_type = "#WallaBMC.v1_0_0.ManagerNetworkProtocol";
+	for (unsigned i = 0; i < NJTAG; i++) {
+		const struct jtag *jtag = jtag_get_node(i);
+
+		network_protocol.oem.wallabmc.jtag[i] = (struct redfish_jtag) {
+			.name = jtag->name,
+			.protocol_enabled = jtag->enabled,
+#ifdef CONFIG_JTAG_SERVER_TCP
+			.port = jtag->listen_port,
+#endif
+#ifdef CONFIG_JTAG_SERVER_WS
+			.web_socket_uri = jtag_ws_path(jtag),
+#endif
+		};
+	}
+	network_protocol.oem.wallabmc.jtag_count = NJTAG;
+#endif
 
 	ret = json_obj_encode(network_protocol_descr, ARRAY_SIZE(network_protocol_descr),
 				&network_protocol, user_data_json_append, user_data);
