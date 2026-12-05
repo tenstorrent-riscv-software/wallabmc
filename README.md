@@ -235,6 +235,24 @@ has kept, the last ``CONFIG_APP_CONSOLE_LOG_SIZE`` bytes, so that what the host
 printed before anyone was connected isn't lost; the web UI's terminal does
 this.
 
+### Console input pacing
+
+The BMC passes input to the host only as fast as the UART sends it, and it
+answers a websocket ping only once it has sent the input that came before
+the ping. A client that sends a lot of input, such as a file piped to the
+console, can wait for the pong after each piece before sending the next,
+so that the input doesn't pile up ahead of the BMC and reaching the end of
+it means the BMC has it all. ``scripts/ws-pipe.py`` does this. It connects
+a console websocket to a terminal, a pipeline, a command or a socket:
+
+```
+scripts/ws-pipe.py -k wss://wallabmc.local.net/console/host
+cat commands.txt | scripts/ws-pipe.py -k wss://wallabmc.local.net/console/host
+```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. The BMC shell
+websocket doesn't answer pings, so input to it isn't paced.
+
 ### JTAG
 
 Each ``wallabmc,jtag-gpio`` devicetree node is a chain the BMC bit-bangs for

@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""
+Connect a WallaBMC console websocket to stdin/stdout, a command, or a socket.
+
+    ws-pipe.py wss://bmc/console/host -k              interactive, Enter ~ . to quit
+    echo 'ls' | ws-pipe.py wss://bmc/console/host -k  one command, output until EOF
+    ws-pipe.py wss://bmc/console/host -k --exec 'expect boot.exp'
+    ws-pipe.py wss://bmc/jtag -k --listen 7777        then OpenOCD remote_bitbang to port 7777
+
+Input to the host console is paced by pings, so that it is never far ahead
+of the BMC's UART and the end of the input means the BMC has it all. The
+BMC shell doesn't answer pings, and its input isn't paced. --no-pace turns
+pacing off for an endpoint that answers pings but answers each request
+anyway, such as JTAG, where the pong per write only adds a round trip.
+
+Requires the websockets package, version 14 or later.
+"""
+import argparse
+import asyncio
+import getpass
+import os
+import shlex
+import signal
+import socket
+import ssl
+import sys
+import termios
+import tty
+
+import websockets
+
+if int(websockets.__version__.split(".")[0]) < 14:
+    sys.exit(f"websockets {websockets.__version__} is too old, 14 or later is needed")
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def nodelay(sock):
+    """Small writes answered one at a time must not wait for delayed ACKs."""
+    if sock is not None and sock.family != socket.AF_UNIX:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+# The host console answers a ping only once it has written the input sent
+# before it to the UART, 11.5 KB/s at 115200 baud, so a pong says that input
+# has been delivered. Waiting for one after each frame keeps a pipeline's
+# input from piling up in buffers far ahead of the BMC, where the end of it
+# would be seen, and the session ended, with most of it still to go. The
+# BMC shell and JTAG don't answer pings, so a session starts by seeing
+# whether its endpoint does.
+PROBE_TIMEOUT = 2  # seconds for the first pong before concluding they don't come
+PONG_TIMEOUT = 10  # seconds for a later pong before giving up on pacing
+
+
+async def pong(ws, timeout):
+    """Send a ping and wait for its pong. False if it doesn't come in time."""
+    try:
+        waiter = await ws.ping()
+        await asyncio.wait_for(asyncio.shield(waiter), timeout)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+async def pump_in(ws, reader, escape, chunk, probe):
+    """Send what is read from reader to the websocket, at most chunk bytes a frame.
+
+    With escape, Enter ~ . ends the session like ssh. The ~ is held back
+    until the next byte shows whether it was an escape.
+
+    probe is the task finding out whether the endpoint answers pings. If
+    it does, each frame is followed by a ping and the next waits for the pong.
+    """
+    esc = 0  # 0: normal, 1: after Enter, 2: after Enter ~ (the ~ is held)
+    pace = None  # not known until the probe is done
+    try:
+        while True:
+            data = await reader.read(chunk)
+            if not data:
+                return "eof"
+
+            out = bytearray()
+            if escape:
+                for b in data:
+                    if esc == 2:
+                        if b == ord("."):
+                            return "escape"
+                        out.append(ord("~"))  # not an escape after all
+                        esc = 0
+                        if b == ord("~"):
+                            continue  # Enter ~ ~ sends one ~
+                    if b in (10, 13):
+                        esc = 1
+                    elif esc == 1 and b == ord("~"):
+                        esc = 2
+                        continue
+                    else:
+                        esc = 0
+                    out.append(b)
+            else:
+                out = data
+
+            if out:  # an empty frame reads as a closed connection on the BMC
+                if pace is None:
+                    pace = await probe
+                await ws.send(bytes(out))
+                if pace and not await pong(ws, PONG_TIMEOUT):
+                    log("The BMC has stopped answering pings, input is no longer paced")
+                    pace = False
+    except (asyncio.CancelledError, websockets.exceptions.ConnectionClosed):
+        return "closed"
+
+
+async def pump_out(ws, write):
+    """Write what the websocket receives with write(bytes)."""
+    try:
+        async for message in ws:
+            if isinstance(message, str):
+                message = message.encode("utf-8")
+            await write(message)
+    except (asyncio.CancelledError, websockets.exceptions.ConnectionClosed, ConnectionError):
+        pass
+    return "closed"
+
+
+async def bridge(args, ws, probe, reader, write, escape=False):
+    """Run the session until either side finishes. Returns how the input side ended."""
+    reading = asyncio.create_task(pump_in(ws, reader, escape, args.chunk, probe))
+    writing = asyncio.create_task(pump_out(ws, write))
+    done, _ = await asyncio.wait({reading, writing}, return_when=asyncio.FIRST_COMPLETED)
+
+    if reading in done and reading.result() == "eof" and not writing.done():
+        # Input is finished; keep collecting output for a while, or until the BMC closes
+        try:
+            await asyncio.wait_for(asyncio.shield(writing), None if args.wait else args.linger)
+        except asyncio.TimeoutError:
+            pass
+
+    for task in (reading, writing, probe):
+        task.cancel()
+    await asyncio.gather(reading, writing, probe, return_exceptions=True)
+    return reading.result() if reading.done() and not reading.cancelled() else "closed"
+
+
+def connect(args):
+    """The websocket connection, as an async context manager."""
+    headers = {}
+    for h in args.header:
+        if ":" in h:
+            k, v = h.split(":", 1)
+            headers[k.strip()] = v.strip()
+
+    ssl_ctx = None
+    if args.url.startswith("wss://"):
+        ssl_ctx = ssl.create_default_context()
+        if args.insecure:
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    return websockets.connect(
+        args.url,
+        additional_headers=headers,
+        ssl=ssl_ctx,
+        subprotocols=args.subprotocol or None,
+        ping_interval=args.ping,
+        close_timeout=2,  # the BMC may not answer the close handshake
+    )
+
+
+async def open_session(args, ws):
+    """Authenticate, and return the task finding out whether to pace input by pings.
+
+    Unless --no-pace, that is whether the endpoint answers them.
+    """
+    await ws.send(f"Auth:admin_{args.password}")
+    nodelay(ws.transport.get_extra_info("socket"))
+    if args.no_pace:
+        return asyncio.create_task(asyncio.sleep(0, result=False))
+    return asyncio.create_task(pong(ws, PROBE_TIMEOUT))
+
+
+async def stdin_reader():
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    protocol = asyncio.StreamReaderProtocol(reader)
+    await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+    return reader
+
+
+async def stdout_write(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def raw_tty(fd):
+    """Raw input, but keep output processing so a bare LF still starts a new line."""
+    old = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    attrs = termios.tcgetattr(fd)
+    attrs[1] |= termios.OPOST
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    return old
+
+
+async def run_stdio(args):
+    """stdin/stdout, or with --exec a command's stdout/stdin, on one websocket."""
+    escape = not args.exec and sys.stdin.isatty()
+    old_tty = raw_tty(sys.stdin.fileno()) if escape else None
+    proc = None
+    status = 1
+    try:
+        async with connect(args) as ws:
+            probe = await open_session(args, ws)
+            if args.exec:
+                proc = await asyncio.create_subprocess_exec(
+                    *shlex.split(args.exec), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+                reader = proc.stdout
+
+                async def write(data):
+                    proc.stdin.write(data)
+                    await proc.stdin.drain()
+            else:
+                reader = await stdin_reader()
+                write = stdout_write
+
+            await bridge(args, ws, probe, reader, write, escape)
+            status = 0
+            if ws.close_code not in (None, 1000):
+                # The BMC dropped the connection: a bad password, or a console
+                # taken over by another client
+                log(f"\r\nConnection closed by the BMC (code {ws.close_code})")
+                status = 1
+    except Exception as e:
+        log(f"\r\nConnection error: {e}")
+    finally:
+        if old_tty:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_tty)
+
+    if proc:
+        proc.stdin.close()
+        try:
+            return await asyncio.wait_for(proc.wait(), 5)
+        except asyncio.TimeoutError:
+            proc.terminate()
+            return await proc.wait()
+    return status
+
+
+async def run_listen(args):
+    """Accept socket clients, one at a time, each on its own websocket."""
+    lock = asyncio.Lock()
+
+    async def client(reader, writer):
+        name = writer.get_extra_info("peername") or "unix socket client"
+        nodelay(writer.get_extra_info("socket"))
+        async with lock:  # a second client waits for the first to finish
+            log(f"{name}: connected, opening {args.url}")
+            try:
+                async with connect(args) as ws:
+                    probe = await open_session(args, ws)
+
+                    async def write(data):
+                        writer.write(data)
+                        await writer.drain()
+
+                    how = await bridge(args, ws, probe, reader, write)
+                    log(f"{name}: {'client closed' if how == 'eof' else 'BMC closed'}")
+            except Exception as e:
+                log(f"{name}: {e}")
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except (ConnectionError, OSError):
+                    pass
+
+    if "/" in args.listen:
+        if os.path.exists(args.listen):
+            # A stale socket of an earlier run is for the person to remove: so would be a file of theirs
+            log(f"{args.listen} exists")
+            return 1
+        server = await asyncio.start_unix_server(client, path=args.listen)
+        where = args.listen
+    else:
+        host, _, port = args.listen.rpartition(":")
+        server = await asyncio.start_server(client, host or "127.0.0.1", int(port))
+        where = f"{host or '127.0.0.1'}:{port}"
+    log(f"Listening on {where} for {args.url}")
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        if "/" in args.listen:
+            os.unlink(args.listen)
+    return 0
+
+
+async def main():
+    parser = argparse.ArgumentParser(
+        description="Connect a WallaBMC console websocket to stdin/stdout, a command, or a socket")
+    parser.add_argument("url", help="websocket URL, e.g. wss://10.0.0.1/console/host")
+    parser.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
+                        help="BMC admin password (default $WALLABMC_PASSWORD, else prompted for)")
+    parser.add_argument("-H", "--header", action="append", default=[],
+                        help="extra request header, e.g. 'X-Auth-Token: xyz'")
+    parser.add_argument("-k", "--insecure", action="store_true",
+                        help="do not verify the TLS certificate")
+    parser.add_argument("-s", "--subprotocol", action="append", default=[],
+                        help="websocket subprotocol to request")
+    parser.add_argument("--ping", type=float, metavar="SECONDS",
+                        help="send a websocket ping this often (a host console and a JTAG chain answer them, the BMC shell does not)")
+    parser.add_argument("-c", "--chunk", type=int, default=2048, metavar="BYTES",
+                        help="send input in frames of at most this many bytes (default 2048); "
+                             "each is one TLS record, which the BMC can't receive beyond 4 KiB")
+    parser.add_argument("--no-pace", action="store_true",
+                        help="don't wait for a pong after each frame before sending the next; "
+                             "for an endpoint that answers each request anyway, such as JTAG")
+    parser.add_argument("-l", "--linger", type=float, default=0.2, metavar="SECONDS",
+                        help="after input ends, keep showing output for this long (default 0.2)")
+    parser.add_argument("-w", "--wait", action="store_true",
+                        help="after input ends, keep showing output until the BMC closes the connection")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("-e", "--exec", metavar="COMMAND",
+                      help="run COMMAND with its stdin and stdout connected to the websocket")
+    mode.add_argument("-L", "--listen", metavar="[HOST:]PORT|PATH",
+                      help="listen on a TCP port or a unix socket path and connect each client to the websocket, "
+                           "one at a time, e.g. for OpenOCD's remote_bitbang")
+    args = parser.parse_args()
+
+    if args.chunk < 1:
+        parser.error("--chunk must be at least 1")
+    if args.password is None:
+        args.password = getpass.getpass("BMC password: ")
+
+    if args.listen or args.exec or not sys.stdin.isatty():
+        # Not a terminal session, where Ctrl-C is a byte for the host and
+        # Enter ~ . ends the session. Let Ctrl-C kill the process at once,
+        # rather than end the session and wait for the BMC's answer, which
+        # comes only once it has taken the input already sent.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    if args.listen:
+        return await run_listen(args)
+    return await run_stdio(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(asyncio.run(main()))
+    except KeyboardInterrupt:
+        sys.exit(130)
