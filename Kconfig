@@ -517,26 +517,27 @@ config ZVFS_EVENTFD_MAX
 	int
 	depends on HTTP_SERVER
 	# Four for the HTTP server, the socket service thread and the shell, and
-	# one per host console, its TCP bridge's eventfd.
-	default $(add, 4, $(N_CONSOLES))
+	# two per host console: its TCP bridge's eventfd and its websocket's.
+	default $(add, 4, $(mul, 2, $(N_CONSOLES)))
 
 # The largest single poll() across the server threads, counting only the
 # active (non-negative) entries. Too few and the poll fails once enough is
 # connected, and the server closes every connection and starts again.
 #  - The HTTP server polls its stop eventfd, the listening socket of each
 #    service (src/http.c has two with APP_HTTPS) and every client.
-#  - The socket service thread polls one entry for the websocket of each host
-#    console, two for the shell's, one for the DNS resolver and its own eventfd.
+#  - The socket service thread polls, in one call, two entries for each host
+#    console (its websocket and the eventfd for console output), two for the
+#    shell's, one for the DNS resolver and its own eventfd.
 #  - The console TCP daemon polls a listener, a client and an eventfd per
 #    console; the JTAG TCP daemon polls a listener and a client per chain.
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER
 	default $(max, 12, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
-		       $(add, 4, $(N_CONSOLES)), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))) if APP_HTTPS
 	default $(max, 12, $(add, 2, $(N_HTTP_CLIENTS)), \
-		       $(add, 4, $(N_CONSOLES)), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
