@@ -8,6 +8,7 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(console_bridge, LOG_LEVEL_INF);
 
+#include <zephyr/zvfs/eventfd.h>
 #include <zephyr/posix/fcntl.h>
 #include <zephyr/net/socket.h>
 #include <errno.h>
@@ -30,197 +31,192 @@ BUILD_ASSERT(CONFIG_SHELL_TELNET_PORT < CONSOLE_BRIDGE_PORT ||
 	     "a host console has the TCP port of the telnet shell");
 #endif
 
-/* One raw TCP server per console: an accept loop and a sender thread */
+/* One raw TCP server per console, all served by the one polling thread */
 struct bridge {
 	struct console *c;
-	uint16_t port;
-	/*
-	 * The client being served, or -1, and whether the sender has yet
-	 * to start on it. The sender holds the lock from its look at the
-	 * client to the end of its send(), and the accept loop takes it to
-	 * retire a client before the descriptor is closed. A descriptor is
-	 * reused as soon as it is closed: this way none is closed under a
-	 * send, and the sender never has an old client's.
-	 */
-	struct k_mutex lock;
+	uint16_t listen_port;
 	int client_fd;
-	bool new_client;
-	struct k_thread daemon;
-	struct k_thread sender;
+	int listen_fd;
+	uint64_t pos;
 };
 
 static struct bridge bridges[NCONSOLE];
 
-K_THREAD_STACK_ARRAY_DEFINE(daemon_stacks, NCONSOLE, CONFIG_CONSOLE_BRIDGE_STACK_SIZE);
-K_THREAD_STACK_ARRAY_DEFINE(sender_stacks, NCONSOLE, CONFIG_CONSOLE_BRIDGE_STACK_SIZE);
+K_THREAD_STACK_DEFINE(console_thread_stack, CONFIG_CONSOLE_BRIDGE_STACK_SIZE);
+static struct k_thread console_thread;
+static int nr_consoles_enabled;
 
-/* Whether the client is still being served: the sender drops one it cannot send to */
-static bool bridge_serving(struct bridge *b)
+/* 1 for the listen-fd and 1 for the client-fd and 1 for the console eventfd, per console */
+static struct zsock_pollfd poll_fds[NCONSOLE * 3];
+static struct zsock_pollfd *poll_fds_client;
+static struct zsock_pollfd *poll_fds_console;
+static int nr_poll_fds = NCONSOLE * 3;
+
+static void console_handle_listen(int i, short revents)
 {
-	bool serving;
-
-	k_mutex_lock(&b->lock, K_FOREVER);
-	serving = b->client_fd != -1;
-	k_mutex_unlock(&b->lock);
-
-	return serving;
-}
-
-static void socket_send_thread(void *a, void *unused1, void *unused2)
-{
-	struct bridge *b = a;
+	struct bridge *b = &bridges[i];
 	struct console *c = b->c;
-	uint64_t pos = 0;
-	uint8_t buf[CONSOLE_BRIDGE_BUF_SIZE];
+	struct sockaddr_in addr;
+	socklen_t addr_len = sizeof(addr);
+	int client_fd;
 
-	while (1) {
-		ssize_t ret;
-
-		k_mutex_lock(&b->lock, K_FOREVER);
-		if (b->client_fd == -1) {
-			k_mutex_unlock(&b->lock);
-			k_event_wait_safe(&c->events, CONSOLE_EVENT_CLIENT_TCP, false, K_FOREVER);
-			continue;
-		}
-
-		if (b->new_client) {
-			/*
-			 * Whereas websocket clients get all history, TCP
-			 * clients only see subsequent console output.
-			 */
-			console_seek_end(c, &pos);
-			b->new_client = false;
-		}
-
-		ret = console_read(c, buf, sizeof(buf), &pos);
-		if (ret < 0) {
-			k_mutex_unlock(&b->lock);
-			continue;
-		}
-		if (ret == 0) {
-			k_mutex_unlock(&b->lock);
-			k_event_wait_safe(&c->events, CONSOLE_EVENT_CLIENT_TCP, false, K_FOREVER);
-			continue;
-		}
-
-		ret = send(b->client_fd, buf, ret, 0);
-		if (ret <= 0) {
-			LOG_WRN("%s console: send error: %d len: %zd", c->name, errno, ret);
-			/* Drop the client: the accept loop closes it */
-			shutdown(b->client_fd, 2);
-			b->client_fd = -1;
-		}
-		k_mutex_unlock(&b->lock);
+	if (revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
+		/* What to do here? */
+		LOG_ERR("%s: zsock_poll() failed listener revents=%x", c->name, revents);
+		return;
 	}
-}
 
-static void handle_client(struct bridge *b, int client_fd)
-{
-	struct console *c = b->c;
+	if (!(revents & ZSOCK_POLLIN))
+		return;
 
-	/*
-	 * Improve performance by enabling TCP_NODELAY (ie disabling Nagle)
-	 */
+	client_fd = accept(b->listen_fd, (struct sockaddr *)&addr, &addr_len);
+	if (client_fd < 0) {
+		LOG_ERR("%s: accept() failed: %d", c->name, errno);
+		return;
+	}
+
+	/* One client at a time: keep the one that has it, refuse the new one */
+	if (b->client_fd >= 0) {
+		LOG_INF("%s: busy, refusing a second TCP client", c->name);
+		close(client_fd);
+		return;
+	}
+
+	/* Without the eventfd nothing would wake the daemon for output */
+	if (c->tcp_eventfd < 0) {
+		LOG_ERR("%s: no eventfd, refusing the TCP client", c->name);
+		close(client_fd);
+		return;
+	}
+
 	int opt = 1;
 	if (setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("%s console: failed to set TCP_NODELAY: %d", c->name, errno);
+		LOG_WRN("%s: failed to set TCP_NODELAY: %d", c->name, errno);
 	}
 
-	LOG_INF("%s console: client connected on TCP port %u", c->name, b->port);
+	LOG_INF("%s: client connected on TCP port %u", c->name, b->listen_port);
 
 	/* Set active client */
-	k_mutex_lock(&b->lock, K_FOREVER);
+	console_seek_end(c, &b->pos);
 	b->client_fd = client_fd;
-	b->new_client = true;
-	k_mutex_unlock(&b->lock);
-	k_event_post(&c->events, CONSOLE_EVENT_CLIENT_TCP);
+	poll_fds_client[i].fd = client_fd;
+	poll_fds_console[i].fd = c->tcp_eventfd;
+}
 
-	uint8_t socket_buf[CONSOLE_BRIDGE_BUF_SIZE];
+/* send() may take less than it was given; the rest follows, as for JTAG */
+static int console_send_all(int fd, const uint8_t *buf, size_t len)
+{
+	while (len > 0) {
+		ssize_t rc = send(fd, buf, len, 0);
 
-	/* Until the client leaves or the sender drops it */
-	while (bridge_serving(b)) {
-		ssize_t rc = recv(client_fd, socket_buf, sizeof(socket_buf), 0);
-		if (rc <= 0) {
-			if (rc == 0) {
-				LOG_INF("%s console: client disconnected", c->name);
-			} else {
+		if (rc <= 0)
+			return -1;
+		buf += rc;
+		len -= rc;
+	}
+
+	return 0;
+}
+
+static void console_handle_client(int i, short revents)
+{
+	uint8_t buf[CONSOLE_BRIDGE_BUF_SIZE];
+	/* i indexes the client half (< NCONSOLE) or the console half; bi is the bridge */
+	int bi = (i < NCONSOLE) ? i : i - NCONSOLE;
+	struct bridge *b = &bridges[bi];
+	struct console *c = b->c;
+	ssize_t rc;
+
+	if (revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
+		LOG_INF("zsock_poll() console %d client error revents=%x, closing", i, revents);
+disconnect:
+		shutdown(b->client_fd, 2);
+		close(b->client_fd);
+		b->client_fd = -1;
+		poll_fds_client[bi].fd = -1;
+		poll_fds_console[bi].fd = -1;
+		return;
+	}
+
+	if (!(revents & ZSOCK_POLLIN))
+		return;
+
+	if (i < NCONSOLE) { /* client send data to TCP */
+		/*
+		 * One read a pass: console_write() waits for the UART to take
+		 * it, and what the client sent beyond it stays in the socket,
+		 * which keeps that readable, so the other consoles get their
+		 * turn rather than this one draining a flood until it ends.
+		 */
+		rc = recv(b->client_fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (rc < 0) {
+			if (errno != EAGAIN && errno != EWOULDBLOCK) {
 				LOG_WRN("%s console: recv error: %d", c->name, errno);
+				goto disconnect;
 			}
-			shutdown(client_fd, 2);
-			break;
+			return;
+		} else if (rc == 0) {
+			LOG_INF("%s console: client disconnected", c->name);
+			goto disconnect;
 		}
 
 		/* XXX: error handling */
-		console_write(c, socket_buf, rc);
-	}
+		console_write(c, buf, rc);
+	} else { /* Console has data */
+		zvfs_eventfd_t data;
+		ssize_t nr;
 
-	/*
-	 * Retire the client before the caller closes its descriptor: the
-	 * lock is free only when the sender is not in a send().
-	 */
-	k_mutex_lock(&b->lock, K_FOREVER);
-	b->client_fd = -1;
-	k_mutex_unlock(&b->lock);
-}
+		zvfs_eventfd_read(c->tcp_eventfd, &data);
 
-static void console_bridge_daemon_thread(void *a, void *unused1, void *unused2)
-{
-	struct bridge *b = a;
-	struct console *c = b->c;
-	int server_fd;
-	struct sockaddr_in server_addr;
-	int opt;
-
-	server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	if (server_fd < 0) {
-		LOG_ERR("%s console: socket() failed: %d", c->name, errno);
-		return;
-	}
-
-	/* Set SO_REUSEADDR to allow rebinding */
-	opt = 1;
-	if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-		LOG_WRN("%s console: failed to set SO_REUSEADDR: %d", c->name, errno);
-	}
-
-	memset(&server_addr, 0, sizeof(server_addr));
-	server_addr.sin_family = AF_INET;
-	server_addr.sin_port = htons(b->port);
-	server_addr.sin_addr.s_addr = INADDR_ANY;
-
-	if (bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-		LOG_ERR("%s console: bind() failed: %d", c->name, errno);
-		close(server_fd);
-		return;
-	}
-
-	if (listen(server_fd, 1) < 0) {
-		LOG_ERR("%s console: listen() failed: %d", c->name, errno);
-		close(server_fd);
-		return;
-	}
-
-	LOG_INF("%s console: TCP bridge listening on port %u", c->name, b->port);
-
-	while (1) {
-		struct sockaddr_in client_addr;
-		socklen_t client_addr_len = sizeof(client_addr);
-		int client_fd;
-
-		client_fd = accept(server_fd, (struct sockaddr *)&client_addr,
-				   &client_addr_len);
-		if (client_fd < 0) {
-			LOG_ERR("%s console: accept() failed: %d", c->name, errno);
-			continue;
+		/*
+		 * One buffer a pass: send() waits for the client to take it,
+		 * so a client slower than the host's output would keep this
+		 * going, and the other consoles waiting, for as long as the
+		 * output lasted. A full buffer means there may be more: poke
+		 * the eventfd for another pass once the others have had theirs.
+		 */
+		nr = console_read(c, buf, sizeof(buf), &b->pos);
+		if (nr < 0) {
+			LOG_WRN("%s console: read error: %d", c->name, (int)nr);
+			goto disconnect;
+		} else if (nr == 0) {
+			return;
 		}
 
-		handle_client(b, client_fd);
-
-		close(client_fd);
+		if (console_send_all(b->client_fd, buf, nr) < 0) {
+			LOG_WRN("%s console: send error: %d", c->name, errno);
+			goto disconnect;
+		}
+		if (nr == sizeof(buf))
+			zvfs_eventfd_write(c->tcp_eventfd, 1);
 	}
+}
 
-	/* Unreachable */
-	close(server_fd);
+static void console_daemon_thread(void *a, void *b, void *c)
+{
+	while (1) {
+		int ready;
+
+		ready = zsock_poll(poll_fds, nr_poll_fds, -1);
+		if (ready < 0) {
+			LOG_ERR("zsock_poll() failed: %d", errno);
+			continue;
+		}
+		for (int i = 0; i < nr_poll_fds; i++) {
+			short revents = poll_fds[i].revents;
+
+			if (poll_fds[i].fd == -1)
+				continue;
+			if (revents == 0)
+				continue;
+			poll_fds[i].revents = 0;
+
+			if (i < NCONSOLE)
+				console_handle_listen(i, revents);
+			else
+				console_handle_client(i - NCONSOLE, revents);
+		}
+	}
 }
 
 uint16_t console_bridge_port(const struct console *c)
@@ -230,37 +226,68 @@ uint16_t console_bridge_port(const struct console *c)
 
 int console_bridge_init(void)
 {
-	int i;
+	for (size_t i = 0; i < NCONSOLE * 3; i++) {
+		poll_fds[i].fd = -1;
+		poll_fds[i].events = ZSOCK_POLLIN | ZSOCK_POLLPRI |
+				     ZSOCK_POLLERR | ZSOCK_POLLHUP;
+	}
 
-	for (i = 0; i < NCONSOLE; i++) {
+	for (size_t i = 0; i < NCONSOLE; i++) {
 		struct bridge *b = &bridges[i];
-		char name[24];
+		struct console *c = &consoles[i];
+		struct sockaddr_in server_addr;
+		int listen_fd;
 
-		b->c = &consoles[i];
-		b->port = console_bridge_port(b->c);
-		k_mutex_init(&b->lock);
+		b->c = c;
+		b->listen_port = console_bridge_port(c);
 		b->client_fd = -1;
-		if (!b->c->ready)
+		if (!c->ready)
 			continue;
 
-		k_thread_create(&b->daemon, daemon_stacks[i],
-				K_THREAD_STACK_SIZEOF(daemon_stacks[i]),
-				console_bridge_daemon_thread,
-				b, NULL, NULL,
-				CONSOLE_BRIDGE_PRIORITY, 0, K_NO_WAIT);
+		listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (listen_fd < 0) {
+			LOG_ERR("socket() failed: %d", errno);
+			continue;
+		}
 
-		snprintf(name, sizeof(name), "%s bridge", b->c->name);
-		k_thread_name_set(&b->daemon, name);
+		memset(&server_addr, 0, sizeof(server_addr));
+		server_addr.sin_family = AF_INET;
+		server_addr.sin_port = htons(b->listen_port);
+		server_addr.sin_addr.s_addr = INADDR_ANY;
 
-		k_thread_create(&b->sender, sender_stacks[i],
-				K_THREAD_STACK_SIZEOF(sender_stacks[i]),
-				socket_send_thread,
-				b, NULL, NULL,
-				CONSOLE_BRIDGE_PRIORITY, 0, K_NO_WAIT);
+		if (bind(listen_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+			LOG_ERR("bind() failed: %d", errno);
+			close(listen_fd);
+			continue;
+		}
 
-		snprintf(name, sizeof(name), "%s send", b->c->name);
-		k_thread_name_set(&b->sender, name);
+		if (listen(listen_fd, 1) < 0) {
+			LOG_ERR("listen() failed: %d", errno);
+			close(listen_fd);
+			continue;
+		}
+		LOG_INF("Console interface: %s listening on port %u", c->name, b->listen_port);
+
+		b->listen_fd = listen_fd;
+		poll_fds[i].fd = listen_fd;
+
+		nr_consoles_enabled++;
 	}
+	poll_fds_client = &poll_fds[NCONSOLE];
+	poll_fds_console = &poll_fds[NCONSOLE * 2];
+
+	if (!nr_consoles_enabled) {
+		LOG_INF("No console interfaces.");
+		return 0;
+	}
+
+	k_thread_create(&console_thread,
+			console_thread_stack,
+			CONFIG_CONSOLE_BRIDGE_STACK_SIZE,
+			console_daemon_thread,
+			NULL, NULL, NULL,
+			CONSOLE_BRIDGE_PRIORITY, 0, K_NO_WAIT);
+	k_thread_name_set(&console_thread, "Console TCP server");
 
 	return 0;
 }

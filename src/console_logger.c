@@ -8,6 +8,7 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 
+#include <zephyr/zvfs/eventfd.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/drivers/gpio.h>
 #include <errno.h>
@@ -33,6 +34,14 @@ struct console consoles[NCONSOLE] = {
 
 static uint8_t log_buffers[NCONSOLE][CONFIG_APP_CONSOLE_LOG_SIZE];
 
+static void rx_eventfd_notify(struct console *c)
+{
+#ifdef CONFIG_CONSOLE_BRIDGE
+	zvfs_eventfd_write(c->tcp_eventfd, 1);
+#endif
+	k_event_post(&c->events, CONSOLE_EVENT_CLIENT_WS);
+}
+
 /* Delay notifying console readers of new data to coalesce data */
 #define RX_DELAY_TIME_MS 5
 
@@ -41,7 +50,7 @@ static void rx_data_work_fn(struct k_work *work)
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct console *c = CONTAINER_OF(dwork, struct console, rx_work);
 
-	k_event_post(&c->events, CONSOLE_EVENT_CLIENT_ALL);
+	rx_eventfd_notify(c);
 }
 
 static void uart_isr_cb(const struct device *dev, void *user_data)
@@ -72,7 +81,7 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 			if (RX_DELAY_TIME_MS)
 				k_work_schedule(&c->rx_work, K_MSEC(RX_DELAY_TIME_MS));
 			else
-				k_event_post(&c->events, CONSOLE_EVENT_CLIENT_ALL);
+				k_work_schedule(&c->rx_work, K_NO_WAIT);
 		}
 
 		if (uart_irq_tx_ready(dev) > 0) {
@@ -206,6 +215,12 @@ int console_logger_init(void)
 		k_sem_init(&c->tx_done, 0, 1);
 		k_event_init(&c->events);
 		k_work_init_delayable(&c->rx_work, rx_data_work_fn);
+#ifdef CONFIG_CONSOLE_BRIDGE
+		c->tcp_eventfd = zvfs_eventfd(0, 0);
+		if (c->tcp_eventfd < 0)
+			LOG_ERR("%s console: no eventfd for the TCP bridge (%d), see ZVFS_EVENTFD_MAX",
+				c->name, errno);
+#endif
 		c->buf = log_buffers[i];
 
 		if (!device_is_ready(c->uart)) {
