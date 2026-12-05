@@ -214,11 +214,12 @@ path in ``Oem.WallaBMC.CommandShellWebSocketUri``.
 ### Host serial consoles
 
 Each ``wallabmc,console-uart`` devicetree node is a host UART the BMC logs
-into a ring buffer and serves raw on a TCP port (``nc <bmc> 22``) and on a
-websocket, ws or wss if ``CONFIG_APP_HTTPS`` (e.g.,
-``wss://wallabmc.local.net/console/host``). The first node has port 22, the
-next 23, and the websocket of a node is /console/ and its ``label`` in lower
-case. Redfish lists the consoles under
+into a ring buffer and serves on a websocket, ws or wss if
+``CONFIG_APP_HTTPS`` (e.g.,
+``wss://wallabmc.local.net/console/host``), and raw on a TCP port with
+``CONFIG_CONSOLE_BRIDGE``, off by default when the websocket is built (``nc
+<bmc> 22``). The websocket of a node is /console/ and its ``label`` in lower
+case, and the first node has port 22, the next 23. Redfish lists the consoles under
 ``/redfish/v1/Managers/bmc/SerialInterfaces``, each with the path of its
 websocket in ``Oem.WallaBMC.WebSocketUri`` and its TCP port in
 ``Oem.WallaBMC.RawTcpPort``, and the web UI shows a terminal for each.
@@ -240,7 +241,10 @@ Each ``wallabmc,jtag-gpio`` devicetree node is a chain the BMC bit-bangs for
 OpenOCD's ``remote_bitbang`` driver, served raw on a TCP port, 7777 for the
 first node and the next port for the next, and on a websocket, /jtag/ and
 the node's ``label`` in lower case, which takes the admin password like the
-consoles. Redfish lists the chains in the manager's NetworkProtocol under
+consoles; ``CONFIG_JTAG_SERVER_TCP`` and ``CONFIG_JTAG_SERVER_WS`` build each
+in, as ``CONFIG_CONSOLE_BRIDGE`` and ``CONFIG_APP_WEB_TERMINAL_HOST_SERIAL`` do
+for the consoles, the raw TCP port off by default where the websocket is
+built. Redfish lists the chains in the manager's NetworkProtocol under
 ``Oem.WallaBMC.JTAG``, each with its name, whether it is served, its port and
 the path of its websocket:
 
