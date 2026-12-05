@@ -557,12 +557,14 @@ config ZVFS_POLL_MAX
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
-# Each host console and each JTAG chain needs one too, and one has to stay
-# free: the HTTP server takes a client's websocket before the console or
+# Each host console and each JTAG chain served on a websocket needs one too,
+# and one has to stay free: the HTTP server takes a client's websocket before the console or
 # JTAG server can refuse it when the endpoint is already in use.
 config WEBSOCKET_MAX_CONTEXTS
 	int
-	default $(add, 3, $(N_CONSOLES), $(N_JTAGS)) if APP_WEB_TERMINAL_HOST_SERIAL
+	default $(add, 3, $(N_CONSOLES), $(N_JTAGS)) if APP_WEB_TERMINAL_HOST_SERIAL && JTAG_SERVER_WS
+	default $(add, 3, $(N_CONSOLES)) if APP_WEB_TERMINAL_HOST_SERIAL
+	default $(add, 3, $(N_JTAGS)) if JTAG_SERVER_WS
 
 config PERSISTENT_STORAGE
 	bool "Persistent storage for config"
@@ -674,6 +676,25 @@ config JTAG
 
 if JTAG
 
+config JTAG_SERVER_TCP
+	bool "Serve each JTAG chain raw on a TCP port"
+	default n if JTAG_SERVER_WS
+	default y
+	help
+	  OpenOCD's remote_bitbang on TCP port 7777 for the first chain and the
+	  next port for the next, with no authentication. Off by default when
+	  the websocket is built.
+
+config JTAG_SERVER_WS
+	bool "Serve each JTAG chain on a websocket"
+	default y
+	depends on APP_WEB_TERMINAL
+	help
+	  OpenOCD's remote_bitbang on /jtag/<label>, which takes the admin
+	  password like the console websockets, for a websocket client.
+
+if JTAG_SERVER_TCP
+
 config JTAG_DAEMON_STACK_SIZE
 	int "JTAG daemon stack size, per chain"
 	default 2048
@@ -681,6 +702,8 @@ config JTAG_DAEMON_STACK_SIZE
 config JTAG_DAEMON_PRIORITY
 	int "JTAG daemon priority"
 	default 5
+
+endif # JTAG_SERVER_TCP
 
 endif
 
@@ -709,8 +732,13 @@ endif
 
 config CONSOLE_BRIDGE
 	bool "Console bridge (raw TCP server per console)"
+	default n if APP_WEB_TERMINAL_HOST_SERIAL
 	default y
 	depends on APP_CONSOLE_LOGGER
+	help
+	  Serve each host console raw on a TCP port, 22 for the first console
+	  and the next port for the next, with no authentication. Off by
+	  default when the console websocket is built.
 
 if CONSOLE_BRIDGE
 
