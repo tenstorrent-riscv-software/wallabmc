@@ -412,17 +412,6 @@ config APP_WEB_TERMINAL_HOST_SERIAL
 	# The websocket is served from the socket service thread
 	select NET_SOCKETS_SERVICE
 
-if APP_WEB_TERMINAL_HOST_SERIAL
-config CONSOLE_BRIDGE_WS_STACK_SIZE
-	int
-	default 4096 if APP_HTTPS
-	default 2048
-
-config CONSOLE_BRIDGE_WS_PRIORITY
-	int
-	default 5
-endif
-
 config SHELL_WEBSOCKET_ENDPOINT_URL
 	string
 	depends on SHELL_BACKEND_WEBSOCKET
@@ -509,26 +498,27 @@ config ZVFS_EVENTFD_MAX
 	int
 	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
 	# Four for the HTTP server, the socket service thread and the shell, and
-	# one per host console, its TCP bridge's eventfd.
-	default $(add, 4, $(N_CONSOLES))
+	# two per host console: its TCP bridge's eventfd and its websocket's.
+	default $(add, 4, $(mul, 2, $(N_CONSOLES)))
 
 # The largest single poll() across the server threads, counting only the
 # active (non-negative) entries. Too few and the poll fails once enough is
 # connected, and the server closes every connection and starts again.
 #  - The HTTP server polls its stop eventfd, the listening socket of each
 #    service (src/http.c has two with APP_HTTPS) and every client.
-#  - The socket service thread polls one entry for the websocket of each host
-#    console, two for the shell's, one for the DNS resolver and its own eventfd.
+#  - The socket service thread polls, in one call, two entries for each host
+#    console (its websocket and the eventfd for console output), two for the
+#    shell's, one for the DNS resolver and its own eventfd.
 #  - The console TCP daemon polls a listener, a client and an eventfd per
 #    console.
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
 	default $(max, 12, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
-		       $(add, 4, $(N_CONSOLES)), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
 		       $(mul, 3, $(N_CONSOLES))) if APP_HTTPS
 	default $(max, 12, $(add, 2, $(N_HTTP_CLIENTS)), \
-		       $(add, 4, $(N_CONSOLES)), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
 		       $(mul, 3, $(N_CONSOLES)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.

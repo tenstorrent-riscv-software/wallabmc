@@ -39,7 +39,9 @@ static void rx_eventfd_notify(struct console *c)
 #ifdef CONFIG_CONSOLE_BRIDGE
 	zvfs_eventfd_write(c->tcp_eventfd, 1);
 #endif
-	k_event_post(&c->events, CONSOLE_EVENT_CLIENT_WS);
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+	zvfs_eventfd_write(c->ws_eventfd, 1);
+#endif
 }
 
 /* Delay notifying console readers of new data to coalesce data */
@@ -213,12 +215,17 @@ int console_logger_init(void)
 		c->size = CONFIG_APP_CONSOLE_LOG_SIZE;
 		k_mutex_init(&c->tx_mutex);
 		k_sem_init(&c->tx_done, 0, 1);
-		k_event_init(&c->events);
 		k_work_init_delayable(&c->rx_work, rx_data_work_fn);
 #ifdef CONFIG_CONSOLE_BRIDGE
 		c->tcp_eventfd = zvfs_eventfd(0, 0);
 		if (c->tcp_eventfd < 0)
 			LOG_ERR("%s console: no eventfd for the TCP bridge (%d), see ZVFS_EVENTFD_MAX",
+				c->name, errno);
+#endif
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+		c->ws_eventfd = zvfs_eventfd(0, 0);
+		if (c->ws_eventfd < 0)
+			LOG_ERR("%s console: no eventfd for the websocket (%d), see ZVFS_EVENTFD_MAX",
 				c->name, errno);
 #endif
 		c->buf = log_buffers[i];

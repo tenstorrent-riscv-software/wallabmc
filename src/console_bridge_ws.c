@@ -7,6 +7,7 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 
+#include <zephyr/zvfs/eventfd.h>
 #include <zephyr/posix/fcntl.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/drivers/gpio.h>
@@ -30,45 +31,37 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
  * UART_TX_BUF_SIZE for console input, but it is also the largest control
  * frame payload, so a ping is received whole and echoed as a single pong.
  */
-#define WS_RX_BUF_SIZE 128
+#define WS_BUF_SIZE 128
 
 /*
  * How long a send to a client may take: as long as a send() on the raw TCP
- * port waits. The sender holds the console's lock meanwhile.
+ * port waits.
  */
 #define WS_SEND_TIMEOUT_MS CONFIG_NET_SOCKET_MAX_SEND_WAIT
 
-/* One websocket endpoint per console, one client at a time */
+/*
+ * One websocket endpoint per console, one client at a time. The socket
+ * service thread owns the connection: it both sends console output and
+ * receives client input, so nothing is concurrent and there is no lock.
+ * fds[0] is the client socket, or -1; fds[1] is the console's eventfd,
+ * which wakes the poll when there is output to send. pos is how far the
+ * sender has read through the console's history.
+ */
 struct host_websocket {
 	char *path;
 	struct console *c;
 	const struct net_socket_service_desc *svc;
-	/*
-	 * The client: its socket in fds[0].fd, or -1, and whether the
-	 * sender has yet to start on it. Whoever uses the socket or ends
-	 * the client holds the lock: the sender from its look at the
-	 * client to the end of its send, the socket service for a receive,
-	 * the HTTP server to put a new client in the place of the old. A
-	 * descriptor is reused as soon as it is closed: this way none is
-	 * closed under a send, and nobody has an old client's.
-	 */
-	struct k_mutex lock;
-        /** Array for sockets used by the websocket service. */
-        struct zsock_pollfd fds[1];
-	bool new_client;
-	struct k_thread sender;
-	/** Replay the console history to the new client before live output */
-	bool history;
+	uint64_t pos;
+	struct zsock_pollfd fds[2];
 };
 
 /*
- * Call with ws->lock held. websocket_unregister() closes the websocket,
- * and Zephyr then sends its CLOSE frame with no time limit: the lock is
- * held for as long as a client that has stopped reading takes to go, its
- * window being shut, so that nothing times out while it lives. The socket
- * cannot be shut down first to make that send fail at once, since the
- * websocket fd has no shutdown; it takes a Zephyr change, there or to
- * bound the wait.
+ * websocket_unregister() closes the websocket, and Zephyr then sends its
+ * CLOSE frame with no time limit, so this blocks for as long as a client
+ * that has stopped reading takes to go, its window being shut, so that
+ * nothing times out while it lives. The socket cannot be shut down first
+ * to make that send fail at once, since the websocket fd has no shutdown;
+ * it takes a Zephyr change, there or to bound the wait.
  */
 static void ws_end_client_connection(struct host_websocket *ws)
 {
@@ -77,10 +70,12 @@ static void ws_end_client_connection(struct host_websocket *ws)
 	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
 
+	/* fds[0] last: once it is -1 the HTTP server's thread may take a new client */
+	ws->fds[1].fd = -1;
 	ws->fds[0].fd = -1;
 }
 
-/* Call with ws->lock held. Ends a client it cannot send to. */
+/* Ends a client it cannot send to. */
 static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, bool block)
 {
 	size_t copied = 0;
@@ -117,7 +112,6 @@ static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, 
 	return copied;
 }
 
-/* Call with ws->lock held, so do not block */
 static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool block)
 {
 	ssize_t ret;
@@ -130,7 +124,7 @@ again:
 				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
 	if (ret < 0) {
 		if ((ret == -EAGAIN || ret == -EWOULDBLOCK) && !block)
-			return -EAGAIN;  /* nothing is ready */
+			return -EAGAIN;  /* nothing more is ready: the drain below stops here */
 		LOG_DBG("Websocket client error %d", (int)ret);
 		ws_end_client_connection(ws);
 		return ret;
@@ -145,10 +139,9 @@ again:
 		goto again;
 	} else if (message_type & WEBSOCKET_FLAG_PING) {
 		/*
-		 * Echo the received payload back as a PONG. The lock keeps it
-		 * out from between the sender's frames, and the short wait is
+		 * Echo the received payload back as a PONG. The short wait is
 		 * for a client that has stopped reading, which holds the
-		 * sender up the same way.
+		 * console output up the same way, this being the one thread.
 		 */
 		websocket_send_msg(ws->fds[0].fd, ret > 0 ? buf : NULL, ret,
 				   WEBSOCKET_OPCODE_PONG, false, true, 1000);
@@ -165,85 +158,31 @@ again:
 	return ret;
 }
 
-static void socket_send_thread(void *a, void *unused1, void *unused2)
-{
-	struct host_websocket *ws = a;
-	struct console *c = ws->c;
-	uint64_t pos = 0;
-	uint8_t buf[64];
-
-	while (1) {
-		ssize_t nr, ret;
-
-		k_mutex_lock(&ws->lock, K_FOREVER);
-		if (ws->fds[0].fd == -1) {
-			k_mutex_unlock(&ws->lock);
-			k_event_wait_safe(&c->events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
-			continue;
-		}
-
-		if (ws->new_client) {
-			ws->new_client = false;
-			if (ws->history)
-				pos = 0;
-			else
-				console_seek_end(c, &pos);
-		}
-
-		ret = console_read(c, buf, sizeof(buf), &pos);
-		if (ret < 0) {
-			k_mutex_unlock(&ws->lock);
-			continue;
-		}
-		if (ret == 0) {
-			k_mutex_unlock(&ws->lock);
-			k_event_wait_safe(&c->events, CONSOLE_EVENT_CLIENT_WS, false, K_FOREVER);
-			continue;
-		}
-
-		nr = ret;
-		ret = ws_send(ws, buf, nr, true);
-		k_mutex_unlock(&ws->lock);
-		if (ret < nr) {
-			LOG_WRN("Socket send error: %d ret: %zd", errno, ret);
-		}
-	}
-}
-
 static void ws_server_cb(struct net_socket_service_event *evt)
 {
-	uint8_t buf[WS_RX_BUF_SIZE];
-	struct host_websocket *ws;
+	uint8_t buf[WS_BUF_SIZE];
+	struct host_websocket *ws = (struct host_websocket *)evt->user_data;
+	struct console *c = ws->c;
 	ssize_t ret = 0;
-
-	ws = (struct host_websocket *)evt->user_data;
 
 	if (evt->event.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
 		/* The websocket has no getsockopt() for SO_ERROR: the flags are what there is */
 		LOG_ERR("Websocket socket %d error, revents %x", evt->event.fd, evt->event.revents);
-
-		k_mutex_lock(&ws->lock, K_FOREVER);
-		if (evt->event.fd == ws->fds[0].fd) {
-			ws_end_client_connection(ws);
-		}
-		k_mutex_unlock(&ws->lock);
-
+		ws_end_client_connection(ws);
 		return;
 	}
 
-	if (!(evt->event.revents & ZSOCK_POLLIN)) {
+	if (!(evt->event.revents & ZSOCK_POLLIN))
 		return;
-	}
 
-	k_mutex_lock(&ws->lock, K_FOREVER);
-	if (evt->event.fd == ws->fds[0].fd) {
+	if (evt->event.fd == ws->fds[0].fd) { /* Client send data on WS */
+		ssize_t wrote;
+
 		ret = ws_recv(ws, buf, sizeof(buf), false);
-	}
-	k_mutex_unlock(&ws->lock);
+		if (ret <= 0)
+			return; /* nothing ready, or ws_recv ended the client */
 
-	/* Not under the lock: the write waits for the UART */
-	if (ret > 0) {
-		ssize_t wrote = console_write(ws->c, buf, ret);
+		wrote = console_write(c, buf, ret);
 		if (wrote < ret) {
 			/*
 			 * The UART timed out mid-write. Writing on would put
@@ -252,13 +191,36 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 			 * and let it reconnect and retry.
 			 */
 			LOG_WRN("%s console: UART wrote %d of %d, ending the client",
-				ws->c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
-			k_mutex_lock(&ws->lock, K_FOREVER);
-			if (evt->event.fd == ws->fds[0].fd) {
-				ws_end_client_connection(ws);
-			}
-			k_mutex_unlock(&ws->lock);
+				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
+			ws_end_client_connection(ws);
 		}
+	} else if (evt->event.fd == ws->fds[1].fd) { /* Console has data */
+		zvfs_eventfd_t data;
+		ssize_t wrote;
+
+		zvfs_eventfd_read(c->ws_eventfd, &data);
+
+		/*
+		 * One buffer a wake: ws_send() waits for the client to take
+		 * it, so a client slower than the host's output would keep
+		 * this going, and the socket service thread with it, which
+		 * serves every console, for as long as the
+		 * output lasted. A full buffer means there may be more: poke
+		 * the eventfd for another turn once the others have had theirs.
+		 */
+		ret = console_read(c, buf, sizeof(buf), &ws->pos);
+		if (ret <= 0)
+			return;
+
+		wrote = ws_send(ws, buf, ret, true);
+		if (wrote < ret) {
+			LOG_WRN("%s console: websocket wrote %d of %d, ending the client",
+				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
+			ws_end_client_connection(ws);
+			return;
+		}
+		if (ret == sizeof(buf))
+			zvfs_eventfd_write(c->ws_eventfd, 1);
 	}
 }
 
@@ -296,6 +258,8 @@ static bool ws_wants_history(const struct http_request_ctx *request_ctx)
 static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
 {
 	struct host_websocket *ctx = user_data;
+	struct console *c = ctx->c;
+	bool history;
 	int ret;
 
 	if (ws_socket < 0) {
@@ -307,24 +271,39 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	if (ret < 0)
 		return ret;
 
-	if (!ctx->c->ready) {
-		LOG_ERR("%s console: not running", ctx->c->name);
+	if (!c->ready) {
+		LOG_ERR("%s console: not running", c->name);
 		return -ENODEV;
 	}
 
-	k_mutex_lock(&ctx->lock, K_FOREVER);
+	/* Without the eventfd nothing would wake the service for output */
+	if (c->ws_eventfd < 0) {
+		LOG_ERR("%s console: no eventfd, refusing the websocket client", c->name);
+		return -EIO;
+	}
 
 	if (ctx->fds[0].fd >= 0) {
-		/* There is already a websocket connection to this console,
-		 * kick the previous connection out.
+		/*
+		 * This console already has a client, and the socket service
+		 * thread owns that connection: refuse the new one rather than
+		 * tear the old one down from here and touch the TLS session
+		 * from two threads. The HTTP server closes ws_socket on error.
 		 */
-		ws_end_client_connection(ctx);
+		LOG_INF("%s console: busy, refusing a second websocket client", c->name);
+		return -EBUSY;
 	}
 
 	ctx->fds[0].fd = ws_socket;
-	ctx->fds[0].events = ZSOCK_POLLIN;
-	ctx->history = ws_wants_history(request_ctx);
-	ctx->new_client = true;
+	ctx->fds[0].events = ZSOCK_POLLIN | ZSOCK_POLLPRI |
+			     ZSOCK_POLLERR | ZSOCK_POLLHUP;
+	ctx->fds[1].fd = c->ws_eventfd;
+	ctx->fds[1].events = ZSOCK_POLLIN;
+
+	history = ws_wants_history(request_ctx);
+	if (history)
+		ctx->pos = 0;
+	else
+		console_seek_end(c, &ctx->pos);
 
 	ret = net_socket_service_register(ctx->svc, ctx->fds,
 					  ARRAY_SIZE(ctx->fds), ctx);
@@ -333,17 +312,18 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		goto error;
 	}
 
-	k_mutex_unlock(&ctx->lock);
+	/* Trigger it to pick up history (if any) */
+	if (history)
+		zvfs_eventfd_write(c->ws_eventfd, 1);
 
-	LOG_INF("%s console: websocket client connected%s", ctx->c->name, ctx->history ? " with history" : "");
-	k_event_post(&ctx->c->events, CONSOLE_EVENT_CLIENT_WS);
+	LOG_INF("%s console: websocket client connected%s", c->name, history ? " with history" : "");
 
 	return 0;
 
 error:
 	/* The HTTP server closes the websocket and the socket under it */
 	ctx->fds[0].fd = -1;
-	k_mutex_unlock(&ctx->lock);
+	ctx->fds[1].fd = -1;
 
 	return ret;
 }
@@ -365,11 +345,11 @@ error:
 #define WS_ID(what, id) UTIL_CAT(console_ws_##what##_, id)
 
 #define CONSOLE_WS_DEFINE(id, path_)						\
-	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, 1);	\
+	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, 2);	\
 	static struct host_websocket WS_ID(ctx, id) = {				\
 		.path = path_,							\
 		.svc = &WS_ID(svc, id),						\
-		.fds = { { .fd = -1 } },					\
+		.fds = { { .fd = -1 }, { .fd = -1 } },				\
 	};									\
 	static uint8_t WS_ID(buf, id)[WS_UPGRADE_BUF_SIZE];			\
 	static struct http_resource_detail_websocket WS_ID(detail, id) = {	\
@@ -402,8 +382,6 @@ static struct host_websocket *const wss[NCONSOLE] = {
 	DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, CONSOLE_WS_PTR)
 };
 
-static K_THREAD_STACK_ARRAY_DEFINE(ws_stacks, NCONSOLE, CONFIG_CONSOLE_BRIDGE_WS_STACK_SIZE);
-
 const char *console_ws_path(const struct console *c)
 {
 	return wss[c - consoles]->path;
@@ -411,11 +389,8 @@ const char *console_ws_path(const struct console *c)
 
 int console_bridge_ws_init(void)
 {
-	int i;
-
-	for (i = 0; i < NCONSOLE; i++) {
+	for (int i = 0; i < NCONSOLE; i++) {
 		struct host_websocket *ws = wss[i];
-		char name[24];
 		char *p;
 
 		/* Whatever the case of the label, the path is lower case */
@@ -423,18 +398,7 @@ int console_bridge_ws_init(void)
 			*p = tolower((unsigned char)*p);
 
 		ws->c = &consoles[i];
-		k_mutex_init(&ws->lock);
-		if (!ws->c->ready)
-			continue;
 
-		k_thread_create(&ws->sender, ws_stacks[i],
-				K_THREAD_STACK_SIZEOF(ws_stacks[i]),
-				socket_send_thread,
-				ws, NULL, NULL,
-				CONFIG_CONSOLE_BRIDGE_WS_PRIORITY, 0, K_NO_WAIT);
-
-		snprintf(name, sizeof(name), "%s ws", ws->c->name);
-		k_thread_name_set(&ws->sender, name);
 		LOG_INF("%s console: websocket at %s", ws->c->name, ws->path);
 	}
 
