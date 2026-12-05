@@ -23,6 +23,7 @@ LOG_MODULE_REGISTER(jtag_server_ws, LOG_LEVEL_INF);
 #include "jtag.h"
 #include "jtag_server_tcp.h"
 #include "http.h"
+#include "websocket.h"
 
 /*
  * Receive buffer size. Bitbang commands come a few at a time, but it is
@@ -30,12 +31,6 @@ LOG_MODULE_REGISTER(jtag_server_ws, LOG_LEVEL_INF);
  * echoed as a single pong.
  */
 #define WS_RX_BUF_SIZE 128
-
-/*
- * How long a send to a client may take: as long as a send() on the raw TCP
- * port waits. The sender holds the jtag's lock meanwhile.
- */
-#define WS_SEND_TIMEOUT_MS CONFIG_NET_SOCKET_MAX_SEND_WAIT
 
 /* One websocket endpoint per jtag, one client at a time */
 struct jtag_websocket {
@@ -46,7 +41,6 @@ struct jtag_websocket {
 	const struct net_socket_service_desc *svc;
 	/** Array for sockets used by the websocket service. */
 	struct zsock_pollfd fds[1];
-	bool new_client;
 };
 
 static void ws_server_cb(struct net_socket_service_event *evt);
@@ -63,89 +57,6 @@ static void ws_end_client_connection(struct jtag_websocket *ws)
 
 	ws->fds[0].fd = -1;
 	jtag_port_release(ws->jtag);
-}
-
-static ssize_t ws_send(struct jtag_websocket *ws, const void *buf, size_t size, bool block)
-{
-	size_t copied = 0;
-	ssize_t ret;
-
-	if (ws->fds[0].fd < 0) {
-		return -ENOTCONN;
-	}
-
-	while (copied < size) {
-		/*
-		 * Binary format should be used because we can't control what the host
-		 * sends, and text requires valid UTF-8 or the websocket connection gets
-		 * closed.
-		 */
-		ret = websocket_send_msg(ws->fds[0].fd, (uint8_t *)buf + copied, size - copied,
-					 WEBSOCKET_OPCODE_DATA_BINARY, false, true,
-					 block ? WS_SEND_TIMEOUT_MS : 0);
-		if (ret < 0) {
-			if (errno == EAGAIN && !block)
-				return copied;
-			if (copied)
-				ret = copied;
-			else
-				ret = -errno;
-			LOG_ERR("Failed to send (err %zd), shutting down", ret);
-			ws_end_client_connection(ws);
-			return ret;
-		}
-
-		copied += ret;
-	}
-
-	return copied;
-}
-
-static ssize_t ws_recv(struct jtag_websocket *ws, void *buf, size_t size, bool block)
-{
-	ssize_t ret;
-	uint32_t message_type = 0;
-	uint64_t remaining;
-	bool drain_partial = false;
-
-again:
-	ret = websocket_recv_msg(ws->fds[0].fd, buf, size,
-				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
-	if (ret < 0) {
-		if ((ret == -EAGAIN || ret == -EWOULDBLOCK) && !block)
-			return -EAGAIN;  /* nothing more is ready: the drain below stops here */
-		LOG_DBG("Websocket client error %d", ret);
-		ws_end_client_connection(ws);
-		return ret;
-	} else if (message_type & WEBSOCKET_FLAG_CLOSE) {
-		/* The status code in a CLOSE frame is not for the host */
-		LOG_DBG("Websocket client closed connection");
-		ws_end_client_connection(ws);
-		return 0;
-	} else if (drain_partial) {
-		if (!remaining)
-			drain_partial = false;
-		goto again;
-	} else if (message_type & WEBSOCKET_FLAG_PING) {
-		/*
-		 * Echo the received payload back as a PONG. The lock keeps it
-		 * out from between the sender's frames, and the short wait is
-		 * for a client that has stopped reading, which holds the
-		 * sender up the same way.
-		 */
-		websocket_send_msg(ws->fds[0].fd, ret > 0 ? buf : NULL, ret,
-				   WEBSOCKET_OPCODE_PONG, false, true, 1000);
-		if (remaining)
-			drain_partial = true;
-		goto again;
-	} else if (message_type & WEBSOCKET_FLAG_PONG) {
-		/* An unsolicited pong is allowed, and is not console input */
-		if (remaining)
-			drain_partial = true;
-		goto again;
-	}
-
-	return ret;
 }
 
 static void ws_server_cb(struct net_socket_service_event *evt)
@@ -182,8 +93,13 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	if (evt->event.fd != ws->fds[0].fd)
 		return;
 
-	rc = ws_recv(ws, buf, sizeof(buf), false);
-	if (rc <= 0)
+	rc = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false);
+	if (rc < 0) {
+		if (rc != -EAGAIN)
+			ws_end_client_connection(ws);
+		return;
+	}
+	if (rc == 0)
 		return;
 
 	for (int n = 0; n < rc && !quit; n++) {
@@ -199,9 +115,9 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 
 	}
 
-	if (nreplies > 0 && ws_send(ws, replies, nreplies, true) < 0) {
-		/* ws_send() has ended the client */
+	if (nreplies > 0 && ws_send(ws->fds[0].fd, replies, nreplies, true) < 0) {
 		LOG_WRN("%s: client send() error: %d", jtag->name, errno);
+		ws_end_client_connection(ws);
 		return;
 	}
 	if (quit)
@@ -238,7 +154,6 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 
 	ctx->fds[0].fd = ws_socket;
 	ctx->fds[0].events = ZSOCK_POLLIN;
-	ctx->new_client = true;
 
 	jtag_pins_enable(jtag);
 	jtag_select(jtag, jtag->select_mcu);

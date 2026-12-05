@@ -25,6 +25,7 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 
 #include "console_logger.h"
 #include "http.h"
+#include "websocket.h"
 
 /*
  * Receive buffer size. There may not be much benefit to being larger than
@@ -32,12 +33,6 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
  * frame payload, so a ping is received whole and echoed as a single pong.
  */
 #define WS_BUF_SIZE 128
-
-/*
- * How long a send to a client may take: as long as a send() on the raw TCP
- * port waits.
- */
-#define WS_SEND_TIMEOUT_MS CONFIG_NET_SOCKET_MAX_SEND_WAIT
 
 /*
  * One websocket endpoint per console, one client at a time. The socket
@@ -72,89 +67,6 @@ static void ws_end_client_connection(struct host_websocket *ws)
 	ws->fds[0].fd = -1;
 }
 
-/* Ends a client it cannot send to. */
-static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, bool block)
-{
-	size_t copied = 0;
-	ssize_t ret;
-
-	if (ws->fds[0].fd < 0) {
-		return -ENOTCONN;
-	}
-
-	while (copied < size) {
-		/*
-		 * Binary format should be used because we can't control what the host
-		 * sends, and text requires valid UTF-8 or the websocket connection gets
-		 * closed.
-		 */
-		ret = websocket_send_msg(ws->fds[0].fd, (uint8_t *)buf + copied, size - copied,
-					 WEBSOCKET_OPCODE_DATA_BINARY, false, true,
-					 block ? WS_SEND_TIMEOUT_MS : 0);
-		if (ret < 0) {
-			if (errno == EAGAIN && !block)
-				return copied;
-			if (copied)
-				ret = copied;
-			else
-				ret = -errno;
-			LOG_ERR("Failed to send (err %zd), shutting down", ret);
-			ws_end_client_connection(ws);
-			return ret;
-		}
-
-		copied += ret;
-	}
-
-	return copied;
-}
-
-static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool block)
-{
-	ssize_t ret;
-	uint32_t message_type = 0;
-	uint64_t remaining;
-	bool drain_partial = false;
-
-again:
-	ret = websocket_recv_msg(ws->fds[0].fd, buf, size,
-				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
-	if (ret < 0) {
-		if ((ret == -EAGAIN || ret == -EWOULDBLOCK) && !block)
-			return -EAGAIN;  /* nothing more is ready: the drain below stops here */
-		LOG_DBG("Websocket client error %d", ret);
-		ws_end_client_connection(ws);
-		return ret;
-	} else if (message_type & WEBSOCKET_FLAG_CLOSE) {
-		/* The status code in a CLOSE frame is not for the host */
-		LOG_DBG("Websocket client closed connection");
-		ws_end_client_connection(ws);
-		return 0;
-	} else if (drain_partial) {
-		if (!remaining)
-			drain_partial = false;
-		goto again;
-	} else if (message_type & WEBSOCKET_FLAG_PING) {
-		/*
-		 * Echo the received payload back as a PONG. The short wait is
-		 * for a client that has stopped reading, which holds the
-		 * console output up the same way, this being the one thread.
-		 */
-		websocket_send_msg(ws->fds[0].fd, ret > 0 ? buf : NULL, ret,
-				   WEBSOCKET_OPCODE_PONG, false, true, 1000);
-		if (remaining)
-			drain_partial = true;
-		goto again;
-	} else if (message_type & WEBSOCKET_FLAG_PONG) {
-		/* An unsolicited pong is allowed, and is not console input */
-		if (remaining)
-			drain_partial = true;
-		goto again;
-	}
-
-	return ret;
-}
-
 static void ws_server_cb(struct net_socket_service_event *evt)
 {
 	uint8_t buf[WS_BUF_SIZE];
@@ -178,9 +90,14 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	if (evt->event.fd == ws->fds[0].fd) { /* Client send data on WS */
 		ssize_t wrote;
 
-		ret = ws_recv(ws, buf, sizeof(buf), false);
-		if (ret <= 0)
-			return; /* nothing ready, or ws_recv ended the client */
+		ret = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false);
+		if (ret < 0) {
+			if (ret != -EAGAIN)
+				ws_end_client_connection(ws);
+			return;
+		}
+		if (ret == 0)
+			return;
 
 		wrote = console_write(c, buf, ret);
 		if (wrote < ret) {
@@ -212,7 +129,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		if (ret <= 0)
 			return;
 
-		wrote = ws_send(ws, buf, ret, true);
+		wrote = ws_send(ws->fds[0].fd, buf, ret, true);
 		if (wrote < ret) {
 			LOG_WRN("%s console: websocket wrote %d of %d, ending the client",
 				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
