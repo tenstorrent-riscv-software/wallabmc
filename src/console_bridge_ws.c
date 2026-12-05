@@ -30,7 +30,7 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
  * UART_TX_BUF_SIZE for console input, but it is also the largest control
  * frame payload, so a ping is received whole and echoed as a single pong.
  */
-#define WS_RX_BUF_SIZE 125
+#define WS_RX_BUF_SIZE 128
 
 /*
  * How long a send to a client may take: as long as a send() on the raw TCP
@@ -210,10 +210,9 @@ static void socket_send_thread(void *a, void *unused1, void *unused2)
 	}
 }
 
-static uint8_t ws_recv_buf[WS_RX_BUF_SIZE];
-
 static void ws_server_cb(struct net_socket_service_event *evt)
 {
+	uint8_t buf[WS_RX_BUF_SIZE];
 	struct host_websocket *ws;
 	ssize_t ret = 0;
 
@@ -238,13 +237,13 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 
 	k_mutex_lock(&ws->lock, K_FOREVER);
 	if (evt->event.fd == ws->fds[0].fd) {
-		ret = ws_recv(ws, ws_recv_buf, sizeof(ws_recv_buf), false);
+		ret = ws_recv(ws, buf, sizeof(buf), false);
 	}
 	k_mutex_unlock(&ws->lock);
 
 	/* Not under the lock: the write waits for the UART */
 	if (ret > 0) {
-		ssize_t wrote = console_write(ws->c, ws_recv_buf, ret);
+		ssize_t wrote = console_write(ws->c, buf, ret);
 		if (wrote < ret) {
 			/*
 			 * The UART timed out mid-write. Writing on would put
