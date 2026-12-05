@@ -48,6 +48,9 @@ struct console {
 
 	struct k_event events;
 	struct k_work_delayable rx_work;
+#ifdef CONFIG_CONSOLE_BRIDGE
+	int tcp_eventfd;
+#endif
 };
 
 extern struct console consoles[NCONSOLE];
