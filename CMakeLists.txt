@@ -102,6 +102,7 @@ target_sources_ifdef(CONFIG_APP_WEB app PRIVATE
 target_sources_ifdef(CONFIG_JTAG app PRIVATE
 	src/jtag.c
 	src/jtag_server_tcp.c
+	src/jtag_server_ws.c
 )
 
 target_sources_ifdef(CONFIG_APP_CONSOLE_LOGGER app PRIVATE
