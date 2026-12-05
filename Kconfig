@@ -525,26 +525,28 @@ config ZVFS_EVENTFD_MAX
 #  - The HTTP server polls its stop eventfd, the listening socket of each
 #    service (src/http.c has two with APP_HTTPS) and every client.
 #  - The socket service thread polls, in one call, two entries for each host
-#    console (its websocket and the eventfd for console output), two for the
-#    shell's, one for the DNS resolver and its own eventfd.
+#    console (its websocket and the eventfd for console output), one for each
+#    JTAG chain's websocket, two for the shell's, one for the DNS resolver
+#    and its own eventfd.
 #  - The console TCP daemon polls a listener, a client and an eventfd per
 #    console; the JTAG TCP daemon polls a listener and a client per chain.
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER
 	default $(max, 12, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
-		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS)), \
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))) if APP_HTTPS
 	default $(max, 12, $(add, 2, $(N_HTTP_CLIENTS)), \
-		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS)), \
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
-# Each host console needs one too, and one has to stay free: a new client
-# gets its websocket before it can take the place of an old one.
+# Each host console and each JTAG chain needs one too, and one has to stay
+# free: the HTTP server takes a client's websocket before the console or
+# JTAG server can refuse it when the endpoint is already in use.
 config WEBSOCKET_MAX_CONTEXTS
 	int
-	default $(add, 3, $(N_CONSOLES)) if APP_WEB_TERMINAL_HOST_SERIAL
+	default $(add, 3, $(N_CONSOLES), $(N_JTAGS)) if APP_WEB_TERMINAL_HOST_SERIAL
 
 config PERSISTENT_STORAGE
 	bool "Persistent storage for config"

@@ -37,6 +37,7 @@ struct jtag {
 
 int jtag_get_nr_enabled(void);
 struct jtag *jtag_get_port(unsigned n);
+struct jtag *jtag_get_node(unsigned n);
 bool jtag_port_claim(struct jtag *jtag);
 void jtag_port_release(struct jtag *jtag);
 void jtag_select(struct jtag *jtag, int value);
