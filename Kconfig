@@ -507,26 +507,30 @@ config ZVFS_EVENTFD_MAX
 #  - The HTTP server polls its stop eventfd, the listening socket of each
 #    service (src/http.c has two with APP_HTTPS) and every client.
 #  - The socket service thread polls, in one call, two entries for each host
-#    console (its websocket and the eventfd for console output), two for the
-#    shell's, one for the DNS resolver and its own eventfd.
+#    console (its websocket and the eventfd for console output), one for each
+#    JTAG chain's websocket, two for the shell's, one for the DNS resolver
+#    and its own eventfd.
 #  - The console TCP daemon polls a listener, a client and an eventfd per
 #    console; the JTAG TCP daemon polls a listener and a client per chain.
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
 	default $(max, 12, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
-		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS)), \
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))) if APP_HTTPS
 	default $(max, 12, $(add, 2, $(N_HTTP_CLIENTS)), \
-		       $(add, 4, $(mul, 2, $(N_CONSOLES))), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS)), \
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
-# Each host console needs one too, and one has to stay free: a new client
-# gets its websocket before it can take the place of an old one.
+# Each host console and each JTAG chain served on a websocket needs one too,
+# and one has to stay free: the HTTP server takes a client's websocket before
+# the console or JTAG server can refuse it when the endpoint is already in use.
 config WEBSOCKET_MAX_CONTEXTS
 	int
+	default $(add, 3, $(N_CONSOLES), $(N_JTAGS)) if APP_WEB_TERMINAL_HOST_SERIAL && JTAG_SERVER_WS
 	default $(add, 3, $(N_CONSOLES)) if APP_WEB_TERMINAL_HOST_SERIAL
+	default $(add, 3, $(N_JTAGS)) if JTAG_SERVER_WS
 
 config PERSISTENT_STORAGE
 	bool "Persistent storage for config"
@@ -638,6 +642,25 @@ config JTAG
 
 if JTAG
 
+config JTAG_SERVER_TCP
+	bool "Serve each JTAG chain raw on a TCP port"
+	default y
+	help
+	  OpenOCD's remote_bitbang on TCP port 7777 for the first chain and the
+	  next port for the next, with no authentication.
+
+config JTAG_SERVER_WS
+	bool "Serve each JTAG chain on a websocket"
+	default y
+	depends on APP_WEB_TERMINAL
+	# The websocket is served from the socket service thread
+	select NET_SOCKETS_SERVICE
+	help
+	  OpenOCD's remote_bitbang on /jtag/<label>, which takes the admin
+	  password like the console websockets, for a websocket client.
+
+if JTAG_SERVER_TCP
+
 config JTAG_DAEMON_STACK_SIZE
 	int "JTAG daemon stack size"
 	default 2048
@@ -645,6 +668,8 @@ config JTAG_DAEMON_STACK_SIZE
 config JTAG_DAEMON_PRIORITY
 	int "JTAG daemon priority"
 	default 5
+
+endif # JTAG_SERVER_TCP
 
 endif
 

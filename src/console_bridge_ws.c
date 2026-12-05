@@ -207,7 +207,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		 * One buffer a wake: ws_send() waits for the client to take
 		 * it, so a client slower than the host's output would keep
 		 * this going, and the socket service thread with it, which
-		 * serves every console, for as long as the
+		 * serves every console and JTAG chain, for as long as the
 		 * output lasted. A full buffer means there may be more: poke
 		 * the eventfd for another turn once the others have had theirs.
 		 */
