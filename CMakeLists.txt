@@ -105,7 +105,13 @@ target_sources_ifdef(CONFIG_HTTP_SERVER_WEBSOCKET app PRIVATE
 
 target_sources_ifdef(CONFIG_JTAG app PRIVATE
 	src/jtag.c
+)
+
+target_sources_ifdef(CONFIG_JTAG_SERVER_TCP app PRIVATE
 	src/jtag_server_tcp.c
+)
+
+target_sources_ifdef(CONFIG_JTAG_SERVER_WS app PRIVATE
 	src/jtag_server_ws.c
 )
 

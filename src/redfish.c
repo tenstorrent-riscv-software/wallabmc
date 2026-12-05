@@ -1561,7 +1561,8 @@ static const struct json_obj_descr https_descr[] = {
 #if defined(CONFIG_JTAG)
 /*
  * The JTAG chains, each served to OpenOCD's remote_bitbang on a TCP port
- * and a websocket, in devicetree order. The schema has no JTAG, so they
+ * with JTAG_SERVER_TCP and a websocket with JTAG_SERVER_WS, in devicetree
+ * order. The schema has no JTAG, so they
  * are a WallaBMC extension, shaped like its protocols: a chain whose GPIOs
  * were not ready is listed as not enabled, with port 0.
  */
@@ -1574,8 +1575,12 @@ struct redfish_jtag {
 static const struct json_obj_descr jtag_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_jtag, "Name", name, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_jtag, "ProtocolEnabled", protocol_enabled, JSON_TOK_TRUE),
+#ifdef CONFIG_JTAG_SERVER_TCP
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_jtag, "Port", port, JSON_TOK_NUMBER),
+#endif
+#ifdef CONFIG_JTAG_SERVER_WS
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_jtag, "WebSocketUri", web_socket_uri, JSON_TOK_STRING),
+#endif
 };
 struct redfish_network_protocol_oem_wallabmc {
 	const char *odata_type;
@@ -1689,8 +1694,12 @@ static int network_protocol_get_handler(struct http_resource_user_data *user_dat
 		network_protocol.oem.wallabmc.jtag[i] = (struct redfish_jtag) {
 			.name = jtag->name,
 			.protocol_enabled = jtag->enabled,
+#ifdef CONFIG_JTAG_SERVER_TCP
 			.port = jtag->listen_port,
+#endif
+#ifdef CONFIG_JTAG_SERVER_WS
 			.web_socket_uri = jtag_ws_path(jtag),
+#endif
 		};
 	}
 	network_protocol.oem.wallabmc.jtag_count = NJTAG;
