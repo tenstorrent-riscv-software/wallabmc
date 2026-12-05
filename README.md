@@ -278,6 +278,63 @@ $ curl -sk -u admin:$PW https://wallabmc.local.net/redfish/v1/Managers/bmc/Netwo
 ]
 ```
 
+### Terminal UI
+
+``scripts/wallabmctl.py`` is a terminal UI for a BMC and its host. It brings the
+host consoles, BMC shell and JTAG websockets out to local TCP ports, one
+client at a time, for a terminal program or OpenOCD's ``remote_bitbang``,
+and shows the host's power state and the BMC's firmware version from
+Redfish. Up and Down select through its menus, the endpoints, the host
+control and the BMC control, and Enter opens the selected endpoint's menu,
+or does the selected action: host power on, off, cycle or reset, or a BMC
+reboot, each after a confirmation, or a firmware update, which asks for
+the image, offering the last one so that Enter uploads a new build of it,
+typed with Tab completion or picked from a tree of the directory typed so
+far, and uploads it with ``fw-upload.py`` for the BMC reboot to install.
+An endpoint's menu takes the terminal to the console, until Enter ~ .
+brings it back, logs the console to a file, arms the YMODEM sender with a
+file, picked as the image is, or disconnects the endpoint's local client.
+q quits. It needs the ``websockets`` and ``textual`` packages:
+
+```
+scripts/wallabmctl.py -k wallabmc.local.net
+openocd -c 'set BMC 127.0.0.1' -f boards/tenstorrent/common/openocd/ascalon-bmc.cfg
+nc 127.0.0.1 5001
+```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. The BMC
+shell is on local port 5000, the host consoles that Redfish lists on 5001
+upward in that order, and the JTAG chains it lists on 7777 upward, the
+numbers of the BMC's own TCP ports; the first ports are at the top of the
+script. Host console input is paced by pings as above; BMC shell and JTAG
+input isn't. An endpoint the BMC serves only on its raw TCP port, its
+websocket not built in, is reached on that port instead, with no password
+and no TLS, which the State column shows as ``raw TCP``: no latency is
+measured, and input is paced by TCP alone. The BMC shell has no such
+fallback, Redfish not giving its telnet port.
+
+An endpoint's websocket is held while anything wants it: the terminal or
+a local client, a log file, or an armed YMODEM sender, so that a console
+is logged, and a receiver on the host served, with nobody attached. A
+websocket lost to a BMC reboot is reconnected, which the terminal, the
+client and the log hear of in lines like ``[<----- BMC connection lost,
+reconnecting ----->]``, that the BMC's own output can't be mistaken for;
+what the BMC said meanwhile is missed. OpenOCD on a JTAG chain hears
+nothing of the kind, its stream being samples, and is disconnected instead,
+the chain's state having gone with the websocket, to connect again and
+start afresh. One the BMC closes, as it does when
+another client takes the console, is let go, and the endpoint's menu then
+offers to take the console back.
+
+Armed, the YMODEM sender watches the host console for a receiver asking
+for a file, U-Boot's ``loady`` or lrzsz's ``rb`` on the host: once it has
+asked three times over at least two seconds with nothing else said, the
+sender announces it on the console, sends the file, at the UART's speed,
+and gives the console back; the terminal, the client and the log see the
+announcements and the progress and nothing else of the transfer, and
+Ctrl-C aborts it. The sender stays armed for the next receiver until
+disarmed, so a build loads boot after boot.
+
 ### HTTPS certificates
 
 With ``CONFIG_APP_HTTPS`` each BMC generates its own HTTPS key on first boot
