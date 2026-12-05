@@ -22,6 +22,7 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 
 #include "jtag.h"
 #include "jtag_server_tcp.h"
+#include "jtag_server_ws.h"
 
 #define NODE_NAME(node) DT_PROP_OR(node, label, DT_NODE_FULL_NAME(node))
 #define JTAG_SELECT(node, prop, idx)						\
@@ -66,11 +67,20 @@ int jtag_get_nr_enabled(void)
 	return nr_jtag_enabled;
 }
 
+/* The nth served chain */
 struct jtag *jtag_get_port(unsigned n)
 {
 	if (n >= nr_jtag_enabled)
 		return NULL;
 	return jtags_enabled[n];
+}
+
+/* The nth node in the devicetree, served or not */
+struct jtag *jtag_get_node(unsigned n)
+{
+	if (n >= NJTAG)
+		return NULL;
+	return &jtags[n];
 }
 
 bool jtag_port_claim(struct jtag *jtag)
@@ -316,6 +326,7 @@ int jtag_init(void)
 		LOG_INF("No JTAG interfaces.");
 
 	jtag_server_tcp_init();
+	jtag_server_ws_init();
 
 	return 0;
 }
