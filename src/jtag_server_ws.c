@@ -7,6 +7,7 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(jtag_server_ws, LOG_LEVEL_INF);
 
+#include <zephyr/zvfs/eventfd.h>
 #include <zephyr/posix/fcntl.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/net/socket.h>
@@ -32,15 +33,19 @@ LOG_MODULE_REGISTER(jtag_server_ws, LOG_LEVEL_INF);
  */
 #define WS_RX_BUF_SIZE 128
 
-/* One websocket endpoint per jtag, one client at a time */
+/*
+ * One websocket endpoint per jtag, one client at a time. fds[0] is the
+ * client socket, or -1; fds[1] is the chain's eventfd, which wakes the
+ * service for input the websocket holds that its poll() does not report.
+ */
 struct jtag_websocket {
 	char *path;
 	int jtag_nr;
 	struct jtag *jtag;
+	int eventfd;
 
 	const struct net_socket_service_desc *svc;
-	/** Array for sockets used by the websocket service. */
-	struct zsock_pollfd fds[1];
+	struct zsock_pollfd fds[2];
 };
 
 static void ws_server_cb(struct net_socket_service_event *evt);
@@ -55,24 +60,81 @@ static void ws_end_client_connection(struct jtag_websocket *ws)
 	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
 
+	/* fds[0] last: once it is -1 the HTTP server's thread may take a new client */
+	ws->fds[1].fd = -1;
 	ws->fds[0].fd = -1;
 	jtag_port_release(ws->jtag);
+}
+
+/*
+ * Zephyr's websocket code reads more from the socket than it hands over,
+ * keeping the rest in a buffer of its own that its poll() does not report,
+ * so a batch of commands bigger than the read buffer would wait, after its
+ * first read, for the next batch to wake the service, which a client that
+ * wants its replies first never sends. So after a wake read on until
+ * ws_recv returns -EAGAIN, nothing left; but a few reads at a time, a
+ * client streaming 'Z' sleeps being able to hold the socket service
+ * thread otherwise, and poke the chain's eventfd for the rest.
+ *
+ * All of which goes once Zephyr's websocket reports what it holds to
+ * poll(), and one read a wake is enough.
+ */
+#define WS_RX_READS_PER_CALL 4
+
+static void ws_pump_input(struct jtag_websocket *ws)
+{
+	struct jtag *jtag = ws->jtag;
+	uint8_t buf[WS_RX_BUF_SIZE];
+	uint8_t replies[WS_RX_BUF_SIZE];
+
+	for (int i = 0; i < WS_RX_READS_PER_CALL; i++) {
+		size_t nreplies = 0;
+		bool quit = false;
+		ssize_t rc;
+
+		rc = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false);
+		if (rc < 0) {
+			if (rc != -EAGAIN)
+				ws_end_client_connection(ws);
+			return;
+		}
+		if (rc == 0)
+			return;
+
+		for (int n = 0; n < rc && !quit; n++) {
+			unsigned char cmd = buf[n];
+			unsigned char reply;
+			bool has_reply;
+
+			if (!jtag_remote_bitbang(jtag, cmd, &has_reply, &reply)) {
+				LOG_INF("%s: client sent Quit.", jtag->name);
+				quit = true; /* once the replies to what came before it have gone */
+			} else if (has_reply)
+				replies[nreplies++] = reply;
+
+		}
+
+		if (nreplies > 0 && ws_send(ws->fds[0].fd, replies, nreplies, true) < 0) {
+			LOG_WRN("%s: client send() error: %d", jtag->name, errno);
+			ws_end_client_connection(ws);
+			return;
+		}
+		if (quit) {
+			ws_end_client_connection(ws);
+			return;
+		}
+	}
+
+	zvfs_eventfd_write(ws->eventfd, 1);
 }
 
 static void ws_server_cb(struct net_socket_service_event *evt)
 {
 	net_socklen_t optlen = sizeof(int);
 	struct jtag_websocket *ws;
-	struct jtag *jtag;
 	int sock_error;
-	uint8_t buf[WS_RX_BUF_SIZE];
-	uint8_t replies[WS_RX_BUF_SIZE];
-	size_t nreplies = 0;
-	bool quit = false;
-	ssize_t rc;
 
 	ws = (struct jtag_websocket *)evt->user_data;
-	jtag = ws->jtag;
 
 	if (evt->event.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
 		(void)zsock_getsockopt(evt->event.fd, ZSOCK_SOL_SOCKET,
@@ -90,38 +152,15 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		return;
 	}
 
-	if (evt->event.fd != ws->fds[0].fd)
-		return;
+	if (evt->event.fd == ws->fds[1].fd) { /* Asked for another read */
+		zvfs_eventfd_t data;
 
-	rc = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false);
-	if (rc < 0) {
-		if (rc != -EAGAIN)
-			ws_end_client_connection(ws);
+		zvfs_eventfd_read(ws->eventfd, &data);
+	} else if (evt->event.fd != ws->fds[0].fd) {
 		return;
 	}
-	if (rc == 0)
-		return;
 
-	for (int n = 0; n < rc && !quit; n++) {
-		unsigned char cmd = buf[n];
-		unsigned char reply;
-		bool has_reply;
-
-		if (!jtag_remote_bitbang(jtag, cmd, &has_reply, &reply)) {
-			LOG_INF("%s: client sent Quit.", jtag->name);
-			quit = true; /* once the replies to what came before it have gone */
-		} else if (has_reply)
-			replies[nreplies++] = reply;
-
-	}
-
-	if (nreplies > 0 && ws_send(ws->fds[0].fd, replies, nreplies, true) < 0) {
-		LOG_WRN("%s: client send() error: %d", jtag->name, errno);
-		ws_end_client_connection(ws);
-		return;
-	}
-	if (quit)
-		ws_end_client_connection(ws);
+	ws_pump_input(ws);
 }
 
 static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
@@ -154,6 +193,8 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 
 	ctx->fds[0].fd = ws_socket;
 	ctx->fds[0].events = ZSOCK_POLLIN;
+	ctx->fds[1].fd = ctx->eventfd;
+	ctx->fds[1].events = ZSOCK_POLLIN;
 
 	jtag_pins_enable(jtag);
 	jtag_select(jtag, jtag->select_mcu);
@@ -168,6 +209,14 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 		goto error;
 	}
 
+	/*
+	 * Trigger a read: the auth read may have taken the client's first
+	 * commands off the socket into the websocket's buffer, where poll()
+	 * does not see them, and nothing would call for them until the next
+	 * frame came.
+	 */
+	zvfs_eventfd_write(ctx->eventfd, 1);
+
 	LOG_INF("%s jtag: websocket client connected", jtag->name);
 
 	return 0;
@@ -175,6 +224,7 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 error:
 	if (ctx->fds[0].fd >= 0) {
 		(void)zsock_close(ctx->fds[0].fd);
+		ctx->fds[1].fd = -1;
 		ctx->fds[0].fd = -1;
 	}
 
@@ -198,11 +248,11 @@ error:
 #define WS_ID(what, id) UTIL_CAT(jtag_ws_##what##_, id)
 
 #define JTAG_WS_DEFINE(id, path_)						\
-	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, 1);	\
+	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, 2);	\
 	static struct jtag_websocket WS_ID(ctx, id) = {				\
 		.path = path_,							\
 		.svc = &WS_ID(svc, id),						\
-		.fds = { { .fd = -1 } },					\
+		.fds = { { .fd = -1 }, { .fd = -1 } },				\
 	};									\
 	static uint8_t WS_ID(buf, id)[WS_UPGRADE_BUF_SIZE];			\
 	static struct http_resource_detail_websocket WS_ID(detail, id) = {	\
@@ -254,6 +304,10 @@ int jtag_server_ws_init(void)
 			*p = tolower((unsigned char)*p);
 
 		ws->fds[0].fd = -1;
+		ws->fds[1].fd = -1;
+		ws->eventfd = zvfs_eventfd(0, 0);
+		if (ws->eventfd < 0)
+			LOG_ERR("%s: eventfd failed: %d", ws->path, errno);
 		/* The websockets and the chains are both in devicetree order */
 		ws->jtag = jtag_get_node(i);
 
