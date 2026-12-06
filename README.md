@@ -182,6 +182,8 @@ first, and can reboot the BMC afterwards (``--reboot``):
 scripts/fw-upload.py -k https://<addr> build/wallabmc/zephyr/zephyr.signed.bin
 ```
 
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for.
+
 Over plain HTTP, when the BMC serves it, curl works too:
 
 ```

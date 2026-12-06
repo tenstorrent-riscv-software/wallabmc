@@ -14,6 +14,7 @@ what MBEDTLS_SSL_IN_CONTENT_LEN sizes. Only the standard library is used.
 import argparse
 import base64
 import getpass
+import os
 import json
 import socket
 import ssl
@@ -163,7 +164,8 @@ def main():
     p = argparse.ArgumentParser(description="Upload a firmware image to a WallaBMC with a Redfish HTTP push update")
     p.add_argument("url", help="BMC base URL, e.g. https://10.0.0.1")
     p.add_argument("image", help="firmware image, the build's zephyr.signed.bin")
-    p.add_argument("-p", "--password", help="BMC admin password (prompted for if not given)")
+    p.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
+                   help="BMC admin password (default $WALLABMC_PASSWORD, prompted for if neither)")
     p.add_argument("-k", "--insecure", action="store_true", help="do not verify the TLS certificate")
     p.add_argument("--cafile", help="CA certificate to verify the BMC against")
     p.add_argument("-c", "--chunk", type=int, default=4096, metavar="BYTES",
