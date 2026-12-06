@@ -192,8 +192,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 
 	ws = (struct host_websocket *)evt->user_data;
 
-	if ((evt->event.revents & ZSOCK_POLLERR) ||
-	    (evt->event.revents & ZSOCK_POLLNVAL)) {
+	if (evt->event.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
 		(void)zsock_getsockopt(evt->event.fd, ZSOCK_SOL_SOCKET,
 				       ZSOCK_SO_ERROR, &sock_error, &optlen);
 		LOG_ERR("Websocket socket %d error (%d)", evt->event.fd, sock_error);
