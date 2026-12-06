@@ -46,7 +46,7 @@ struct jtag {
 	char thread_name[24];
 };
 
-#define NODE_NAME(node) DT_PROP_OR(node, label, DT_NODE_FULL_NAME(node))
+#define NODE_NAME(node) DT_PROP(node, label)
 #define JTAG_SELECT(node, prop, idx)						\
 	GPIO_DT_SPEC_GET(DT_PHANDLE_BY_IDX(node, prop, idx), gpios),
 #define JTAG_SELECTS(node)							\
