@@ -30,7 +30,8 @@ include: base.yaml
 properties:
   label:
     type: string
-    description: Name used in log messages and the thread name.
+    required: true
+    description: Name used in log messages, the thread name and the websocket path.
 
   tck-gpios:
     type: phandle-array
