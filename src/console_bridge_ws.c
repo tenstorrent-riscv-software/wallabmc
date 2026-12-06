@@ -67,6 +67,66 @@ static void ws_end_client_connection(struct host_websocket *ws)
 	ws->fds[0].fd = -1;
 }
 
+/*
+ * Zephyr's websocket code reads more from the socket than it hands over,
+ * keeping the rest of a frame, or a frame that came behind it, in a buffer
+ * of its own, and its poll() does not see that: POLLIN fires for what the
+ * socket holds, not for what the websocket does. Read once a wake, as the
+ * TCP bridge does, and a frame bigger than the read buffer -- a YMODEM
+ * block sent to the host, say -- reaches the UART only as far as that read
+ * until the next frame arrives to trigger another callback, which
+ * stop-and-wait YMODEM, with nothing following a block until it is acked,
+ * never sends. So after a wake read on until ws_recv returns -EAGAIN,
+ * nothing left.
+ *
+ * But not without limit. console_write() waits for the UART to take each
+ * read, so a client sending faster than that would keep this going until
+ * it stopped, and with it the socket service thread, which serves every
+ * console and JTAG chain. After a few frames, a KiB, a tenth of a second
+ * of UART, hand back, and poke the console's eventfd so the service calls
+ * again for what is left. False once the client has been ended.
+ *
+ * All of which goes once Zephyr's websocket reports what it holds to
+ * poll(), and one read a wake is enough.
+ */
+#define WS_RX_FRAMES_PER_CALL 8
+
+static bool ws_pump_input(struct host_websocket *ws, uint8_t *buf, size_t size)
+{
+	struct console *c = ws->c;
+
+	for (int n = 0; n < WS_RX_FRAMES_PER_CALL; n++) {
+		ssize_t ret, wrote;
+
+		ret = ws_recv(ws->fds[0].fd, buf, size, false);
+		if (ret < 0) {
+			if (ret == -EAGAIN)
+				return true;
+			ws_end_client_connection(ws);
+			return false;
+		}
+		if (ret == 0)
+			return true;
+
+		wrote = console_write(c, buf, ret);
+		if (wrote < ret) {
+			/*
+			 * The UART timed out mid-write. Writing on would put
+			 * the next bytes where the dropped ones should be and
+			 * silently desync the stream, so end the client instead
+			 * and let it reconnect and retry.
+			 */
+			LOG_WRN("%s console: UART wrote %d of %d, ending the client",
+				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
+			ws_end_client_connection(ws);
+			return false;
+		}
+	}
+
+	zvfs_eventfd_write(c->ws_eventfd, 1);
+	return true;
+}
+
 static void ws_server_cb(struct net_socket_service_event *evt)
 {
 	uint8_t buf[WS_BUF_SIZE];
@@ -88,30 +148,8 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		return;
 
 	if (evt->event.fd == ws->fds[0].fd) { /* Client send data on WS */
-		ssize_t wrote;
-
-		ret = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false);
-		if (ret < 0) {
-			if (ret != -EAGAIN)
-				ws_end_client_connection(ws);
-			return;
-		}
-		if (ret == 0)
-			return;
-
-		wrote = console_write(c, buf, ret);
-		if (wrote < ret) {
-			/*
-			 * The UART timed out mid-write. Writing on would put
-			 * the next bytes where the dropped ones should be and
-			 * silently desync the stream, so end the client instead
-			 * and let it reconnect and retry.
-			 */
-			LOG_WRN("%s console: UART wrote %d of %d, ending the client",
-				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
-			ws_end_client_connection(ws);
-		}
-	} else if (evt->event.fd == ws->fds[1].fd) { /* Console has data */
+		ws_pump_input(ws, buf, sizeof(buf));
+	} else if (evt->event.fd == ws->fds[1].fd) { /* Console has data, or input is left over */
 		zvfs_eventfd_t data;
 		ssize_t wrote;
 
@@ -126,18 +164,20 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		 * the eventfd for another turn once the others have had theirs.
 		 */
 		ret = console_read(c, buf, sizeof(buf), &ws->pos);
-		if (ret <= 0)
-			return;
-
-		wrote = ws_send(ws->fds[0].fd, buf, ret, true);
-		if (wrote < ret) {
-			LOG_WRN("%s console: websocket wrote %d of %d, ending the client",
-				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
-			ws_end_client_connection(ws);
-			return;
+		if (ret > 0) {
+			wrote = ws_send(ws->fds[0].fd, buf, ret, true);
+			if (wrote < ret) {
+				LOG_WRN("%s console: websocket wrote %d of %d, ending the client",
+					c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
+				ws_end_client_connection(ws);
+				return;
+			}
+			if (ret == sizeof(buf))
+				zvfs_eventfd_write(c->ws_eventfd, 1);
 		}
-		if (ret == sizeof(buf))
-			zvfs_eventfd_write(c->ws_eventfd, 1);
+
+		/* The eventfd is also how ws_pump_input() asks to be called again */
+		ws_pump_input(ws, buf, sizeof(buf));
 	}
 }
 
@@ -223,9 +263,13 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		goto error;
 	}
 
-	/* Trigger it to pick up history (if any) */
-	if (history)
-		zvfs_eventfd_write(c->ws_eventfd, 1);
+	/*
+	 * Trigger it to pick up history (if any), and any input the client
+	 * sent behind its auth message: the auth read may have taken that
+	 * off the socket into the websocket's buffer, where poll() does not
+	 * see it, and nothing would call for it until the next frame came.
+	 */
+	zvfs_eventfd_write(c->ws_eventfd, 1);
 
 	LOG_INF("%s console: websocket client connected%s", c->name, history ? " with history" : "");
 
