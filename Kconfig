@@ -409,6 +409,8 @@ config APP_WEB_TERMINAL_HOST_SERIAL
 	bool "Host serial websocket and webui terminal"
 	default y
 	depends on APP_WEB_TERMINAL && APP_CONSOLE_LOGGER
+	# The websocket is served from the socket service thread
+	select NET_SOCKETS_SERVICE
 
 if APP_WEB_TERMINAL_HOST_SERIAL
 config CONSOLE_BRIDGE_WS_STACK_SIZE
