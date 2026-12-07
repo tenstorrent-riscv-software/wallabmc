@@ -644,10 +644,12 @@ if JTAG
 
 config JTAG_SERVER_TCP
 	bool "Serve each JTAG chain raw on a TCP port"
+	default n if JTAG_SERVER_WS
 	default y
 	help
 	  OpenOCD's remote_bitbang on TCP port 7777 for the first chain and the
-	  next port for the next, with no authentication.
+	  next port for the next, with no authentication. Off by default when
+	  the websocket is built.
 
 config JTAG_SERVER_WS
 	bool "Serve each JTAG chain on a websocket"
@@ -698,10 +700,15 @@ endif
 
 config CONSOLE_BRIDGE
 	bool "Console bridge (raw TCP server per console)"
+	default n if APP_WEB_TERMINAL_HOST_SERIAL
 	default y
 	depends on APP_CONSOLE_LOGGER
 	# The console logger wakes the bridge through an eventfd
 	select ZVFS_EVENTFD
+	help
+	  Serve each host console raw on a TCP port, 22 for the first console
+	  and the next port for the next, with no authentication. Off by
+	  default when the console websocket is built.
 
 if CONSOLE_BRIDGE
 

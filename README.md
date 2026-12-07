@@ -214,14 +214,15 @@ path in ``Oem.WallaBMC.CommandShellWebSocketUri``.
 ### Host serial consoles
 
 Each ``wallabmc,console-uart`` devicetree node is a host UART the BMC logs
-into a ring buffer and serves raw on a TCP port (``nc <bmc> 22``) and on a
-websocket, ws or wss if ``CONFIG_APP_HTTPS`` (e.g.,
-``wss://wallabmc.local.net/console/host``). The first node has port 22, the
-next 23, and the websocket of a node is /console/ and its ``label`` in lower
-case. Redfish lists the consoles under
+into a ring buffer and serves on a websocket, ws or wss if
+``CONFIG_APP_HTTPS`` (e.g.,
+``wss://wallabmc.local.net/console/host``), and raw on a TCP port with
+``CONFIG_CONSOLE_BRIDGE``, off by default when the websocket is built (``nc
+<bmc> 22``). The websocket of a node is /console/ and its ``label`` in lower
+case, and the first node has port 22, the next 23. Redfish lists the consoles under
 ``/redfish/v1/Managers/bmc/SerialInterfaces``, each with the path of its
-websocket in ``Oem.WallaBMC.WebSocketUri`` and its TCP port in
-``Oem.WallaBMC.RawTcpPort``, and the web UI shows a terminal for each.
+websocket in ``Oem.WallaBMC.WebSocketUri`` and, when it has one, its TCP port
+in ``Oem.WallaBMC.RawTcpPort``, and the web UI shows a terminal for each.
 Boards with one console have "Host", on port 22 and
 /console/host; the Atlantis boards add "RCPU", on port 23 and
 /console/rcpu. See
