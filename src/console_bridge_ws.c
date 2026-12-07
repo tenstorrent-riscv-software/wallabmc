@@ -98,7 +98,7 @@ static ssize_t ws_send(struct host_websocket *ws, const void *buf, size_t size, 
 					 WEBSOCKET_OPCODE_DATA_BINARY, false, true,
 					 block ? WS_SEND_TIMEOUT_MS : 0);
 		if (ret < 0) {
-			if (errno == EAGAIN && !block)
+			if ((ret == -EAGAIN || ret == -ETIMEDOUT) && !block)
 				return copied;
 			if (copied)
 				ret = copied;
@@ -127,7 +127,7 @@ again:
 	ret = websocket_recv_msg(ws->fds[0].fd, buf, size,
 				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
 	if (ret < 0) {
-		LOG_DBG("Websocket client error %d", ret);
+		LOG_DBG("Websocket client error %d", (int)ret);
 		if (ret == -EAGAIN && !block)
 			return -EAGAIN;
 		ws_end_client_connection(ws);
