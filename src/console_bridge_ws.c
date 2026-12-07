@@ -42,6 +42,7 @@ struct host_websocket {
 	struct console *c;
 	const struct net_socket_service_desc *svc;
 	uint64_t pos;
+	struct ws_keepalive keepalive;
 	struct zsock_pollfd fds[CONSOLE_NR_POLLFD];
 };
 
@@ -49,14 +50,17 @@ struct host_websocket {
  * websocket_unregister() closes the websocket, and Zephyr then sends its
  * CLOSE frame with no time limit, so this blocks for as long as a client
  * that has stopped reading takes to go, its window being shut, so that
- * nothing times out while it lives. The socket cannot be shut down first
- * to make that send fail at once, since the websocket fd has no shutdown;
- * it takes a Zephyr change, there or to bound the wait.
+ * nothing times out while it lives. That is the client the keepalive
+ * ends, and this is the one thread serving every console and chain. The
+ * socket cannot be shut down first to make that send fail at once, since
+ * the websocket fd has no shutdown; it takes a Zephyr change, there or
+ * to bound the wait.
  */
 static void ws_end_client_connection(struct host_websocket *ws)
 {
 	LOG_INF("%s console: closing websocket #%d", ws->c->name, ws->fds[0].fd);
 
+	ws_keepalive_stop(&ws->keepalive);
 	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
 
@@ -86,7 +90,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		ssize_t wrote;
 
 do_ws_recv:
-		ret = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false);
+		ret = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false, &ws->keepalive);
 		if (ret < 0) {
 			if (ret != -EAGAIN)
 				ws_end_client_connection(ws);
@@ -123,6 +127,12 @@ do_ws_recv:
 		ssize_t wrote;
 
 		zvfs_eventfd_read(c->ws_eventfd, &data);
+
+		if (ws_keepalive_check(&ws->keepalive, ws->fds[0].fd) < 0) {
+			LOG_WRN("%s console: client not answering pings, ending it", c->name);
+			ws_end_client_connection(ws);
+			return;
+		}
 
 		/*
 		 * One buffer a wake: ws_send() waits for the client to take
@@ -236,10 +246,14 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	else
 		console_seek_end(c, &ctx->pos);
 
+	/* Before the service can run the callback, which checks it */
+	ws_keepalive_start(&ctx->keepalive);
+
 	ret = net_socket_service_register(ctx->svc, ctx->fds,
 					  ARRAY_SIZE(ctx->fds), ctx);
 	if (ret < 0) {
 		LOG_ERR("Failed to register socket service, %d", ret);
+		ws_keepalive_stop(&ctx->keepalive);
 		goto error;
 	}
 
@@ -324,6 +338,7 @@ int console_bridge_ws_init(void)
 			*p = tolower((unsigned char)*p);
 
 		ws->c = &consoles[i];
+		ws_keepalive_init(&ws->keepalive, ws->c->ws_eventfd);
 
 		LOG_INF("%s console: websocket at %s", ws->c->name, ws->path);
 	}

@@ -12,6 +12,7 @@ LOG_MODULE_REGISTER(websocket, LOG_LEVEL_INF);
 #include <zephyr/net/http/service.h>
 #include <zephyr/net/http/server.h>
 #include <zephyr/net/websocket.h>
+#include <zephyr/zvfs/eventfd.h>
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -54,7 +55,82 @@ ssize_t ws_send(int fd, const void *buf, size_t size, bool block)
 	return copied;
 }
 
-ssize_t ws_recv(int fd, void *buf, size_t size, bool block)
+#define WS_KEEPIDLE_MS (CONFIG_NET_TCP_KEEPIDLE_DEFAULT * MSEC_PER_SEC)
+#define WS_KEEPINTVL_MS (CONFIG_NET_TCP_KEEPINTVL_DEFAULT * MSEC_PER_SEC)
+#define WS_KEEPCNT CONFIG_NET_TCP_KEEPCNT_DEFAULT
+
+static void ws_keepalive_work_fn(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct ws_keepalive *ka = CONTAINER_OF(dwork, struct ws_keepalive, work);
+
+	zvfs_eventfd_write(ka->eventfd, 1);
+}
+
+void ws_keepalive_init(struct ws_keepalive *ka, int eventfd)
+{
+	k_work_init_delayable(&ka->work, ws_keepalive_work_fn);
+	ka->eventfd = eventfd;
+}
+
+static void ws_keepalive_arm(struct ws_keepalive *ka, int64_t due)
+{
+	int64_t wait = due - k_uptime_get();
+
+	ka->due = due;
+	k_work_reschedule(&ka->work, K_MSEC(MAX(wait, 0)));
+}
+
+void ws_keepalive_start(struct ws_keepalive *ka)
+{
+	ka->heard = k_uptime_get();
+	ka->pings = 0;
+	ws_keepalive_arm(ka, ka->heard + WS_KEEPIDLE_MS);
+}
+
+void ws_keepalive_stop(struct ws_keepalive *ka)
+{
+	k_work_cancel_delayable(&ka->work);
+}
+
+/* Any frame from the client, input or a pong: the idle time starts over */
+static void ws_keepalive_heard(struct ws_keepalive *ka)
+{
+	ka->heard = k_uptime_get();
+	ka->pings = 0;
+}
+
+/*
+ * From the service callback on a wake from the eventfd. Nothing to do
+ * before the due time. At it, a client heard from since is left until
+ * its idle time is up, an idle one is pinged and checked again after
+ * the interval, and one that has had all its pings is given up.
+ */
+int ws_keepalive_check(struct ws_keepalive *ka, int fd)
+{
+	int64_t now = k_uptime_get();
+
+	if (now < ka->due)
+		return 0;
+
+	if (ka->pings == 0 && now - ka->heard < WS_KEEPIDLE_MS) {
+		ws_keepalive_arm(ka, ka->heard + WS_KEEPIDLE_MS);
+		return 0;
+	}
+
+	if (ka->pings >= WS_KEEPCNT)
+		return -ETIMEDOUT;
+
+	/* The short wait is for a client that has stopped reading, as for a pong */
+	websocket_send_msg(fd, NULL, 0, WEBSOCKET_OPCODE_PING, false, true, 1000);
+	ka->pings++;
+	ws_keepalive_arm(ka, now + WS_KEEPINTVL_MS);
+
+	return 0;
+}
+
+/* ka, if given, is told of every frame the client sends */
+ssize_t ws_recv(int fd, void *buf, size_t size, bool block, struct ws_keepalive *ka)
 {
 	ssize_t ret;
 	uint32_t message_type = 0;
@@ -69,7 +145,12 @@ again:
 			return -EAGAIN;  /* nothing more is ready: the drain below stops here */
 		LOG_DBG("Websocket client error %d", (int)ret);
 		return ret;
-	} else if (message_type & WEBSOCKET_FLAG_CLOSE) {
+	}
+
+	if (ka)
+		ws_keepalive_heard(ka);
+
+	if (message_type & WEBSOCKET_FLAG_CLOSE) {
 		/* The status code in a CLOSE frame is not for the host */
 		LOG_DBG("Websocket client closed connection");
 		return -ENOTCONN;

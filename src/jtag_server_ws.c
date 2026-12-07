@@ -38,6 +38,8 @@ struct jtag_websocket {
 	/* eventfd for sending wakeups */
 	int eventfd;
 
+	struct ws_keepalive keepalive;
+
 	/** Array for sockets used by the websocket service. */
 	struct zsock_pollfd fds[JTAG_NR_POLLFD];
 };
@@ -52,6 +54,7 @@ static void ws_end_client_connection(struct jtag_websocket *ws)
 	jtag_select(ws->jtag, ws->jtag->select_idle);
 	jtag_pins_disable(ws->jtag);
 
+	ws_keepalive_stop(&ws->keepalive);
 	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
 
@@ -97,9 +100,15 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	if (evt->event.fd == ws->eventfd) {
 		zvfs_eventfd_t data;
 		zvfs_eventfd_read(ws->eventfd, &data);
+
+		if (ws_keepalive_check(&ws->keepalive, ws->fds[0].fd) < 0) {
+			LOG_WRN("%s jtag: client not answering pings, ending it", jtag->name);
+			ws_end_client_connection(ws);
+			return;
+		}
 	}
 
-	rc = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false);
+	rc = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false, &ws->keepalive);
 	if (rc < 0) {
 		if (rc != -EAGAIN)
 			ws_end_client_connection(ws);
@@ -183,9 +192,13 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 	jtag_pins_enable(jtag);
 	jtag_select(jtag, jtag->select_mcu);
 
+	/* Before the service can run the callback, which checks it */
+	ws_keepalive_start(&ctx->keepalive);
+
 	ret = net_socket_service_register(ctx->svc, ctx->fds,
 					  ARRAY_SIZE(ctx->fds), ctx);
 	if (ret < 0) {
+		ws_keepalive_stop(&ctx->keepalive);
 		jtag_select(jtag, jtag->select_idle);
 		jtag_pins_disable(jtag);
 		jtag_port_release(jtag);
@@ -278,6 +291,7 @@ int jtag_server_ws_init(void)
 		if (ws->eventfd < 0)
 			LOG_ERR("%s: no eventfd for the websocket (%d), see ZVFS_EVENTFD_MAX",
 				ws->path, errno);
+		ws_keepalive_init(&ws->keepalive, ws->eventfd);
 
 		ws->fds[0].fd = -1;
 		/* The websockets and the chains are both in devicetree order */

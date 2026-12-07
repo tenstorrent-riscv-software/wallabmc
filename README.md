@@ -222,7 +222,10 @@ into a ring buffer and serves on a websocket, ws or wss if
 case, and the first node has port 22, the next 23. Redfish lists the consoles under
 ``/redfish/v1/Managers/bmc/SerialInterfaces``, each with the path of its
 websocket in ``Oem.WallaBMC.WebSocketUri`` and, when it has one, its TCP port
-in ``Oem.WallaBMC.RawTcpPort``, and the web UI shows a terminal for each.
+in ``Oem.WallaBMC.RawTcpPort``, and the web UI shows a terminal for each. A
+websocket client, on a console or a JTAG chain, that is silent for 30 s is
+sent a ping, and is dropped when three pings 5 s apart go unanswered, the
+times a raw TCP client is probed on; prj.conf sets them.
 Boards with one console have "Host", on port 22 and
 /console/host; the Atlantis boards add "RCPU", on port 23 and
 /console/rcpu. See

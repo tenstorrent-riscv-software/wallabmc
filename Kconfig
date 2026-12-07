@@ -395,6 +395,8 @@ config APP_WEB_TERMINAL
 	default y
 	select APP_WEB
 	select HTTP_SERVER_WEBSOCKET
+	# The websocket servers ping an idle client on the TCP keepalive times
+	select NET_TCP_KEEPALIVE
 
 config APP_WEB_TERMINAL_BMC_SHELL
 	bool "Zephyr shell websocket and webui terminal"
