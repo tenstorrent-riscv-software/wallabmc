@@ -61,7 +61,11 @@ struct host_websocket {
 /*
  * Call with ws->lock held. websocket_unregister() closes the websocket,
  * and Zephyr then sends its CLOSE frame with no time limit: the lock is
- * held for as long as a client that has stopped reading takes to go.
+ * held for as long as a client that has stopped reading takes to go, its
+ * window being shut, so that nothing times out while it lives. The socket
+ * cannot be shut down first to make that send fail at once, since the
+ * websocket fd has no shutdown; it takes a Zephyr change, there or to
+ * bound the wait.
  */
 static void ws_end_client_connection(struct host_websocket *ws)
 {
