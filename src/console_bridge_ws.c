@@ -209,17 +209,14 @@ static uint8_t ws_recv_buf[WS_RX_BUF_SIZE];
 
 static void ws_server_cb(struct net_socket_service_event *evt)
 {
-	net_socklen_t optlen = sizeof(int);
 	struct host_websocket *ws;
 	ssize_t ret = 0;
-	int sock_error;
 
 	ws = (struct host_websocket *)evt->user_data;
 
 	if (evt->event.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
-		(void)zsock_getsockopt(evt->event.fd, ZSOCK_SOL_SOCKET,
-				       ZSOCK_SO_ERROR, &sock_error, &optlen);
-		LOG_ERR("Websocket socket %d error (%d)", evt->event.fd, sock_error);
+		/* The websocket has no getsockopt() for SO_ERROR: the flags are what there is */
+		LOG_ERR("Websocket socket %d error, revents %x", evt->event.fd, evt->event.revents);
 
 		k_mutex_lock(&ws->lock, K_FOREVER);
 		if (evt->event.fd == ws->fds[0].fd) {
