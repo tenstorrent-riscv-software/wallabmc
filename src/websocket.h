@@ -47,6 +47,7 @@ void ws_keepalive_stop(struct ws_keepalive *ka);
 int ws_keepalive_check(struct ws_keepalive *ka, int fd);
 
 ssize_t ws_send(int fd, const void *buf, size_t size, bool block);
+/* 0 is a control frame dealt with; read again for what may be behind it */
 ssize_t ws_recv(int fd, void *buf, size_t size, bool block, struct ws_keepalive *ka);
 
 #endif

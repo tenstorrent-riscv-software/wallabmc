@@ -129,7 +129,14 @@ int ws_keepalive_check(struct ws_keepalive *ka, int fd)
 	return 0;
 }
 
-/* ka, if given, is told of every frame the client sends */
+/*
+ * Read one frame of the client's: its data, or 0 for a control frame,
+ * which is dealt with here. One control frame a call: this runs on the
+ * thread that serves every client, so a client sending ping after ping
+ * must not keep it, and the caller, which comes back after a read that
+ * returned anything, picks up what is behind the frame. ka, if given, is
+ * told of every frame the client sends.
+ */
 ssize_t ws_recv(int fd, void *buf, size_t size, bool block, struct ws_keepalive *ka)
 {
 	ssize_t ret;
@@ -155,9 +162,10 @@ again:
 		LOG_DBG("Websocket client closed connection");
 		return -ENOTCONN;
 	} else if (drain_partial) {
-		if (!remaining)
-			drain_partial = false;
-		goto again;
+		/* The rest of a control frame too long for the buffer, dropped */
+		if (remaining)
+			goto again;
+		return 0;
 	} else if (message_type & WEBSOCKET_FLAG_PING) {
 		/*
 		 * Echo the received payload back as a PONG. The short wait is
@@ -166,14 +174,18 @@ again:
 		 */
 		websocket_send_msg(fd, ret > 0 ? buf : NULL, ret,
 				   WEBSOCKET_OPCODE_PONG, false, true, 1000);
-		if (remaining)
+		if (remaining) {
 			drain_partial = true;
-		goto again;
+			goto again;
+		}
+		return 0;
 	} else if (message_type & WEBSOCKET_FLAG_PONG) {
 		/* An unsolicited pong is allowed, and is not console input */
-		if (remaining)
+		if (remaining) {
 			drain_partial = true;
-		goto again;
+			goto again;
+		}
+		return 0;
 	}
 
 	return ret;
