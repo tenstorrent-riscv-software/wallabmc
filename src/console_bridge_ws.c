@@ -292,10 +292,8 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	return 0;
 
 error:
-	if (ctx->fds[0].fd >= 0) {
-		(void)zsock_close(ctx->fds[0].fd);
-		ctx->fds[0].fd = -1;
-	}
+	/* The HTTP server closes the websocket and the socket under it */
+	ctx->fds[0].fd = -1;
 	k_mutex_unlock(&ctx->lock);
 
 	return ret;
