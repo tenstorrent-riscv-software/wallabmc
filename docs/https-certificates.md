@@ -44,7 +44,8 @@ them, and how to replace the certificate with one signed by your own CA.
   P-256](#why-the-key-is-p-256)), so its certificate has a P-256 key.
 - The CA certificates in an installed chain can have P-256 or P-384 keys.
   Every certificate must be signed with ECDSA, using SHA-256 or SHA-384.
-  RSA, P-521 and other curves aren't supported.
+  RSA, P-521 and other curves aren't supported (see [Why RSA isn't
+  supported](#why-rsa-isnt-supported)).
 - At most 4 certificates, the BMC's certificate included, and the BMC's
   certificate itself must be at most 2 KiB (DER). A CA-issued ECDSA
   certificate is usually under 1.5 KiB.
@@ -70,7 +71,8 @@ them, and how to replace the certificate with one signed by your own CA.
 The BMC's key is ECDSA P-256 because it's faster than P-384. It isn't a
 hardware limit: none of the supported MCUs has ECC hardware, so all ECC is
 done in software by mbedTLS, which has P-384 built in to check installed
-certificate chains.
+certificate chains. For why it isn't RSA, see [Why RSA isn't
+supported](#why-rsa-isnt-supported).
 
 P-256 is enough for this key:
 
@@ -463,8 +465,9 @@ steps under BMC Settings, HTTPS Certificate.
 
 ⚠️ **Your CA must sign with ECDSA, using SHA-256 or SHA-384, and every
 certificate in the chain must have a P-256 or P-384 key.** The BMC can't
-parse RSA certificates or other curves, and rejects them. See
-[Limits](#limits) for the chain size.
+parse RSA certificates or other curves, and rejects them (see [Why RSA
+isn't supported](#why-rsa-isnt-supported)). See [Limits](#limits) for the
+chain size.
 
 ### 1. Generate a CSR
 
@@ -817,3 +820,64 @@ with `bmc cert` on the serial console.
 | `bmc cert names [<name>... \| clear]` | Show or set extra names |
 | `bmc cert self-signed` | Replace an installed certificate with a self-signed one |
 | `bmc cert regenerate` | Delete the key and certificate and reboot to generate new ones. The old key stays in flash; use `config clear_and_reboot` to wipe it |
+
+## Why RSA isn't supported
+
+The BMC doesn't use RSA because on the class of microcontrollers WallaBMC
+targets it's too slow for the BMC's own key, and supporting RSA CAs costs flash
+and RAM on every board. As a result, mbedTLS is built without RSA, so the BMC
+rejects certificates with an RSA key or signature. Enabling RSA in mbedTLS is
+enough to install a chain with RSA CAs, but makes the firmware bigger and uses
+more RAM. An RSA key for the BMC itself would also need code changes.
+
+The BMC's own key is ECDSA because RSA is much slower on the board:
+
+| nucleo_f767zi | P-256 | RSA-2048 |
+|---|---|---|
+| Generate the key (once) | 37 ms | 7 to 63 s, median 33 s |
+| Sign (every new connection) | 22 ms | 358 ms |
+
+An RSA-2048 key would add about a third of a second to every new HTTPS
+connection, nearly four times the whole TLS 1.3 handshake with the P-256 key (see
+[Why the key is P-256](#why-the-key-is-p-256)). The time to generate an RSA
+key varies because it searches for random primes. The only TLS 1.2 cipher
+suite built, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, also needs an
+ECDSA key.
+
+CAs with RSA keys only matter for the installed chain. The BMC only
+verifies RSA signatures, once, when the chain is installed, which is fast:
+15 ms for RSA-2048 and 33 ms for RSA-4096. They aren't supported because
+they cost memory on every board, while ECDSA CAs, public or private, are
+available:
+
+- Enabling RSA public keys and PKCS#1 v1.5 signatures
+  (`PSA_WANT_ALG_RSA_PKCS1V15_SIGN`, `PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY`, and
+  `PSA_WANT_KEY_TYPE_RSA_KEY_PAIR_IMPORT`, which the certificate parser
+  needs) adds about 8 KiB of flash and 8 KiB of static RAM. CAs that sign
+  with RSA-PSS would need more.
+- Most of the RAM is because every parsed key (`mbedtls_pk_context`) then
+  has room for an RSA-4096 public key, about 430 bytes more each. Each of
+  the 6 TLS contexts has three, and every certificate parsed on the
+  mbedTLS heap has one, whether or not RSA is used.
+- RSA certificates are larger, and the chain has to fit in a TLS record
+  (see [Limits](#limits)). A P-256 BMC certificate and one intermediate
+  CA, with short names and no CRL or OCSP URLs, are about 1.1 KiB (DER) with
+  a P-384 CA, 1.6 KiB with an RSA-2048 CA and 2.3 KiB with an RSA-4096 CA.
+  The ReplaceCertificate request limits the chain to about 2.5 KiB with
+  curl, so a chain with an RSA-4096 CA fits, but with no room for a second
+  intermediate or longer names, and may not fit from a browser.
+
+In testing with those options, chains with an RSA-2048, RSA-3072 or
+RSA-4096 intermediate installed successfully with curl, and verified with
+`openssl s_client` over TLS 1.2 and 1.3. No code changes were needed.
+
+All measured on nucleo_f767zi on 2026-12-07, except the P-256 key
+generation, which is from [Why the key is P-256](#why-the-key-is-p-256).
+RSA key generation is from 10 keys, the signing and verifying times are
+the mean of 10 or 20.
+
+If your CA is RSA, every certificate in the chain installed on the BMC
+still has to be ECDSA, including the CA certificates' signatures. So an
+ECDSA intermediate signed by an RSA root can't be installed either.
+Use a CA hierarchy that's ECDSA throughout, eg. a P-384 root and
+intermediate, or keep the self-signed certificate.
