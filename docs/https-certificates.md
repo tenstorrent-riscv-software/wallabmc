@@ -76,6 +76,12 @@ P-256 is enough for this key:
 
 - Every public CA accepts it. The CA/Browser Forum Baseline Requirements
   allow P-256, P-384 and P-521 keys.
+- Chrome plans to stop trusting CAs with ECDSA P-256 keys from
+  2027-03-15, for the CAs it trusts by default. That's about the CA's keys,
+  not the server's: a certificate for the BMC's P-256 key, issued by a CA
+  with a P-384 key, should still be trusted. An installed chain can have P-384
+  CAs, eg. Let's Encrypt's ECDSA intermediates, but not RSA ones (see
+  [Limits](#limits)).
 - It gives about 128-bit security, the same as the AES-128 the BMC uses
   for TLS 1.2.
 - A stronger key doesn't help while the key itself isn't protected from
