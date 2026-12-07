@@ -267,10 +267,6 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		return -EBADF;
 	}
 
-	ret = ws_validate_auth(ws_socket, request_ctx, user_data);
-	if (ret < 0)
-		return ret;
-
 	if (!c->ready) {
 		LOG_ERR("%s console: not running", c->name);
 		return -ENODEV;
@@ -288,10 +284,20 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		 * thread owns that connection: refuse the new one rather than
 		 * tear the old one down from here and touch the TLS session
 		 * from two threads. The HTTP server closes ws_socket on error.
+		 *
+		 * Refused before reading anything from it: the HTTP server
+		 * gives every connection on this resource the one receive
+		 * buffer, which the socket service thread is parsing the
+		 * first client's frames out of, so the auth read of a second
+		 * client would land on top of the first one's input.
 		 */
 		LOG_INF("%s console: busy, refusing a second websocket client", c->name);
 		return -EBUSY;
 	}
+
+	ret = ws_validate_auth(ws_socket, request_ctx, user_data);
+	if (ret < 0)
+		return ret;
 
 	ctx->fds[0].fd = ws_socket;
 	ctx->fds[0].events = ZSOCK_POLLIN | ZSOCK_POLLPRI |
