@@ -27,11 +27,14 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 #include "http.h"
 
 /*
- * Receive buffer size. There may not be much benefit to being larger than
- * UART_TX_BUF_SIZE for console input, but it is also the largest control
- * frame payload, so a ping is received whole and echoed as a single pong.
+ * How much of a client's frame is read at a time, and sent at a time. A
+ * ping longer than this is answered with its first WS_BUF_SIZE bytes and
+ * the rest is dropped.
  */
-#define WS_BUF_SIZE 128
+#define WS_BUF_SIZE 64
+
+/* The largest websocket frame header */
+#define WS_HEADER_MAX 14
 
 /*
  * How long a send to a client may take: as long as a send() on the raw TCP
@@ -335,12 +338,10 @@ error:
 }
 
 /*
- * Not sure how to size this, the http server docs example has 1024
- * bytes, but 256 seems to be okay. Could it be possible that large
- * ws packets fail? Would need to test a bulk send from the client
- * end (paste into terminal or use wscat perhaps).
+ * The buffer the websocket layer parses a client's frames out of, given
+ * to the HTTP server with the resource: one read's worth and a header.
  */
-#define WS_UPGRADE_BUF_SIZE 256
+#define WS_FRAMING_BUF_SIZE (WS_BUF_SIZE + WS_HEADER_MAX)
 
 /*
  * The socket service and the HTTP resource need a static definition per
@@ -357,7 +358,7 @@ error:
 		.svc = &WS_ID(svc, id),						\
 		.fds = { { .fd = -1 }, { .fd = -1 } },				\
 	};									\
-	static uint8_t WS_ID(buf, id)[WS_UPGRADE_BUF_SIZE];			\
+	static uint8_t WS_ID(buf, id)[WS_FRAMING_BUF_SIZE];			\
 	static struct http_resource_detail_websocket WS_ID(detail, id) = {	\
 		.common = {							\
 			.type = HTTP_RESOURCE_TYPE_WEBSOCKET,			\
