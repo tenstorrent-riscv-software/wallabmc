@@ -27,6 +27,8 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 #include "http.h"
 #include "websocket.h"
 
+#define CONSOLE_NR_POLLFD 2
+
 /*
  * One websocket endpoint per console, one client at a time. The socket
  * service thread owns the connection: it both sends console output and
@@ -40,7 +42,7 @@ struct host_websocket {
 	struct console *c;
 	const struct net_socket_service_desc *svc;
 	uint64_t pos;
-	struct zsock_pollfd fds[2];
+	struct zsock_pollfd fds[CONSOLE_NR_POLLFD];
 };
 
 /*
@@ -83,12 +85,23 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	if (evt->event.fd == ws->fds[0].fd) { /* Client send data on WS */
 		ssize_t wrote;
 
+do_ws_recv:
 		ret = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false);
 		if (ret < 0) {
 			if (ret != -EAGAIN)
 				ws_end_client_connection(ws);
 			return;
 		}
+		/*
+		 * Zephyr has an issue with polling websockets, they have a framing
+		 * buffer internally which can have readable data in it, but it does
+		 * not signal poll() POLLIN if data had been read out of the socket.
+		 * Until that issue is fixed, use an eventfd to signal the poll()
+		 * to wake us up here any time we read the websocket and don't find
+		 * it -EAGAIN.
+		 */
+		zvfs_eventfd_write(c->ws_eventfd, 1);
+
 		if (ret == 0)
 			return;
 
@@ -104,6 +117,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
 			ws_end_client_connection(ws);
 		}
+
 	} else if (evt->event.fd == ws->fds[1].fd) { /* Console has data */
 		zvfs_eventfd_t data;
 		ssize_t wrote;
@@ -120,7 +134,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		 */
 		ret = console_read(c, buf, sizeof(buf), &ws->pos);
 		if (ret <= 0)
-			return;
+			goto do_ws_recv;
 
 		wrote = ws_send(ws->fds[0].fd, buf, ret, true);
 		if (wrote < ret) {
@@ -131,6 +145,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		}
 		if (ret == sizeof(buf))
 			zvfs_eventfd_write(c->ws_eventfd, 1);
+		goto do_ws_recv;
 	}
 }
 
@@ -228,9 +243,12 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		goto error;
 	}
 
-	/* Trigger it to pick up history (if any) */
-	if (history)
-		zvfs_eventfd_write(c->ws_eventfd, 1);
+	/*
+	 * A first turn for every client: to send the history it asked for,
+	 * and to read what it sent along with its auth, which the auth read
+	 * left in the framing buffer where poll() does not see it.
+	 */
+	zvfs_eventfd_write(c->ws_eventfd, 1);
 
 	LOG_INF("%s console: websocket client connected%s", c->name, history ? " with history" : "");
 
@@ -253,7 +271,7 @@ error:
 #define WS_ID(what, id) UTIL_CAT(console_ws_##what##_, id)
 
 #define CONSOLE_WS_DEFINE(id, path_)						\
-	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, 2);	\
+	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, CONSOLE_NR_POLLFD);	\
 	static struct host_websocket WS_ID(ctx, id) = {				\
 		.path = path_,							\
 		.svc = &WS_ID(svc, id),						\

@@ -497,9 +497,10 @@ config ZVFS_OPEN_MAX
 config ZVFS_EVENTFD_MAX
 	int
 	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
-	# Four for the HTTP server, the socket service thread and the shell, and
-	# two per host console: its TCP bridge's eventfd and its websocket's.
-	default $(add, 4, $(mul, 2, $(N_CONSOLES)))
+	# Four for the HTTP server, the socket service thread and the shell,
+	# two per host console: its TCP bridge's eventfd and its websocket's,
+	# and one per JTAG chain for its websocket.
+	default $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS))
 
 # The largest single poll() across the server threads, counting only the
 # active (non-negative) entries. Too few and the poll fails once enough is
@@ -507,19 +508,19 @@ config ZVFS_EVENTFD_MAX
 #  - The HTTP server polls its stop eventfd, the listening socket of each
 #    service (src/http.c has two with APP_HTTPS) and every client.
 #  - The socket service thread polls, in one call, two entries for each host
-#    console (its websocket and the eventfd for console output), one for each
-#    JTAG chain's websocket, two for the shell's, one for the DNS resolver
-#    and its own eventfd.
+#    console (its websocket and the eventfd for console output), two for each
+#    JTAG chain (its websocket and the eventfd that wakes it again), two for
+#    the shell's, one for the DNS resolver and its own eventfd.
 #  - The console TCP daemon polls a listener, a client and an eventfd per
 #    console; the JTAG TCP daemon polls a listener and a client per chain.
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
 	default $(max, 12, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
-		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS)), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))), \
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))) if APP_HTTPS
 	default $(max, 12, $(add, 2, $(N_HTTP_CLIENTS)), \
-		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS)), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))), \
 		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
