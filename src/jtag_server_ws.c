@@ -28,6 +28,15 @@ LOG_MODULE_REGISTER(jtag_server_ws, LOG_LEVEL_INF);
 
 #define JTAG_NR_POLLFD 2
 
+/*
+ * The replies to a burst of commands go in one frame, whatever number of
+ * reads the burst is taken in: OpenOCD waits for all of them, and of
+ * several small frames the second would wait in TCP for the client's
+ * ACK of the first. Room for the 255 replies OpenOCD asks for at a time
+ * and one more read.
+ */
+#define JTAG_WS_REPLIES (256 + WS_BUF_SIZE)
+
 /* One websocket endpoint per jtag, one client at a time */
 struct jtag_websocket {
 	char *path;
@@ -39,6 +48,10 @@ struct jtag_websocket {
 	int eventfd;
 
 	struct ws_keepalive keepalive;
+
+	/* Replies not yet sent */
+	uint8_t replies[JTAG_WS_REPLIES];
+	size_t nreplies;
 
 	/** Array for sockets used by the websocket service. */
 	struct zsock_pollfd fds[JTAG_NR_POLLFD];
@@ -59,7 +72,21 @@ static void ws_end_client_connection(struct jtag_websocket *ws)
 	(void)websocket_unregister(ws->fds[0].fd);
 
 	ws->fds[0].fd = -1;
+	ws->nreplies = 0;
 	jtag_port_release(ws->jtag);
+}
+
+static int ws_send_replies(struct jtag_websocket *ws)
+{
+	size_t n = ws->nreplies;
+
+	ws->nreplies = 0;
+	if (n > 0 && ws_send(ws->fds[0].fd, ws->replies, n, true) < 0) {
+		LOG_WRN("%s: client send() error: %d", ws->jtag->name, errno);
+		return -1;
+	}
+
+	return 0;
 }
 
 static void ws_server_cb(struct net_socket_service_event *evt)
@@ -67,8 +94,6 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	struct jtag_websocket *ws;
 	struct jtag *jtag;
 	uint8_t buf[WS_BUF_SIZE];
-	uint8_t replies[WS_BUF_SIZE];
-	size_t nreplies = 0;
 	bool quit = false;
 	ssize_t rc;
 
@@ -110,7 +135,12 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 
 	rc = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false, &ws->keepalive);
 	if (rc < 0) {
-		if (rc != -EAGAIN)
+		/*
+		 * Nothing more is ready after a read that filled the buffer,
+		 * or the client has sent a CLOSE: the replies to what came
+		 * before go first
+		 */
+		if (ws_send_replies(ws) < 0 || rc != -EAGAIN)
 			ws_end_client_connection(ws);
 		return;
 	}
@@ -128,12 +158,18 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 			LOG_INF("%s: client sent Quit.", jtag->name);
 			quit = true; /* once the replies to what came before it have gone */
 		} else if (has_reply)
-			replies[nreplies++] = reply;
+			ws->replies[ws->nreplies++] = reply;
 
 	}
 
-	if (nreplies > 0 && ws_send(ws->fds[0].fd, replies, nreplies, true) < 0) {
-		LOG_WRN("%s: client send() error: %d", jtag->name, errno);
+	/*
+	 * A read that did not fill the buffer has taken the last of what the
+	 * client sent: its replies go now, in this turn. So do they at a
+	 * quit, and when there is no room for another read's worth.
+	 */
+	if ((quit || (size_t)rc < sizeof(buf) ||
+	     ws->nreplies > sizeof(ws->replies) - sizeof(buf)) &&
+	    ws_send_replies(ws) < 0) {
 		ws_end_client_connection(ws);
 		return;
 	}
