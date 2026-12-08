@@ -18,6 +18,9 @@ int power_auto_poweron(void);
  * failures return -1 or a negative errno. power_reset() returns
  * -ENOTSUP when the board has power GPIOs but no reset line so callers
  * can fall back to power_cycle().
+ *
+ * A power on also returns -EBUSY while host power is locked out, see
+ * host_power_lockout().
  */
 int power_set_state(bool on);
 int power_cycle(void);
@@ -34,5 +37,20 @@ int power_force_off(void);
  * Lock-free.
  */
 int host_power_state(void);
+
+/*
+ * Refuse host power on while a borrower holds host hardware. A borrower
+ * is code that uses host hardware while the host is off.
+ *
+ * host_power_lockout(true) takes the lockout. Every power on then
+ * returns -EBUSY until host_power_lockout(false), which never fails
+ * and may be called from another thread.
+ *
+ * Returns 0, -EBUSY if a power operation is in progress or another
+ * borrower has the lockout, -EPERM if the host is not off, -ENOTSUP on
+ * a momentary-button board. That board's button can be pressed behind
+ * the BMC's back and its power-good input lags the press.
+ */
+int host_power_lockout(bool lockout);
 
 #endif

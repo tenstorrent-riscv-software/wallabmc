@@ -221,6 +221,12 @@ static bool system_power_state = false;
  */
 static bool power_off_failed;
 
+/*
+ * A borrower has locked out host power on, see host_power_lockout().
+ * Set under host_power_mutex, cleared without it.
+ */
+static bool power_locked_out;
+
 /* 1 if the power-good input reads on, 0 if off, -errno if the read failed */
 static int power_good_read(void)
 {
@@ -583,6 +589,11 @@ static int power_on(void)
 {
 	int i, ret;
 
+	if (power_locked_out) {
+		LOG_WRN("Host power on locked out");
+		return -EBUSY;
+	}
+
 	/* Neither on nor off: nothing to skip, nothing safe to sequence */
 	if (power_off_failed) {
 		LOG_ERR("Power off did not complete; power off before power on");
@@ -775,6 +786,41 @@ int power_set_state(bool on)
 		LOG_INF("Host power state: %s",
 			power_state_name(host_power_state()));
 	return 0;
+}
+
+int host_power_lockout(bool lockout)
+{
+	int ret;
+
+	if (!lockout) {
+		power_locked_out = false;
+		return 0;
+	}
+
+	/* A momentary button can be pressed behind the BMC's back */
+	if (IS_ENABLED(CONFIG_APP_HOST_POWER_PULSE))
+		return -ENOTSUP;
+
+	/* A power on in progress still reads as off, so check under the lock */
+	ret = host_power_lock();
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * A failed power off has left rails up, so the host is not off. Only
+	 * one borrower at a time: a second borrower's release would end the
+	 * first one's lockout.
+	 */
+	if (host_power_state() != 0 || power_off_failed)
+		ret = -EPERM;
+	else if (power_locked_out)
+		ret = -EBUSY;
+	else
+		power_locked_out = true;
+
+	k_mutex_unlock(&host_power_mutex);
+
+	return ret;
 }
 
 int power_init(void)

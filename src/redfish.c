@@ -2231,8 +2231,11 @@ static int system_reset_post_handler(struct http_resource_user_data *user_data)
 	}
 
 	if (ret == -EBUSY) {
-		/* Another host power operation holds the button; the client can retry */
-		LOG_WRN("ComputerSystem.Reset: type %s rejected, host power operation in progress",
+		/*
+		 * Another host power operation is in progress, or a borrower
+		 * has host power locked out. The client can retry.
+		 */
+		LOG_WRN("ComputerSystem.Reset: type %s rejected, host power is busy",
 			payload.reset_type);
 		return HTTP_503_SERVICE_UNAVAILABLE;
 	}
