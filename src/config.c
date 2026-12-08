@@ -55,6 +55,7 @@ enum config_id {
 	CFG_HTTPS_CERT = 15,			/* blob: enum https_cert_source byte, then leaf certificate as DER, or leaf and chain as NUL terminated PEM */
 	CFG_HTTPS_EXTRA_NAMES = 16,		/* blob: C string, no NUL */
 	CFG_CONSOLE_BAUDS = 17,			/* blob: C string, no NUL: "<console>=<baud>\n" for each console off its devicetree rate */
+	CFG_MUX_ROUTES = 18,			/* blob: C string, no NUL: "<mux>=<route>\n" for each mux off its default */
 	/*
 	 * Add field IDs in increasing order and do not reuse deprecated
 	 * ones. Do not change meaning but add new and deprecate old.
@@ -165,6 +166,7 @@ static int config_blob_id(enum config_blob blob)
 	case CONFIG_BLOB_HTTPS_CERT:		return CFG_HTTPS_CERT;
 	case CONFIG_BLOB_HTTPS_EXTRA_NAMES:	return CFG_HTTPS_EXTRA_NAMES;
 	case CONFIG_BLOB_CONSOLE_BAUDS:		return CFG_CONSOLE_BAUDS;
+	case CONFIG_BLOB_MUX_ROUTES:		return CFG_MUX_ROUTES;
 	}
 	return -EINVAL;
 }
