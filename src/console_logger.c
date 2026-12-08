@@ -10,7 +10,6 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 
 #include <zephyr/zvfs/eventfd.h>
 #include <zephyr/drivers/uart.h>
-#include <zephyr/drivers/gpio.h>
 #include <zephyr/shell/shell.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -19,17 +18,11 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 #include "config.h"
 #include "console_logger.h"
 
-#define CONSOLE_MUX(node)							\
-	COND_CODE_1(DT_NODE_HAS_PROP(node, mux_select),				\
-		    (GPIO_DT_SPEC_GET(DT_PHANDLE(node, mux_select), gpios)),	\
-		    ({ 0 }))
-
 #define CONSOLE_DEFINE(node) {							\
 	.name = DT_PROP(node, label),						\
 	.uart = DEVICE_DT_GET(DT_PHANDLE(node, uart)),				\
 	.baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200),	\
 	.default_baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200), \
-	.mux = CONSOLE_MUX(node),						\
 },
 
 struct console consoles[NCONSOLE] = {
@@ -408,19 +401,6 @@ int console_logger_init(void)
 		if (!device_is_ready(c->uart)) {
 			LOG_ERR("%s console: UART not ready", c->name);
 			continue;
-		}
-
-		if (c->mux.port) {
-			if (!gpio_is_ready_dt(&c->mux)) {
-				LOG_ERR("%s console: mux select not ready", c->name);
-				continue;
-			}
-
-			ret = gpio_pin_configure_dt(&c->mux, GPIO_OUTPUT_ACTIVE);
-			if (ret < 0) {
-				LOG_ERR("%s console: mux select failed: %d", c->name, ret);
-				continue;
-			}
 		}
 
 		/* A driver without runtime configuration already runs at the devicetree's speed */

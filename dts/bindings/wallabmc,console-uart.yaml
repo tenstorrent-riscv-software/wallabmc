@@ -14,7 +14,6 @@ description: |
         compatible = "wallabmc,console-uart";
         label = "Host";
         uart = <&usart3>;
-        mux-select = <&sys_uart_sel0>;
     };
 
 compatible: "wallabmc,console-uart"
@@ -42,10 +41,3 @@ properties:
       console, by the console baud shell command, Redfish or the web
       UI, which the BMC keeps across reboots; the format is 8N1 without
       flow control.
-
-  mux-select:
-    type: phandle
-    description: |
-      Node with a gpios property that routes the UART to the MCU when
-      driven active. Driven active at init and left there; consoles
-      that share a mux may name the same node.
