@@ -314,6 +314,32 @@ nc 127.0.0.1 5001
 The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for; a BMC that
 serves no HTTPS is given as ``http://<addr>``.
 
+### Board muxes
+
+Each ``wallabmc,mux`` devicetree node is a signal mux on the board that
+the BMC routes: the Atlantis boards have "Uart", which routes both SoC
+UARTs between the BMC (``bmc``), the FT4232 USB bridge (``usb``) and
+the headers (``header``); "BootFlash", which gives the boot flash to
+the SoC (``soc``) or the BMC (``bmc``) or isolates it (``off``); the
+mux on SD slot S2 is the card writer's, not one of these. The P550 has
+"Uart", ``bmc`` or ``usb``. Each mux
+takes its saved route at boot, or its devicetree default, and keeps a
+change across reboots; ``config clear_and_reboot`` restores the defaults. On the
+BMC shell, ``mux`` lists the muxes, ``mux Uart`` shows one and
+``mux Uart usb`` routes it. Redfish lists them under
+``/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes``, linked from the
+manager's ``Oem.WallaBMC.Muxes``, each with its ``Routes``, ``Route``
+and ``DefaultRoute``, and a PATCH of ``Route`` moves it:
+
+```
+curl -k -u admin:admin -X PATCH -H 'Content-Type: application/json' \
+     -d '{"Route": "usb"}' https://<bmc>/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/Uart
+```
+
+A console whose UART is routed away from the BMC stays listed and
+logging, and sees nothing until the UART comes back. See
+[the bindings](dts/bindings/).
+
 ### HTTPS certificates
 
 With ``CONFIG_APP_HTTPS`` each BMC generates its own HTTPS key on first boot

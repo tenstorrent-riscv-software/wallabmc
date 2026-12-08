@@ -9,7 +9,7 @@
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 
-/* Routes of one mux, bounded */
+/* Routes of one mux, bounded for the Redfish array of them */
 #define MUX_ROUTES_MAX 8
 
 #define NMUX DT_NUM_INST_STATUS_OKAY(wallabmc_mux)

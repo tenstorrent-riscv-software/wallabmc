@@ -240,6 +240,59 @@ HTTP 400
 [Asserts]
 jsonpath "$.error.message" contains "fast"
 
+# Requires a board with muxes (the Atlantis boards and the P550), which
+# all have a "Uart" mux. The PATCH puts it back on the route it is on.
+GET {{base}}/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes
+HTTP 200
+[Asserts]
+header "Content-Type" == "application/json"
+jsonpath "$['@odata.id']" == "/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes"
+jsonpath "$['@odata.type']" == "#WallaBMC.v1_0_0.MuxCollection"
+jsonpath "$.Members" count >= 1
+
+GET {{base}}/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/Uart
+HTTP 200
+[Captures]
+route: jsonpath "$.Route"
+[Asserts]
+header "Content-Type" == "application/json"
+jsonpath "$['@odata.id']" == "/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/Uart"
+jsonpath "$['@odata.type']" == "#WallaBMC.v1_0_0.Mux"
+jsonpath "$.Id" == "Uart"
+jsonpath "$.Routes" count >= 2
+jsonpath "$.Routes" contains "bmc"
+jsonpath "$.DefaultRoute" == "bmc"
+jsonpath "$.Route" exists
+
+PATCH {{base}}/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/Uart
+Content-Type: application/json
+{
+  "Route": "{{route}}"
+}
+HTTP 204
+
+# A route the mux does not have, and a payload without one
+PATCH {{base}}/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/Uart
+Content-Type: application/json
+{
+  "Route": "nosuch"
+}
+HTTP 400
+[Asserts]
+jsonpath "$.error.message" contains "nosuch"
+
+PATCH {{base}}/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/Uart
+Content-Type: application/json
+{
+  "Name": "x"
+}
+HTTP 400
+
+GET {{base}}/redfish/v1/Managers/bmc
+HTTP 200
+[Asserts]
+jsonpath "$.Oem.WallaBMC.Muxes['@odata.id']" == "/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes"
+
 # Requires the BMC shell's websocket (not built with
 # CONFIG_APP_WEB_TERMINAL_BMC_SHELL=n).
 GET {{base}}/redfish/v1/Managers/bmc
