@@ -346,6 +346,18 @@ config APP_SENSORS
 	select SENSOR
 	select ADC
 
+config APP_MUXES
+	bool "Board signal muxes"
+	default y
+	depends on DT_HAS_WALLABMC_MUX_ENABLED
+	select MUX
+	help
+	  Route the board's signal muxes, the wallabmc,mux nodes of the
+	  devicetree: a host UART between the BMC, a USB bridge and a header,
+	  a boot flash between the SoC and the BMC, and so on. Each takes
+	  its saved route at boot, or its default, and the mux shell command
+	  changes it.
+
 config REDFISH
 	bool "Redfish server"
 	default y
