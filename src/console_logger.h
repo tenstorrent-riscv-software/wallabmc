@@ -7,7 +7,6 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/devicetree.h>
-#include <zephyr/drivers/gpio.h>
 #include <zephyr/spinlock.h>
 #include <sys/types.h>
 
@@ -21,7 +20,6 @@ struct console {
 	const struct device *uart;
 	uint32_t baud;			/* the rate it runs at: saved, or the devicetree's */
 	uint32_t default_baud;		/* the devicetree's */
-	struct gpio_dt_spec mux;	/* .port NULL without mux-select */
 	bool ready;
 	uint64_t received;
 	int size;
