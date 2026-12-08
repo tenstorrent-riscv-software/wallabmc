@@ -16,3 +16,10 @@ CONFIG_UART_CONSOLE=y
 
 # Enable GPIO
 CONFIG_GPIO=y
+
+# No flash prefetch: the MCU runs from about 1.9 V, where it is not
+# available (DS8626 table 15, note 4), and with it on the BMC can halt
+# in a UsageFault under network load. Set here for every image: once
+# MCUboot has switched the prefetch on, the application does not
+# switch it off.
+CONFIG_STM32_FLASH_PREFETCH=n
