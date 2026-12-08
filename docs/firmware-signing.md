@@ -13,6 +13,11 @@ board.
 - The signature is ECDSA P-256 over the SHA-256 digest of the image. The P550
   MCU build is the exception: its MCUboot doesn't check a signature, and
   nothing here applies to it.
+- Ed25519 signatures are also supported, with
+  `-DSB_CONFIG_BOOT_SIGNATURE_TYPE_ED25519=y` and a key generated with
+  `-t ed25519`. They are quicker to check at boot, but MCUboot grows from
+  about 24 KiB to 35 KiB, which doesn't fit the 32 KiB bootloader partition
+  of the Nucleo F767ZI build.
 - MCUboot is built with the public key inside it. It runs an application only
   if the application is signed with the matching private key. A bootloader
   that is already on a board keeps its key: only flashing MCUboot again
