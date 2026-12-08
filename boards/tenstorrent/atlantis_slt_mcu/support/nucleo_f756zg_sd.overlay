@@ -1,0 +1,25 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Test-only overlay for a NUCLEO-F756ZG standing in for the board (see
+ * docs/sd-nucleo.md). It puts an SD card breakout on jumper leads in
+ * place of slot S2. Pass it to the application only, after
+ * nucleo_f756zg_test.overlay in EXTRA_DTC_OVERLAY_FILE.
+ */
+
+/* Halve the board's 24 MHz to 12 MHz, as margin on the leads */
+&sdmmc1 {
+	clk-div = <2>;
+	status = "okay";
+};
+
+/*
+ * No card detect: the board's pin, PA9, is USB VBUS on the Nucleo. No
+ * rails: the breakout is on the Nucleo's 3V3, not on a host rail.
+ */
+&sd_slot {
+	/delete-property/ card-detect;
+	/delete-property/ power-on-sequence;
+	status = "okay";
+};

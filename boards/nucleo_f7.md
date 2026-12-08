@@ -59,7 +59,8 @@ card: <n> sectors (<m> MiB)
 still for minutes before it fails points at D0. ``read failed`` points at
 D1 to D3.
 The breakout has run on these pins of a NUCLEO-F756ZG that ran the
-Atlantis SLT image; the builds of this page have not run with it.
+Atlantis SLT image ([sd-nucleo.md](../docs/sd-nucleo.md)); the builds of
+this page have not run with it.
 
 ### Building
 ```
