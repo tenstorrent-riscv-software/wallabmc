@@ -370,10 +370,27 @@ The Nucleo F7 builds take a card breakout for this
 The Atlantis SLT has its slot S2
 ([atlantis_slt_mcu.md](boards/atlantis_slt_mcu.md#sd-card-slot)).
 The Atlantis EVB describes the same slot and keeps it disabled.
+On an Atlantis SLT whose slot has never been used, validate the slot
+first: see [below](#validating-the-sd-card-slot-at-board-bring-up).
 
 [The SD card writer](docs/sd-card.md) has the rest: what the BMC does
 during a write, the HTTP endpoints, and how to test a change to the
 writer.
+
+### Validating the SD card slot at board bring-up
+
+On a new Atlantis SLT board, validate the slot before the first write.
+[docs/sd-slt.md](docs/sd-slt.md) is the procedure, and its scripts are
+in [scripts/bringup](scripts/bringup/). The validation overwrites the
+card. Read the procedure's "Before you start" first: every use of
+the slot powers part of the host, with the SoC in reset, and that needs
+somebody's leave. The first step then powers the slot for a meter and
+writes nothing. ``<tty>`` is the BMC's serial console, where the test
+types the shell's ``sd`` commands:
+
+```
+scripts/bringup/test-sd.py --tty <tty> <bmc> hold
+```
 
 ## Contributing
 
