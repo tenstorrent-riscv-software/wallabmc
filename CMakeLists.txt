@@ -86,6 +86,10 @@ target_sources_ifdef(CONFIG_APP_WIFI app PRIVATE
 target_sources_ifdef(CONFIG_HTTP_SERVER app PRIVATE
 	src/http.c
 )
+# For websocket_internal.h: see ws_set_nodelay() in src/http.c
+target_include_directories_ifdef(CONFIG_HTTP_SERVER app PRIVATE
+	${ZEPHYR_BASE}/subsys/net/lib/websocket
+)
 
 target_sources_ifdef(CONFIG_APP_HTTPS_PUBLIC_KEY app PRIVATE
 	src/https_cert.c

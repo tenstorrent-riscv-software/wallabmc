@@ -307,7 +307,30 @@ static int setup_tls(void)
 #endif /* defined(CONFIG_APP_HTTPS) */
 
 #include <zephyr/net/websocket.h>
+/* Zephyr's private header, for the socket under a websocket: see ws_set_nodelay() */
+#include <websocket_internal.h>
 #define CREDENTIALS_MAX_LEN 64
+
+/*
+ * A websocket's frames are small, and TCP holds a small segment until the
+ * one before it is acknowledged. A Linux client that sends again as soon as
+ * it has its answer, as OpenOCD does, delays that ACK by 40 ms: a second
+ * frame, or over TLS the second record of one frame, waits that long. The
+ * raw TCP servers turn this off on their sockets. A websocket descriptor
+ * takes no socket options, and the socket under it is only in Zephyr's
+ * private context, which the caller's websocket_recv_msg() has found for
+ * ws_socket.
+ */
+static void ws_set_nodelay(int ws_socket)
+{
+	struct websocket_context *ctx = zsock_get_context_object(ws_socket);
+	int opt = 1;
+
+	if (ctx == NULL ||
+	    zsock_setsockopt(ctx->real_sock, NET_IPPROTO_TCP, ZSOCK_TCP_NODELAY, &opt, sizeof(opt)) < 0)
+		LOG_WRN("Websocket socket %d: failed to set TCP_NODELAY: %d", ws_socket, errno);
+}
+
 int ws_validate_auth(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
 {
 	static const char auth_prefix[] = "Auth:";
@@ -341,6 +364,8 @@ int ws_validate_auth(int ws_socket, struct http_request_ctx *request_ctx, void *
 		LOG_WRN("Websocket auth incorrect (%s)", rx_buf);
 		return -EPERM;
 	}
+
+	ws_set_nodelay(ws_socket);
 
 	return 0;
 }
