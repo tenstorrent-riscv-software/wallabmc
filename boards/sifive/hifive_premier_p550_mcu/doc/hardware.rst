@@ -73,8 +73,8 @@ Currently implemented in WallaBMC
      - Recovery button. Active LOW. **Bug**: ``reset-button`` alias missing in overlay, so ``button_init()`` silently skips.
    * - PB15
      - UART MUX SEL
-     - ``uartmuxsel``, ``mux-select`` of ``console_host``
-     - TS5A23157 mux control. Active HIGH. (see UART mux section)
+     - ``host_uart_mux``, the ``Uart`` mux
+     - TS5A23157 mux control. HIGH routes SoC UART0 to the MCU. (see UART mux section)
    * - PD8/PD9
      - USART3 TX/RX
      - ``usart3``
@@ -659,19 +659,23 @@ UART mux architecture
 - ``UART_MUX_SEL = 1`` (PB15 HIGH): SoC UART0 talks to MCU USART6; FT4232
   ch C is disconnected
 
-WallaBMC drives UART_MUX_SEL=1 at boot, as the ``mux-select`` of its
-``console_host`` node, and leaves it there:
+WallaBMC routes it as its ``Uart`` mux, a ``wallabmc,mux`` node (see
+``dts/bindings``) with the routes ``bmc`` and ``usb``. It drives
+UART_MUX_SEL=1 at boot, the ``bmc`` route:
 
 - console logger, TCP port 22 and web terminal <-> MCU USART6 <-> (via
   mux) <-> SoC UART0
 
-Until then, and while the MCU is in reset or unprogrammed (MUX_SEL=0):
+Until then, and while the MCU is in reset or unprogrammed (MUX_SEL=0),
+and on the ``usb`` route:
 
 - USB debug ch C <-> (direct) <-> SoC UART0
 
-This means the USB debug UART channel C is disconnected from the SoC
-once WallaBMC has started. This is by design - it prevents contention
-between USB and network console users.
+So the USB debug UART channel C is disconnected from the SoC while
+WallaBMC has the ``bmc`` route, which prevents contention between USB
+and network console users. ``mux Uart usb`` on the BMC shell, or a
+Redfish PATCH of the mux, gives the SoC UART back to USB, and the
+choice is kept across reboots.
 
 Power architecture and sequencing
 ==================================
