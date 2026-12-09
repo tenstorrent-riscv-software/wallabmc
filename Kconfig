@@ -395,6 +395,8 @@ config APP_WEB_TERMINAL
 	default y
 	select APP_WEB
 	select HTTP_SERVER_WEBSOCKET
+	# The websocket servers ping an idle client on the TCP keepalive times
+	select NET_TCP_KEEPALIVE
 
 config APP_WEB_TERMINAL_BMC_SHELL
 	bool "Zephyr shell websocket and webui terminal"
@@ -409,17 +411,8 @@ config APP_WEB_TERMINAL_HOST_SERIAL
 	bool "Host serial websocket and webui terminal"
 	default y
 	depends on APP_WEB_TERMINAL && APP_CONSOLE_LOGGER
-
-if APP_WEB_TERMINAL_HOST_SERIAL
-config CONSOLE_BRIDGE_WS_STACK_SIZE
-	int
-	default 4096 if APP_HTTPS
-	default 2048
-
-config CONSOLE_BRIDGE_WS_PRIORITY
-	int
-	default 5
-endif
+	# The websocket is served from the socket service thread
+	select NET_SOCKETS_SERVICE
 
 config SHELL_WEBSOCKET_ENDPOINT_URL
 	string
@@ -495,32 +488,52 @@ config NET_MAX_CONN
 	depends on HTTP_SERVER
 	default $(add, 11, $(mul, 2, $(N_JTAGS)), $(mul, 3, $(N_CONSOLES)))
 
+# Zephyr sizes the fd table from what its own subsystems ask for; this is a
+# floor under it for the servers' sockets, websockets and eventfds.
+config ZVFS_OPEN_MAX
+	int
+	default 48
+
+# These two are sized for the TCP daemons as well as the web server, since
+# a build can have the daemons without it.
 config ZVFS_EVENTFD_MAX
 	int
-	depends on HTTP_SERVER
-	default 4
+	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
+	# Four for the HTTP server, the socket service thread and the shell,
+	# two per host console: its TCP bridge's eventfd and its websocket's,
+	# and one per JTAG chain for its websocket.
+	default $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS))
 
-# The HTTP server polls its stop eventfd, the listening socket of each
-# service and every client in one call, and src/http.c has two services
-# with APP_HTTPS. With fewer entries than that the poll fails once enough
-# clients are connected, and the server closes every connection and
-# starts again.
-# The socket service thread polls one entry for the websocket of each host
-# console, two for the shell's, one for the DNS resolver and its own eventfd
+# The largest single poll() across the server threads, counting only the
+# active (non-negative) entries. Too few and the poll fails once enough is
+# connected, and the server closes every connection and starts again.
+#  - The HTTP server polls its stop eventfd, the listening socket of each
+#    service (src/http.c has two with APP_HTTPS) and every client.
+#  - The socket service thread polls, in one call, two entries for each host
+#    console (its websocket and the eventfd for console output), two for each
+#    JTAG chain (its websocket and the eventfd that wakes it again), two for
+#    the shell's, one for the DNS resolver and its own eventfd.
+#  - The console TCP daemon polls a listener, a client and an eventfd per
+#    console; the JTAG TCP daemon polls a listener and a client per chain.
 config ZVFS_POLL_MAX
 	int
-	depends on HTTP_SERVER
-	default $(max, 8, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
-		       $(add, 4, $(N_CONSOLES))) if APP_HTTPS
-	default $(max, 8, $(add, 2, $(N_HTTP_CLIENTS)), \
-		       $(add, 4, $(N_CONSOLES)))
+	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
+	default $(max, 12, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))), \
+		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))) if APP_HTTPS
+	default $(max, 12, $(add, 2, $(N_HTTP_CLIENTS)), \
+		       $(add, 4, $(mul, 2, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))), \
+		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
-# Each host console needs one too, and one has to stay free: a new client
-# gets its websocket before it can take the place of an old one.
+# Each host console and each JTAG chain served on a websocket needs one too,
+# and one has to stay free: the HTTP server takes a client's websocket before
+# the console or JTAG server can refuse it when the endpoint is already in use.
 config WEBSOCKET_MAX_CONTEXTS
 	int
+	default $(add, 3, $(N_CONSOLES), $(N_JTAGS)) if APP_WEB_TERMINAL_HOST_SERIAL && JTAG_SERVER_WS
 	default $(add, 3, $(N_CONSOLES)) if APP_WEB_TERMINAL_HOST_SERIAL
+	default $(add, 3, $(N_JTAGS)) if JTAG_SERVER_WS
 
 config PERSISTENT_STORAGE
 	bool "Persistent storage for config"
@@ -632,13 +645,36 @@ config JTAG
 
 if JTAG
 
+config JTAG_SERVER_TCP
+	bool "Serve each JTAG chain raw on a TCP port"
+	default n if JTAG_SERVER_WS
+	default y
+	help
+	  OpenOCD's remote_bitbang on TCP port 7777 for the first chain and the
+	  next port for the next, with no authentication. Off by default when
+	  the websocket is built.
+
+config JTAG_SERVER_WS
+	bool "Serve each JTAG chain on a websocket"
+	default y
+	depends on APP_WEB_TERMINAL
+	# The websocket is served from the socket service thread
+	select NET_SOCKETS_SERVICE
+	help
+	  OpenOCD's remote_bitbang on /jtag/<label>, which takes the admin
+	  password like the console websockets, for a websocket client.
+
+if JTAG_SERVER_TCP
+
 config JTAG_DAEMON_STACK_SIZE
-	int "JTAG daemon stack size, per chain"
+	int "JTAG daemon stack size"
 	default 2048
 
 config JTAG_DAEMON_PRIORITY
 	int "JTAG daemon priority"
 	default 5
+
+endif # JTAG_SERVER_TCP
 
 endif
 
@@ -667,8 +703,15 @@ endif
 
 config CONSOLE_BRIDGE
 	bool "Console bridge (raw TCP server per console)"
+	default n if APP_WEB_TERMINAL_HOST_SERIAL
 	default y
 	depends on APP_CONSOLE_LOGGER
+	# The console logger wakes the bridge through an eventfd
+	select ZVFS_EVENTFD
+	help
+	  Serve each host console raw on a TCP port, 22 for the first console
+	  and the next port for the next, with no authentication. Off by
+	  default when the console websocket is built.
 
 if CONSOLE_BRIDGE
 

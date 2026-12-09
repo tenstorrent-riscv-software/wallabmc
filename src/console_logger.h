@@ -15,15 +15,6 @@
 
 #define NCONSOLE DT_NUM_INST_STATUS_OKAY(wallabmc_console_uart)
 
-/*
- * One bit per client of the console logger. The logger posts them all
- * when the host has sent something; a client posts its own when it has a
- * new connection to serve.
- */
-#define CONSOLE_EVENT_CLIENT_TCP	BIT(0)
-#define CONSOLE_EVENT_CLIENT_WS		BIT(1)
-#define CONSOLE_EVENT_CLIENT_ALL	(CONSOLE_EVENT_CLIENT_TCP | CONSOLE_EVENT_CLIENT_WS)
-
 /* One wallabmc,console-uart devicetree node */
 struct console {
 	const char *name;
@@ -46,8 +37,13 @@ struct console {
 
 	uint8_t *buf;
 
-	struct k_event events;
 	struct k_work_delayable rx_work;
+#ifdef CONFIG_CONSOLE_BRIDGE
+	int tcp_eventfd;
+#endif
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+	int ws_eventfd;
+#endif
 };
 
 extern struct console consoles[NCONSOLE];

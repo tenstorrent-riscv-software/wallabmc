@@ -863,9 +863,10 @@
 			const list = await api(`${state.paths.mgr}/SerialInterfaces`).catch(() => null);
 			for (const [i, m] of (list?.Members || []).entries()) {
 				const s = await api(m['@odata.id']).catch(() => null);
-				const path = s?.Oem?.WallaBMC?.WebSocketUri;
-				if (s?.InterfaceEnabled !== true || typeof path !== 'string')
+				const uri = s?.Oem?.WallaBMC?.WebSocketUri;
+				if (s?.InterfaceEnabled !== true || typeof uri !== 'string')
 					continue;
+				const path = uri + '?history=1';
 				const sec = `console-${i}`;
 				CONSOLES[sec] = { path, title: `${s.Name} Serial Console`, prompt: '', host: true };
 				const btn = document.createElement('button');
