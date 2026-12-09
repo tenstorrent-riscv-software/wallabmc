@@ -33,7 +33,8 @@ RED, YELLOW, PLAIN = "\x1b[1;31m", "\x1b[1;33m", "\x1b[0m"
 LATE_S = 0.9        # the BMC's log thread prints up to a second late
 TRIES_S = 0.005     # the AT24 driver tries again for this long
 
-# NAME or NAME=VALUE: its line of --help
+# NAME or NAME=VALUE: its line of --help. The first ones, down to alias,
+# the firmware's test bus has too, see boards/qemu_cortex_m3.md.
 FAULTS = {
     "absent": "the EEPROM does not answer: not fitted, no supply, a link "
               "to the bus open",

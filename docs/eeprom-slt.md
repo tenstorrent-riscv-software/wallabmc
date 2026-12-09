@@ -249,7 +249,10 @@ $ scripts/bringup/test-eeprom.py --tty /dev/pts/11 --write
 ```
 
 [run_eeprom_selftest.py](../scripts/bringup/run_eeprom_selftest.py)
-checks the test itself against such boards.
+checks the test itself against such boards, and with `--qemu` against
+the firmware on QEMU, with Zephyr's own shell and EEPROM driver over a
+model of the bus and the part:
+[qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#testing-test-eeprompy).
 
 ## What has run where
 
@@ -257,4 +260,5 @@ checks the test itself against such boards.
 | --- | --- | --- |
 | An Atlantis SLT board | Nothing | |
 | An Atlantis EVB | Nothing. It has the same MCU, bus and part, and its image needs the commands as well: the line of [What you need](#what-you-need) with `atlantis_evb_mcu`. The designators and the supply on this page are the SLT's | |
+| QEMU | The test against the firmware's own shell and EEPROM driver, over a model of the bus and the part: the 23 cases of the self-test that can run there. Not the MCU's I2C controller, its serial port or the part | 2026-12-15 |
 | The simulated board | The test, not the firmware: all 48 cases of [run_eeprom_selftest.py](../scripts/bringup/run_eeprom_selftest.py) | 2026-12-09 |

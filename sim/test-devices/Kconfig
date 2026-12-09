@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Devices for tests on qemu, see boards/qemu_cortex_m3.md
+
+config APP_TEST_FAKE_I2C
+	bool "Test I2C bus with a model of the Atlantis identity EEPROM"
+	default y
+	depends on DT_HAS_WALLABMC_FAKE_I2C_ENABLED
+	select I2C

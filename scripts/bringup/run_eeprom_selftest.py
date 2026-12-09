@@ -14,6 +14,11 @@ of the test are not compared whole: they can change. Every explanation
 of test-eeprom.py and every fault of eeprom_sim.py must have a case with
 a board.
 
+With --qemu ELF the cases that can run there run against WallaBMC on
+QEMU in place of the simulated board: an image built with
+sim/test-devices, see boards/qemu_cortex_m3.md. That is Zephyr's own
+shell and its AT24 driver, and the test must say the same of both.
+
 This tests the test, not a board. The test needs pyserial for the
 console: where it is missing, only the cases without a console are run.
 """
@@ -29,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tty
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST = os.path.join(HERE, "test-eeprom.py")
@@ -44,6 +50,9 @@ KNOWN = re.compile(
     r"vpd show|eeprom size eeprom@56|eeprom read eeprom@56 0x[0-9a-f]+ "
     r"(?:256|16|4)|eeprom write eeprom@56 0x1fffc (?:0x57 0x42 0x4d 0x43|"
     r"0xff 0xff 0xff 0xff)|i2c read i2c@40005800 (?:5[420] 0000 1|49 0f 2)")
+# The faults that the firmware's test bus has as well, by the same names
+ON_QEMU = {"absent", "notmp", "dead", "at", "nohigh", "flaky", "wp", "write",
+           "alias"}
 with open(os.path.join(HERE, "..", "..", "docs", "eeprom-slt.md")) as doc:
     HEADINGS = re.findall(r"^## (.*)$", doc.read(), re.M)
 
@@ -115,6 +124,76 @@ class Sim:
         self.sim.stdout.close()
 
 
+class Qemu:
+    """WallaBMC on QEMU with the test bus of sim/test-devices, its console
+    on a pseudo-terminal: one for all cases, given its faults in its
+    shell with `fakei2c`. What its shell ran is not seen: that, and a
+    line left typed, are for the simulated board to show."""
+    proc = tty = None
+
+    def __init__(self, case, tmp):
+        out = self.type(["fakei2c ok", "fakei2c blank"] + [
+            f"eeprom write eeprom@56 {offset + at:#x} " +
+            " ".join(f"{byte:#04x}" for byte in data[at:at + 8])
+            for offset, data in case.holds.items()
+            for at in range(0, len(data), 8)] + ["fakei2c ok"] + [
+            "fakei2c " + word.replace("=", " ") for word in case.sim.split()])
+        if re.search("unknown fault|not a number|write failed|Verify failed|"
+                     "not found", out):
+            raise Bad("the firmware did not take what the case sets up")
+
+    @classmethod
+    def start(cls, elf):
+        cls.proc = subprocess.Popen(
+            ["qemu-system-arm", "-M", "lm3s6965evb", "-display", "none",
+             "-monitor", "none", "-serial", "pty", "-kernel", elf, "-net",
+             "nic,model=stellaris", "-net", "user"], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True)
+        first = cls.proc.stdout.readline()
+        found = re.search(r"/dev/pts/\d+", first)
+        time.sleep(5)       # its boot, and the lines that it logs then
+        if not found or cls.proc.poll() is not None:
+            cls.proc.kill()
+            sys.exit("QEMU did not start with a pseudo-terminal for its "
+                     "console: " + (first + cls.proc.communicate()[0]).strip())
+        cls.tty = found.group(0)
+
+    def type(self, lines):
+        """Type lines in the shell, slowly, and return what it printed"""
+        fd = os.open(self.tty, os.O_RDWR | os.O_NOCTTY)
+        tty.setraw(fd)
+        out = b""
+        try:
+            for line in [""] + lines:
+                for key in (line + "\r").encode():
+                    os.write(fd, bytes([key]))
+                    time.sleep(0.003)
+                while select.select([fd], [], [], 0.3)[0]:
+                    out += os.read(fd, 65536)
+        finally:
+            os.close(fd)
+        return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out.decode(
+            "ascii", "replace")).replace("\r", "")
+
+    def left(self):
+        """What the EEPROM holds: the three pages where a case can leave
+        something and the count of pages that are not blank, which
+        together are every byte; and the writes that it took"""
+        places = (0, ALIAS - ALIAS % 256, SIZE - 256)
+        out = self.type(["fakei2c", "fakei2c ok"] + [
+            f"eeprom read eeprom@56 {offset:#x} 256" for offset in places])
+        found = re.findall(r"^([0-9A-F]{8}): (.{49})\|", out, re.M)
+        counts = re.search(r"(\d+) writes, (\d+) pages not blank", out)
+        if len(found) != 16 * len(places) or not counts:
+            raise Bad("the firmware's shell did not answer afterwards")
+        cells = bytearray(b"\xff" * SIZE)
+        for offset, text in found:
+            cells[int(offset, 16):int(offset, 16) + 16] = bytes.fromhex(text)
+        if len({offset // 256 for offset in rows(cells)}) != int(counts[2]):
+            raise Bad(f"{counts[2]} pages of the EEPROM are not blank")
+        return rows(cells), int(counts[1]), ""
+
+
 def run(tty_name, tmp, line, stop, board):
     """Run test-eeprom.py with the command line, where TTY stands for the
     board's console and LOGS for a directory: its exit status and what
@@ -146,14 +225,14 @@ def said(out):
             for line in SAID.findall(out)]
 
 
-def check(case):
+def check(case, qemu):
     """Run one case; raises Bad where it is not as the case expects"""
     tmp = tempfile.mkdtemp(prefix="eeprom-selftest-")
     fds = os.openpty()      # a console that nobody is behind
     board = None
     try:
         if case.sim is not None:
-            board = Sim(case, tmp)
+            board = (Qemu if qemu else Sim)(case, tmp)
         out, status = run(board.tty if board else os.ttyname(fds[1]), tmp,
                           case.test, case.stop, board)
         if "Traceback" in out or "fell over" in out:
@@ -200,7 +279,7 @@ def check(case):
                         line.startswith(case.never):
                     raise Bad(f"the shell of the board ran `{line}`")
     finally:
-        if board:
+        if isinstance(board, Sim):
             board.end()
         for fd in fds:
             os.close(fd)
@@ -416,6 +495,9 @@ def main():
     ap.add_argument("cases", nargs="*", metavar="CASE",
                     help="the cases to run (default: all)")
     ap.add_argument("--list", action="store_true", help="name the cases")
+    ap.add_argument("--qemu", metavar="ELF",
+                    help="run the cases that it can take against this "
+                         "image on QEMU, in place of the simulated board")
     args = ap.parse_args()
     known = {case.name: case for case in CASES}
     if args.list:
@@ -425,23 +507,41 @@ def main():
     if set(args.cases) - set(known):
         ap.error("unknown case: " + " ".join(set(args.cases) - set(known)))
     cases, notes = [known[name] for name in args.cases] or CASES, []
+    if args.qemu:
+        fit = [case for case in cases if case.sim is not None and not
+               case.stop and {word.partition("=")[0]
+                              for word in case.sim.split()} <= ON_QEMU]
+        if args.cases and len(fit) < len(cases):
+            ap.error("not for --qemu: " + " ".join(
+                case.name for case in cases if case not in fit))
+        notes, cases = [f"{len(cases) - len(fit)} are not for QEMU"] * (
+            len(fit) < len(cases)), fit
     if importlib.util.find_spec("serial") is None:
+        if args.qemu:
+            ap.error("--qemu needs pyserial: pip install pyserial")
         fit = [case for case in cases if "tty" not in case.test.lower()]
         notes, cases = [f"{len(cases) - len(fit)} left for want of "
                         "pyserial"] * (len(fit) < len(cases)), fit
     for number in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
         signal.signal(number, signal.default_int_handler)
-    bad = [] if args.cases else uncovered()
+    bad = [] if args.cases or args.qemu else uncovered()
     notes += [f"{len(bad)} BAD above for want of a case"] * bool(bad)
     for line in bad:
         print(f"BAD   {line}")
-    for case in cases:
-        try:
-            check(case)
-            print(f"ok    {case.name}: {case.what}", flush=True)
-        except (Bad, OSError, subprocess.SubprocessError) as e:
-            bad.append(case.name)
-            print(f"BAD   {case.name}: {case.what}: {e}", flush=True)
+    try:
+        if args.qemu:
+            Qemu.start(args.qemu)
+        for case in cases:
+            try:
+                check(case, args.qemu)
+                print(f"ok    {case.name}: {case.what}", flush=True)
+            except (Bad, OSError, subprocess.SubprocessError) as e:
+                bad.append(case.name)
+                print(f"BAD   {case.name}: {case.what}: {e}", flush=True)
+    finally:
+        if Qemu.proc:
+            Qemu.proc.terminate()
+            Qemu.proc.wait()
     print("; ".join([f"=== {len(cases) - len(set(bad) & set(known))} of "
                      f"{len(cases)} cases are as expected"] + notes))
     return 1 if bad else 0
