@@ -5,8 +5,8 @@
 A terminal UI for a WallaBMC: the host consoles, BMC shell and JTAG
 websockets, or raw TCP ports where the BMC serves no websocket, brought
 out to local TCP ports, for a terminal program or
-OpenOCD's remote_bitbang, the host's power state and controls, and the BMC's
-firmware version, reboot and update.
+OpenOCD's remote_bitbang, the host's power state and controls, the board's
+muxes, and the BMC's firmware version, reboot and update.
 
     wallabmctl.py -k wallabmc.local.net
         then  openocd -c 'set BMC 127.0.0.1' -f ascalon-bmc.cfg
@@ -40,6 +40,14 @@ Armed, the YMODEM sender watches a host console for a receiver asking for
 a file, U-Boot's loady or lrzsz's rb on the host, announces it, sends the
 file, and gives the console back; Ctrl-C aborts a transfer. The sender
 stays armed for the next receiver, until disarmed.
+
+The board's muxes, the signal routers the BMC drives, the host UART's say,
+are listed with the route chosen for each, and Enter on one offers its
+routes; the BMC keeps the choice across reboots. A mux a subsystem holds
+for a while, as the JTAG daemon holds a chain's for a session, shows who
+has it on what, and is not moved until it is let go. A console whose UART
+is routed away from the BMC says so in its state, and sees nothing until
+it is routed back.
 
 The firmware update asks for the image, offering the last one, typed with
 Tab completion or picked from a tree of the directory typed so far, and
@@ -516,6 +524,10 @@ class BMC:
                 detail = f": {data['error'].get('message', data['error'])}"
             raise RuntimeError(f"POST {path}: HTTP {status}{detail}")
         return data
+
+    async def patch(self, path, body):
+        """A PATCH, returning (status, decoded answer): the caller reads the status, a 409 say."""
+        return await self.request("PATCH", path, body)
 
     def websocket(self, path):
         """The websocket connection to path, as an async context manager."""
@@ -1417,6 +1429,8 @@ class Wallabmctl(App):
         self.ymodem = {}  # console name: the file its YMODEM sender is armed with
         self.sent = ""  # the file last armed, offered for the next
         self.logged = ""  # the log file last named, offered for the next
+        self.muxes = {}  # mux Id: its resource, as last read, for the board's muxes
+        self.unrouted = set()  # the consoles whose UART the BMC has routed away from itself
         self.console_res = {}  # console name: its SerialInterface, where the baud rate is PATCHed
         self.bauds = {}  # console name: its UART's baud rate, as last read
 
@@ -1424,13 +1438,14 @@ class Wallabmctl(App):
         yield Header()
         yield Static("Connecting...", id="status")
         yield Menu(id="endpoints")
+        yield Menu(id="muxes")
         with Vertical(id="host", classes="control"):
             yield Static("", id="host_state")
             yield Menu(id="host_actions", show_header=False)
         with Vertical(id="bmc", classes="control"):
             yield Static("", id="bmc_state")
             yield Menu(id="bmc_actions", show_header=False)
-        yield Static("Up and Down select, Enter opens the endpoint's menu or does the action", id="hint")
+        yield Static("Up and Down select, Enter opens the endpoint's menu, routes the mux or does the action", id="hint")
         yield Footer()
 
     def on_mount(self):
@@ -1442,6 +1457,11 @@ class Wallabmctl(App):
         endpoints.add_column("Log", key="log")
         endpoints.add_column("YMODEM", key="ymodem")
         endpoints.add_column("Latency", key="latency")
+        muxes = self.query_one("#muxes")
+        muxes.border_title = "Board muxes"
+        for label in ("Mux", "Route"):
+            muxes.add_column(label, key=label.lower())
+        muxes.display = False  # until the BMC lists some
         self.query_one("#host").border_title = "Host control"
         self.query_one("#bmc").border_title = "BMC control"
         for menu, actions in (("#host_actions", POWER), ("#bmc_actions", BMC_ACTIONS)):
@@ -1503,6 +1523,8 @@ class Wallabmctl(App):
                 link = None
             if link and link != "connected":
                 state += f", {link}"
+            if name in self.unrouted:
+                state += ", UART routed away from the BMC"
             if name in self.bauds:
                 state += f", {self.bauds[name]} baud"
         self.states[name] = state
@@ -1557,6 +1579,7 @@ class Wallabmctl(App):
             system = await self.bmc.get(SYSTEM)
             manager = await self.bmc.get(MANAGER)
             catalog = await self.catalog(manager)
+            muxes = await self.read_muxes(manager)
         except Exception as e:
             status = self.query_one("#status")
             status.update(Text.assemble(("BMC unreachable: ", "bold red"), str(e)))
@@ -1568,6 +1591,7 @@ class Wallabmctl(App):
         else:
             try:
                 self.show(system, manager, catalog)
+                self.show_muxes(muxes)
             except Exception as e:
                 # A worker's exception ends the app: an answer not in the shape
                 # expected, or a slip in here, is a line to show instead
@@ -1629,6 +1653,11 @@ class Wallabmctl(App):
                     self.console_res[name] = member["@odata.id"]
                     if isinstance(oem.get("BaudRate"), int):
                         self.bauds[name] = oem["BaudRate"]
+                    # A console behind a board mux says whether the mux is on its route to the BMC
+                    if oem.get("Connected") is False:
+                        self.unrouted.add(name)
+                    else:
+                        self.unrouted.discard(name)
                 i += 1  # the slot goes with the BMC's list, as the BMC's own port numbers do
         status, protocol = await self.bmc.request("GET", NETWORK_PROTOCOL)
         if status != 200 or not isinstance(protocol, dict):
@@ -1641,6 +1670,77 @@ class Wallabmctl(App):
                                   bool(chain.get("ProtocolEnabled")), raw if isinstance(raw, int) and raw > 0 else None))
             i += 1  # likewise: a chain that is not served keeps its number for the one after it
         return endpoints
+
+    async def read_muxes(self, manager):
+        """The board's muxes from Redfish, each member of the manager's Oem.WallaBMC.Muxes collection,
+        by Id: {} for a BMC with none, None when a read fails, for the caller to keep what it has."""
+        link = manager.get("Oem", {}).get("WallaBMC", {}).get("Muxes", {}).get("@odata.id")
+        if not isinstance(link, str):
+            return {}
+        status, collection = await self.bmc.request("GET", link)
+        if status != 200 or not isinstance(collection, dict):
+            return None
+        muxes = {}
+        for member in collection.get("Members", []):
+            status, mux = await self.bmc.request("GET", member["@odata.id"])
+            if status != 200 or not isinstance(mux, dict) or not isinstance(mux.get("Id"), str):
+                return None
+            mux["@odata.id"] = member["@odata.id"]
+            muxes[mux["Id"]] = mux
+        return muxes
+
+    def show_muxes(self, muxes):
+        """The muxes table: a row per mux, its chosen route, and where its lines are when that differs
+        or a subsystem holds it. Hidden on a BMC with no muxes."""
+        if muxes is None or self.suspended:
+            return
+        table = self.query_one("#muxes")
+        table.display = bool(muxes)
+        for name in self.muxes.keys() - muxes.keys():  # gone, after a firmware update say
+            table.remove_row(f"mux {name}")
+        for name, mux in muxes.items():
+            route = mux.get("Route") or "-"
+            active, owner = mux.get("ActiveRoute"), mux.get("Owner")
+            if owner:
+                route += f", on {active} for {owner}"
+            elif active and active != route:
+                route += f", lines on {active}"
+            if name not in self.muxes:
+                table.add_row(name, route, key=f"mux {name}")
+            else:
+                table.update_cell(f"mux {name}", "route", route, update_width=True)
+        self.muxes = muxes
+
+    async def do_mux(self, name):
+        """The mux's menu: its routes, the chosen one and the board's default marked; Enter PATCHes the
+        choice, which the BMC keeps across reboots. A mux a subsystem holds, for a JTAG session say, is not
+        moved: the BMC says so."""
+        mux = self.muxes[name]
+        options = []
+        for route in mux.get("Routes", []):
+            marks = [m for m, on in (("chosen", route == mux.get("Route")), ("board default", route == mux.get("DefaultRoute"))) if on]
+            options.append((route, route + (f" ({', '.join(marks)})" if marks else "")))
+        what = f"Route {name} to"
+        if mux.get("Owner"):
+            what += f" (held on {mux.get('ActiveRoute')} by {mux['Owner']} for now)"
+        choice = await self.push_screen(Choose(what, options), wait_for_dismiss=True)
+        if choice is None:
+            return
+        try:
+            status, answer = await self.bmc.patch(mux["@odata.id"], {"Route": choice})
+        except Exception as e:
+            self.notify(f"{name}: {e}", severity="error")
+            return
+        # The BMC's message says why, naming the holder for a 409: the last poll may predate the hold
+        detail = answer["error"].get("message", "") if isinstance(answer, dict) and "error" in answer else ""
+        if status == 409:
+            self.notify(f"{detail or f'{name} is held by a subsystem'}: try again once it is let go",
+                        severity="warning")
+        elif status // 100 != 2:
+            self.notify(f"{name}: {detail or f'HTTP {status}'}", severity="error")
+        else:
+            self.notify(f"{name}: {choice}")
+        self.run_worker(self.poll())
 
     def reconcile(self, catalog):
         """Add any endpoint the BMC has newly listed, and set each present or absent from whether the BMC
@@ -1672,6 +1772,8 @@ class Wallabmctl(App):
             self.run_worker(self.do_fw_update())
         elif key in self.endpoints:
             self.run_worker(self.do_endpoint(key))
+        elif key.startswith("mux ") and key[4:] in self.muxes:
+            self.run_worker(self.do_mux(key[4:]))
 
     async def confirm(self, question):
         return await self.push_screen(Confirm(question), wait_for_dismiss=True)
