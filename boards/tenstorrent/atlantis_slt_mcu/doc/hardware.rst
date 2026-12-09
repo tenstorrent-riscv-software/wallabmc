@@ -1127,6 +1127,11 @@ Bring-up checklist
    from them: the only proof that the mux gives the flash back. Which
    J42 setting boots from the flash, and where in the flash each image
    goes, is not documented here.
+#. Check the identity EEPROM with ``scripts/bringup/test-eeprom.py``.
+   ``docs/eeprom-slt.md`` is the procedure: a read at both of the
+   part's addresses and, with ``--write``, a write of its last four
+   bytes, which are left blank. It needs the BMC's console, and an
+   image that has the ``eeprom`` and ``i2c`` shell commands.
 
 Feature work
 ============
