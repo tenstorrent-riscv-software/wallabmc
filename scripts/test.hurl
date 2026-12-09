@@ -240,8 +240,9 @@ HTTP 400
 [Asserts]
 jsonpath "$.error.message" contains "fast"
 
-# Requires a host console behind a mux (the Atlantis boards and the P550),
-# whose SerialInterface then tells the mux and whether it is on its route.
+# Requires a host console behind a mux (the Atlantis boards, the P550 and
+# the Nucleo Atlantis variant), whose SerialInterface then tells the mux
+# and whether it is on its route.
 GET {{base}}/redfish/v1/Managers/bmc/SerialInterfaces/Host
 HTTP 200
 [Asserts]
@@ -249,8 +250,9 @@ jsonpath "$.Oem.WallaBMC.Mux['@odata.id']" == "/redfish/v1/Managers/bmc/Oem/Wall
 jsonpath "$.Oem.WallaBMC.MuxRoute" == "bmc"
 jsonpath "$.Oem.WallaBMC.Connected" exists
 
-# Requires a board with muxes (the Atlantis boards and the P550), which
-# all have a "Uart" mux. The PATCH puts it back on the route it is on.
+# Requires a board with muxes (the Atlantis boards, the P550 and the Nucleo
+# Atlantis variant), which all have a "Uart" mux. The PATCH puts it back on
+# the route it is on.
 GET {{base}}/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes
 HTTP 200
 [Asserts]

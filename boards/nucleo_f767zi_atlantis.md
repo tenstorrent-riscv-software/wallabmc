@@ -14,6 +14,13 @@ See [nucleo_f7.md](nucleo_f7.md) for the consoles. The variant has a second
 host console, as Atlantis has: "RCPU" on USART2 (PD5 TX, PD6 RX), on TCP
 port 23 and at `/console/rcpu`.
 
+It also has a `Uart` mux as Atlantis has, with both host consoles behind
+it, driven by two pins nothing else on the Nucleo uses: PF12 and PF13,
+Arduino D8 and D7. Nothing is wired to them. The mux shows in the `mux`
+shell command, Redfish, wallabmctl and the web terminal, and routing it
+to `usb` or `header` only has the consoles report that they do not reach
+the BMC; they keep working.
+
 ### Building
 ```
 cd wallabmc

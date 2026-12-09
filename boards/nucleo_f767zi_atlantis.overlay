@@ -7,7 +7,38 @@
         compatible = "wallabmc,console-uart";
         label = "RCPU";
         uart = <&usart2>;
+        mux = <&host_uart>;
+        mux-route = "bmc";
     };
+
+    /*
+     * A Uart mux as Atlantis has, with the two consoles behind it, on
+     * two pins nothing on the Nucleo uses: PF12 and PF13, Arduino D8
+     * and D7. Nothing is wired to them, so the consoles work on every
+     * route; a route other than bmc only has them report that they do
+     * not reach the BMC. It shows the mux in the shell, Redfish,
+     * wallabmctl and the web terminal. Both lines low, as the driver
+     * leaves them at boot, is bmc.
+     */
+    host_uart_mux: host-uart-mux-controller {
+        compatible = "gpio-mux";
+        #mux-control-cells = <0>;
+        #mux-state-cells = <1>;
+        mux-gpios = <&gpiof 12 GPIO_ACTIVE_HIGH>, <&gpiof 13 GPIO_ACTIVE_HIGH>;
+    };
+
+    host_uart: host-uart-mux {
+        compatible = "wallabmc,mux";
+        label = "Uart";
+        mux-states = <&host_uart_mux 0>, <&host_uart_mux 1>, <&host_uart_mux 2>;
+        mux-state-names = "bmc", "usb", "header";
+        default-route = "bmc";
+    };
+};
+
+&console_host {
+    mux = <&host_uart>;
+    mux-route = "bmc";
 };
 
 &usart2 {
