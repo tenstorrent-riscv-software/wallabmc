@@ -34,14 +34,22 @@ class HttpError(Exception):
     pass
 
 
+def bmc_url(arg):
+    """The BMC argument split into its parts, or a ValueError saying what is wrong with it."""
+    try:
+        u = urlsplit(arg)
+        if u.scheme not in ("http", "https") or not u.hostname or u.port == 0:
+            raise ValueError
+    except ValueError:  # brackets that do not match, a port that is no number
+        raise ValueError(f"bad URL {arg!r}, want http[s]://host[:port]") from None
+    return u
+
+
 class Bmc:
     def __init__(self, url, password, insecure=False, cafile=None, timeout=60):
-        u = urlsplit(url)
-        if u.scheme not in ("http", "https") or not u.hostname:
-            raise ValueError(f"bad URL {url!r}, want http[s]://host[:port]")
-        self.tls = u.scheme == "https"
-        self.host = u.hostname
-        self.port = u.port or (443 if self.tls else 80)
+        self.tls = url.scheme == "https"
+        self.host = url.hostname
+        self.port = url.port or (443 if self.tls else 80)
         self.auth = "Basic " + base64.b64encode(f"admin:{password}".encode()).decode()
         self.timeout = timeout
         self.ctx = None
@@ -180,6 +188,10 @@ def main():
 
     if not 1 <= args.chunk <= TLS_MAX_RECORD:
         p.error(f"--chunk must be between 1 and {TLS_MAX_RECORD}")
+    try:
+        url = bmc_url(args.url)
+    except ValueError as e:
+        p.error(str(e))
 
     with open(args.image, "rb") as f:
         image = f.read()
@@ -190,7 +202,7 @@ def main():
 
     if args.password is None:
         args.password = getpass.getpass("BMC password: ")
-    bmc = Bmc(args.url, args.password, args.insecure, args.cafile, args.timeout)
+    bmc = Bmc(url, args.password, args.insecure, args.cafile, args.timeout)
 
     try:
         uri = args.uri
