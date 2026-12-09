@@ -221,17 +221,18 @@ Implemented in WallaBMC
      - Ascalon JTAG bit-bang, TCP port 7777, the default chain (see JTAG)
    * - PA11 / PA12
      - SYS_JTAG1_SEL0 / SEL1
-     - ``sys_jtag1_sel*`` + gpio-hogs, ``select`` of ``jtag_ascalon``
-     - Ascalon JTAG mux select: hogged to 00 (FT4232 U73), 01 (MCU) while
-       a client is connected
+     - ``ascalon_jtag`` mux + gpio-hogs
+     - Ascalon JTAG mux select, the ``JtagAscalon`` mux: hogged to 00
+       (FT4232 U73) through MCUboot, then on its route, ``usb`` by
+       default, and on ``bmc`` (01) while a client is connected
    * - PF12/PF11/PF13/PF14/PF15
      - STM32_JTAG0_TCK/TMS/TDI/TDO/TRST
      - ``jtag_rcpu``
      - RCPU JTAG bit-bang, TCP port 7778
    * - PA5 / PA6
      - SYS_JTAG0_SEL0 / SEL1
-     - ``sys_jtag0_sel*`` + gpio-hogs, ``select`` of ``jtag_rcpu``
-     - RCPU JTAG mux select, same scheme
+     - ``rcpu_jtag`` mux + gpio-hogs
+     - RCPU JTAG mux select, the ``JtagRcpu`` mux, same scheme
    * - PA1,PA2,PA7,PB0,PB1,PB11-PB13,PC1-PC5,PE2
      - ETH_MII_* / ETH_MDC / ETH_MII_MDIO
      - ``mac``, ``mdio``
@@ -709,14 +710,19 @@ TCP port each, counted from 7777 in the order of the
 The Ascalon CPU is the default chain and keeps the port the daemon has
 always used. The selects have 4.7K pull-ups to P3V3 and no switch (the
 499R R626/R627 and R636/R637 are not fitted), so gpio-hogs hold all
-four low from MCUboot onward and the daemons park them there between
-sessions (``select-idle`` in the overlay): the USB path through U73
-works whenever no BMC JTAG session is open, and unlike 11 that leaves
-the SoC's JTAG inputs defined, since at 11 the mux outputs float into
-the level shifters U64/U77. Each daemon leaves its
+four low through MCUboot, which runs no mux driver. From then on
+WallaBMC routes each chain's selects as a mux, ``JtagAscalon`` and
+``JtagRcpu``, ``wallabmc,mux`` nodes with the routes ``usb`` (00),
+``bmc`` (01) and ``header`` (10), on ``usb`` by default: the USB path
+through U73 works whenever no BMC JTAG session is open, and unlike 11
+that leaves the SoC's JTAG inputs defined, since at 11 the mux outputs
+float into the level shifters U64/U77. ``mux JtagAscalon header`` on
+the BMC shell, or a Redfish PATCH of the mux, gives the chain to J73
+between sessions instead, kept across reboots. Each daemon leaves its
 TCK/TMS/TDI/TDO/TRST pins as inputs until a client connects; it then
-drives TCK and TDI low and TMS high, releases TRST, drives the selects
-to 01, and undoes both when the client goes away. The ``remote_bitbang``
+holds the mux on ``bmc``, drives TCK and TDI low and TMS high and
+releases TRST, and undoes both when the client goes away, the mux
+returning to its route. The ``remote_bitbang``
 reset commands drive TRST; SRST is not wired to the daemon, the host
 reset belongs to the sequencer (see SoC reset). The bridge has no TRST
 on the Ascalon chain (U80 1B1 carries only pull-up R694), so the USB

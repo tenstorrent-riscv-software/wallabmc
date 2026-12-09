@@ -186,17 +186,18 @@ Implemented in WallaBMC
      - Ascalon JTAG bit-bang, TCP port 7777, the default chain (see JTAG)
    * - PA11 / PA12
      - SYS_JTAG1_SEL0 / SEL1
-     - ``sys_jtag1_sel*``, ``select`` of ``jtag_ascalon``
-     - Ascalon JTAG mux select: 01 (MCU) while a client is connected,
-       input otherwise so SW3 decides
+     - ``ascalon_jtag`` mux
+     - Ascalon JTAG mux select, the ``JtagAscalon`` mux: on its route,
+       ``usb`` (00) by default, and on ``bmc`` (01) while a client is
+       connected; SW3 counts only through MCUboot
    * - PF12/PF11/PF13/PF14/PF15
      - STM32_JTAG0_TCK/TMS/TDI/TDO/TRST
      - ``jtag_rcpu``
      - RCPU JTAG bit-bang, TCP port 7778
    * - PA5 / PA6
      - SYS_JTAG0_SEL0 / SEL1
-     - ``sys_jtag0_sel*``, ``select`` of ``jtag_rcpu``
-     - RCPU JTAG mux select, same scheme
+     - ``rcpu_jtag`` mux
+     - RCPU JTAG mux select, the ``JtagRcpu`` mux, same scheme with SW2
    * - PA1,PA2,PA7,PB0,PB1,PB11-PB13,PC1-PC5,PE2
      - ETH_MII_* / ETH_MDC / ETH_MII_MDIO
      - ``mac``, ``mdio``
@@ -639,11 +640,17 @@ TCP port each, counted from 7777 in the order of the
      - ``boards/tenstorrent/common/openocd/rcpu-bmc.cfg``
 
 The Ascalon CPU is the default chain and keeps the port the daemon has
-always used. Each daemon leaves its TCK/TMS/TDI/TDO/TRST pins and its
-select lines as inputs until a client connects, so SW2/SW3 choose the
-source between sessions; it then drives TCK and TDI low and TMS high,
-releases TRST, drives the selects to 01, and undoes both when the
-client goes away. The ``remote_bitbang`` reset commands drive TRST;
+always used. WallaBMC routes each chain's selects as a mux,
+``JtagAscalon`` and ``JtagRcpu``, ``wallabmc,mux`` nodes with the
+routes ``usb`` (00), ``bmc`` (01) and ``header`` (10), on ``usb`` by
+default, so the USB path through U73 works between sessions whatever
+SW2/SW3 say; ``mux JtagAscalon header`` on the BMC shell, or a Redfish
+PATCH of the mux, gives the chain to J73 instead, kept across reboots.
+Each daemon leaves its TCK/TMS/TDI/TDO/TRST pins as inputs until a
+client connects; it then holds the mux on ``bmc``, drives TCK and TDI
+low and TMS high and releases TRST, and undoes both when the client
+goes away, the mux returning to its route. The ``remote_bitbang``
+reset commands drive TRST;
 SRST is not wired to the daemon, the host reset belongs to the
 sequencer (see SoC reset). The bridge has no TRST on the Ascalon chain
 (U80 1B1 carries only pull-up R694), so the USB path cannot assert it;
@@ -653,12 +660,12 @@ the BMC (01) and header J73 (10) can.
 Each switch section grounds its select line through 499R (R626/R627 for
 JTAG0, R636/R637 for JTAG1) against a 4.7K pull-up (R607/R608,
 R634/R635), so the MCU overrides either position with at most 6.6 mA
-per line while a client is connected. Leave the switches all ON
-unless a probe sits on J40/J73 (section 1 ON, section 2 OFF): with
+per line, which it does whenever WallaBMC runs; the switches decide
+only through MCUboot, which drives nothing. Leave them all ON: with
 both sections OFF the selects read 11, the mux outputs float into the
-level shifters U64/U77 and the SoC's JTAG inputs are
-undefined, whereas 00 parks the chain on the FT4232, whose pull-ups
-hold every line high.
+level shifters U64/U77 and the SoC's JTAG inputs are undefined,
+whereas 00 parks the chain on the FT4232, whose pull-ups hold every
+line high.
 
 Boot mode
 =========
@@ -838,7 +845,9 @@ Jumpers and switches
      - JTAG0 / JTAG1 / UART mux selects
      - One section per SEL line; ON grounds it (0), OFF pulls it up (1).
        Both ON = FT4232, 1 OFF / 2 ON = MCU, 1 ON / 2 OFF = header, both
-       OFF = no source; the MCU overrides either when it drives a line
+       OFF = no source; WallaBMC drives every line once it runs, as its
+       ``JtagRcpu``, ``JtagAscalon`` and ``Uart`` muxes, so the switches
+       count only through MCUboot
    * - B1
      - 12 V eFuse disable
      - board power cycle

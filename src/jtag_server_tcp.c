@@ -57,6 +57,11 @@ static void jtag_handle_listen(int i, short revents)
 		close(client_fd);
 		return;
 	}
+	if (!jtag_mux_claim(jtag)) {
+		close(client_fd);
+		jtag_port_release(jtag);
+		return;
+	}
 
 	int opt = 1;
 	if (setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
@@ -74,7 +79,6 @@ static void jtag_handle_listen(int i, short revents)
 	LOG_INF("%s: client connected", jtag->name);
 
 	jtag_pins_enable(jtag);
-	jtag_select(jtag, jtag->select_mcu);
 	jtag->client_fd = client_fd;
 	poll_fds_client[i].fd = client_fd;
 }
@@ -108,8 +112,8 @@ static void jtag_handle_client(int i, short revents)
 	if (revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
 		LOG_INF("zsock_poll() JTAG %d client error revents=%x, closing", i, revents);
 disconnect:
-		jtag_select(jtag, jtag->select_idle);
 		jtag_pins_disable(jtag);
+		jtag_mux_release(jtag);
 		close(jtag->client_fd);
 		jtag->client_fd = -1;
 		poll_fds_client[i].fd = -1;

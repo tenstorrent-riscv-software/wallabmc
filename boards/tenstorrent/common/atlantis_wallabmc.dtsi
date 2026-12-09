@@ -16,9 +16,8 @@
 	 * and up in the order of the nodes. The Ascalon CPU (SoC port
 	 * JTAG1) is the default: it comes first and so takes the port
 	 * OpenOCD users already know, and the RCPU (JTAG0) follows on
-	 * 7778. Each daemon drives its mux selects to 01 (MCU) only while
-	 * a client is connected; between sessions the SLT leaves them to
-	 * SW2/SW3 and the EVB overlay parks them at 00 (FT4232 U73).
+	 * 7778. Each chain is behind one of the JTAG muxes below, which
+	 * its daemon holds on bmc only while a client is connected.
 	 */
 	jtag_ascalon: jtag-ascalon {
 		compatible = "wallabmc,jtag-gpio";
@@ -28,8 +27,8 @@
 		tdi-gpios = <&gpiog 11 GPIO_ACTIVE_HIGH>;
 		tdo-gpios = <&gpiog 12 GPIO_PULL_UP>;
 		trst-gpios = <&gpiog 13 GPIO_ACTIVE_LOW>;
-		select = <&sys_jtag1_sel0 &sys_jtag1_sel1>;
-		select-mcu = <1>;
+		mux = <&ascalon_jtag>;
+		mux-route = "bmc";
 	};
 
 	jtag_rcpu: jtag-rcpu {
@@ -40,8 +39,49 @@
 		tdi-gpios = <&gpiof 13 GPIO_ACTIVE_HIGH>;
 		tdo-gpios = <&gpiof 14 GPIO_PULL_UP>;
 		trst-gpios = <&gpiof 15 GPIO_ACTIVE_LOW>;
-		select = <&sys_jtag0_sel0 &sys_jtag0_sel1>;
-		select-mcu = <1>;
+		mux = <&rcpu_jtag>;
+		mux-route = "bmc";
+	};
+
+	/*
+	 * SoC JTAG1 (Ascalon) and JTAG0 (RCPU) through SN74CB3Q3253 muxes
+	 * with the UART muxes' select encoding, SYS_JTAG1_SEL1:SEL0
+	 * (PA12:PA11) and SYS_JTAG0_SEL1:SEL0 (PA6:PA5): 00 the FT4232 U73,
+	 * 01 the MCU, 10 the headers J73 and J40, 11 nothing, which floats
+	 * the SoC's JTAG inputs and so is no route. Both lines active high,
+	 * so the inactive state is usb, the default: the USB path works
+	 * whenever no BMC JTAG session holds the mux on bmc. The SLT's DIP
+	 * switches SW3 and SW2 on the selects count only through MCUboot;
+	 * the EVB, which has none, hogs the lines to 00 for it.
+	 */
+	ascalon_jtag_mux: ascalon-jtag-mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		#mux-state-cells = <1>;
+		mux-gpios = <&gpioa 11 GPIO_ACTIVE_HIGH>, <&gpioa 12 GPIO_ACTIVE_HIGH>;
+	};
+
+	ascalon_jtag: ascalon-jtag-mux {
+		compatible = "wallabmc,mux";
+		label = "JtagAscalon";
+		mux-states = <&ascalon_jtag_mux 0>, <&ascalon_jtag_mux 1>, <&ascalon_jtag_mux 2>;
+		mux-state-names = "usb", "bmc", "header";
+		default-route = "usb";
+	};
+
+	rcpu_jtag_mux: rcpu-jtag-mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		#mux-state-cells = <1>;
+		mux-gpios = <&gpioa 5 GPIO_ACTIVE_HIGH>, <&gpioa 6 GPIO_ACTIVE_HIGH>;
+	};
+
+	rcpu_jtag: rcpu-jtag-mux {
+		compatible = "wallabmc,mux";
+		label = "JtagRcpu";
+		mux-states = <&rcpu_jtag_mux 0>, <&rcpu_jtag_mux 1>, <&rcpu_jtag_mux 2>;
+		mux-state-names = "usb", "bmc", "header";
+		default-route = "usb";
 	};
 
 	/*

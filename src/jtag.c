@@ -5,8 +5,8 @@
  * OpenOCD remote_bitbang servers, one per wallabmc,jtag-gpio node. Each
  * chain has its own thread and TCP port: JTAG_PORT for the first node in
  * the devicetree, the next port for the next node. Its pins float until
- * a client connects, and the board mux, when the node has one, points
- * the chain at the MCU only for the length of the connection.
+ * a client connects, and the board mux, when the node names one, is held
+ * on its route to the MCU only for the length of the connection.
  */
 #include <zephyr/kernel.h>
 
@@ -23,13 +23,12 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 #include "jtag.h"
 #include "jtag_server_tcp.h"
 #include "jtag_server_ws.h"
+#include "muxes.h"
 
 #define NODE_NAME(node) DT_PROP(node, label)
-#define JTAG_SELECT(node, prop, idx)						\
-	GPIO_DT_SPEC_GET(DT_PHANDLE_BY_IDX(node, prop, idx), gpios),
-#define JTAG_SELECTS(node)							\
-	COND_CODE_1(DT_NODE_HAS_PROP(node, select),				\
-		    (DT_FOREACH_PROP_ELEM(node, select, JTAG_SELECT)), ())
+#define JTAG_MUX_LABEL(node)							\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux),				\
+		    (DT_PROP(DT_PHANDLE(node, mux), label)), (NULL))
 
 /* wallabmc,jtag-gpio nodes; jtag_init() gives each its port */
 #define JTAG_DEFINE(node)							\
@@ -40,18 +39,19 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 		.tdi = GPIO_DT_SPEC_GET(node, tdi_gpios),			\
 		.tdo = GPIO_DT_SPEC_GET(node, tdo_gpios),			\
 		.trst = GPIO_DT_SPEC_GET_OR(node, trst_gpios, { 0 }),		\
-		.select = { JTAG_SELECTS(node) },				\
-		.nselect = DT_PROP_LEN_OR(node, select, 0),			\
-		.select_mcu = DT_PROP_OR(node, select_mcu, 0),			\
-		.select_idle = DT_PROP_OR(node, select_idle, -1),		\
+		.mux_label = JTAG_MUX_LABEL(node),				\
+		.mux_route = DT_PROP_OR(node, mux_route, NULL),			\
 	},
 
 #define JTAG_CHECK(node)							\
-	BUILD_ASSERT(DT_PROP_LEN_OR(node, select, 0) <= JTAG_MAX_SELECT,	\
-		     "too many select lines");					\
-	BUILD_ASSERT(!DT_NODE_HAS_PROP(node, select) ||				\
-		     DT_NODE_HAS_PROP(node, select_mcu),			\
-		     "select needs select-mcu");
+	BUILD_ASSERT(DT_NODE_HAS_PROP(node, mux) ==				\
+		     DT_NODE_HAS_PROP(node, mux_route),				\
+		     DT_NODE_PATH(node) ": mux and mux-route go together");	\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux),				\
+		    (BUILD_ASSERT(DT_NODE_HAS_COMPAT(DT_PHANDLE(node, mux),	\
+						     wallabmc_mux),		\
+				  DT_NODE_PATH(node) ": mux is not a wallabmc,mux");), \
+		    ())
 
 DT_FOREACH_STATUS_OKAY(wallabmc_jtag_gpio, JTAG_CHECK)
 
@@ -105,20 +105,30 @@ void jtag_port_release(struct jtag *jtag)
 }
 
 /*
- * Point the mux at the MCU (value = select_mcu) or back to its idle
- * source; a negative value leaves the lines as inputs.
+ * Hold the board mux on its route to the MCU for a client, the chain's
+ * name as the owner: false when it could not be, another holder say.
  */
-void jtag_select(struct jtag *jtag, int value)
+bool jtag_mux_claim(struct jtag *jtag)
 {
-	for (int i = 0; i < jtag->nselect; i++) {
-		gpio_flags_t flags = GPIO_INPUT;
+	int rc;
 
-		if (value >= 0) {
-			flags = (value >> i) & 1 ? GPIO_OUTPUT_ACTIVE :
-						   GPIO_OUTPUT_INACTIVE;
-		}
-		gpio_pin_configure_dt(&jtag->select[i], flags);
+	if (!jtag->mux)
+		return true;
+	rc = mux_claim(jtag->mux, jtag->mux_route, jtag->name);
+	if (rc) {
+		LOG_ERR("%s: mux %s could not be held: %d", jtag->name,
+			jtag->mux_label, rc);
+		return false;
 	}
+
+	return true;
+}
+
+/* Let the mux go back to the route chosen for it */
+void jtag_mux_release(struct jtag *jtag)
+{
+	if (jtag->mux)
+		mux_release(jtag->mux, jtag->name);
 }
 
 /* Make the JTAG pins high impedance */
@@ -157,10 +167,6 @@ static bool jtag_pins_ready(struct jtag *jtag)
 		     device_is_ready(jtag->tdi.port) &&
 		     device_is_ready(jtag->tdo.port) &&
 		     (jtag->trst.port == NULL || device_is_ready(jtag->trst.port));
-
-	for (int i = 0; i < jtag->nselect; i++) {
-		ready = ready && device_is_ready(jtag->select[i].port);
-	}
 
 	return ready;
 }
@@ -327,9 +333,23 @@ int jtag_init(void)
 			continue;
 		}
 
-		/* Pins float and the mux idles until someone connects */
+		/* The mux is the mux subsystem's, which routed it before this */
+		if (jtag->mux_label) {
+			if (!IS_ENABLED(CONFIG_APP_MUXES)) {
+				LOG_WRN("%s: behind mux %s, and APP_MUXES is not built: chain not served",
+					jtag->name, jtag->mux_label);
+				continue;
+			}
+			jtag->mux = mux_find(jtag->mux_label);
+			if (!jtag->mux || !mux_has_route(jtag->mux, jtag->mux_route)) {
+				LOG_ERR("%s: no mux %s with route %s, chain not served",
+					jtag->name, jtag->mux_label, jtag->mux_route);
+				continue;
+			}
+		}
+
+		/* Pins float until someone connects */
 		jtag_pins_disable(jtag);
-		jtag_select(jtag, jtag->select_idle);
 
 		jtag->enabled = true;
 		jtags_enabled[nr_jtag_enabled] = jtag;

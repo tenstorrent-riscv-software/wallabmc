@@ -260,9 +260,13 @@ the node's ``label`` in lower case, which takes the admin password like the
 consoles; ``CONFIG_JTAG_SERVER_TCP`` and ``CONFIG_JTAG_SERVER_WS`` build each
 in, as ``CONFIG_CONSOLE_BRIDGE`` and ``CONFIG_APP_WEB_TERMINAL_HOST_SERIAL`` do
 for the consoles, the raw TCP port off by default where the websocket is
-built. Redfish lists the chains in the manager's NetworkProtocol under
-``Oem.WallaBMC.JTAG``, each with its name, whether it is served, the path of
-its websocket and, with ``CONFIG_JTAG_SERVER_TCP``, its port:
+built. A chain behind a board mux, as both of the Atlantis boards' are,
+has the mux held on its route to the BMC for the length of a session, the
+chain's name as the mux's ``Owner`` (see Board muxes), and on the route
+chosen for it between sessions. Redfish lists the chains in the manager's
+NetworkProtocol under ``Oem.WallaBMC.JTAG``, each with its name, whether
+it is served, the path of its websocket and, with ``CONFIG_JTAG_SERVER_TCP``,
+its port:
 
 ```
 $ curl -sk -u admin:$PW https://wallabmc.local.net/redfish/v1/Managers/bmc/NetworkProtocol | jq .Oem.WallaBMC.JTAG
@@ -319,14 +323,16 @@ serves no HTTPS is given as ``http://<addr>``.
 Each ``wallabmc,mux`` devicetree node is a signal mux on the board that
 the BMC routes: the Atlantis boards have "Uart", which routes both SoC
 UARTs between the BMC (``bmc``), the FT4232 USB bridge (``usb``) and
-the headers (``header``); "BootFlash", which gives the boot flash to
-the SoC (``soc``) or the BMC (``bmc``) or isolates it (``off``); the
-mux on SD slot S2 is the card writer's, not one of these. The P550 has
-"Uart", ``bmc`` or ``usb``. Each mux
-takes its saved route at boot, or its devicetree default, and keeps a
-change across reboots; ``config clear_and_reboot`` restores the defaults. On the
-BMC shell, ``mux`` lists the muxes, ``mux Uart`` shows one and
-``mux Uart usb`` routes it. Redfish lists them under
+the headers (``header``); "JtagAscalon" and "JtagRcpu", which route
+each JTAG chain the same way, ``usb`` by default; "BootFlash", which
+gives the boot flash to the SoC (``soc``) or the BMC (``bmc``) or
+isolates it (``off``); the mux on SD slot S2 is the card writer's, not
+one of these. The P550 has "Uart", ``bmc`` or ``usb``. Each mux takes
+its saved route at boot, or its devicetree default, and keeps a change
+across reboots;
+``config clear_and_reboot`` restores the defaults. On the BMC shell,
+``mux`` lists the muxes, ``mux Uart`` shows one and ``mux Uart usb``
+routes it. Redfish lists them under
 ``/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes``, linked from the
 manager's ``Oem.WallaBMC.Muxes``, each with its ``Routes``, ``Route``
 and ``DefaultRoute``, and a PATCH of ``Route`` moves it:

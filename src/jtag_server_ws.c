@@ -64,8 +64,8 @@ static void ws_end_client_connection(struct jtag_websocket *ws)
 {
 	LOG_INF("%s jtag: closing websocket #%d", ws->jtag->name, ws->fds[0].fd);
 
-	jtag_select(ws->jtag, ws->jtag->select_idle);
 	jtag_pins_disable(ws->jtag);
+	jtag_mux_release(ws->jtag);
 
 	ws_keepalive_stop(&ws->keepalive);
 	(void)net_socket_service_unregister(ws->svc);
@@ -219,6 +219,10 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 		LOG_ERR("%s jtag: jtag port already in use", jtag->name);
 		return -EBUSY;
 	}
+	if (!jtag_mux_claim(jtag)) {
+		jtag_port_release(jtag);
+		return -EBUSY;
+	}
 
 	ctx->fds[0].fd = ws_socket;
 	ctx->fds[0].events = ZSOCK_POLLIN;
@@ -226,7 +230,6 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 	ctx->fds[1].events = ZSOCK_POLLIN;
 
 	jtag_pins_enable(jtag);
-	jtag_select(jtag, jtag->select_mcu);
 
 	/* Before the service can run the callback, which checks it */
 	ws_keepalive_start(&ctx->keepalive);
@@ -235,8 +238,8 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 					  ARRAY_SIZE(ctx->fds), ctx);
 	if (ret < 0) {
 		ws_keepalive_stop(&ctx->keepalive);
-		jtag_select(jtag, jtag->select_idle);
 		jtag_pins_disable(jtag);
+		jtag_mux_release(jtag);
 		jtag_port_release(jtag);
 		LOG_ERR("Failed to register socket service, %d", ret);
 		goto error;

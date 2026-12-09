@@ -9,8 +9,9 @@ description: |
   command and Redfish change the route. Each route is a mux-states
   entry, named by mux-state-names; the states of one node can be on
   the same controller or on several. A BMC subsystem that needs a
-  route for a while holds the mux on it, after which the mux goes back
-  to the route chosen.
+  route for a while, the JTAG daemon for a session, names the mux and
+  the route from its own node and holds the mux on it, after which
+  the mux goes back to the route chosen.
 
   The controller drives its lines to their inactive level when its
   driver starts, before the routes are applied, and MCUboot does not

@@ -12,11 +12,11 @@
  * reordered, one for a mux the board no longer has is dropped, and a mux
  * left alone follows a change of its default.
  *
- * A subsystem that needs a route for a while claims the mux: the lines
- * go to its route and the mux is its, named as the owner, until it
- * releases them, when the lines return to the route chosen. A claim is
- * never saved, and the shell and Redfish refuse to move a held mux
- * rather than queue the change.
+ * A subsystem that needs a route for a while, the JTAG daemon for the
+ * length of a session, claims the mux: the lines go to its route and the
+ * mux is its, named as the owner, until it releases them, when the lines
+ * return to the route chosen. A claim is never saved, and the shell and
+ * Redfish refuse to move a held mux rather than queue the change.
  */
 
 #include <zephyr/kernel.h>

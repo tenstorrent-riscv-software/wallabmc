@@ -5,8 +5,10 @@ description: |
   A JTAG chain the BMC bit-bangs on GPIOs for OpenOCD's remote_bitbang
   driver. src/jtag.c runs one TCP server per node: on port 7777 for the
   first node in the devicetree, 7778 for the next and so on. The pins
-  float until a client connects, and a board mux (select) is pointed at
-  the MCU only for the length of the connection.
+  float until a client connects, and the board mux the chain is behind
+  (mux, a wallabmc,mux node) is held on its route to the MCU (mux-route)
+  only for the length of the connection; between sessions it is on the
+  route chosen for it, by the mux shell command or Redfish.
 
   Example:
 
@@ -18,9 +20,8 @@ description: |
         tdi-gpios = <&gpiog 11 GPIO_ACTIVE_HIGH>;
         tdo-gpios = <&gpiog 12 GPIO_PULL_UP>;
         trst-gpios = <&gpiog 13 GPIO_ACTIVE_LOW>;
-        select = <&sys_jtag1_sel0 &sys_jtag1_sel1>;
-        select-mcu = <1>;
-        select-idle = <0>;
+        mux = <&ascalon_jtag>;
+        mux-route = "bmc";
     };
 
 compatible: "wallabmc,jtag-gpio"
@@ -61,23 +62,16 @@ properties:
       commands; without it they are ignored. SRST is never driven by the
       daemon: the host reset belongs to the power sequencer.
 
-  select:
-    type: phandles
+  mux:
+    type: phandle
     description: |
-      Nodes with a gpios property for the mux select lines, bit 0 first,
-      that route the chain between the MCU and other sources. Driven to
-      select-mcu while a client is connected and to select-idle, or left
-      as inputs, otherwise.
+      The wallabmc,mux node of the board mux the chain is behind, when
+      there is one. Held on mux-route while a client is connected, with
+      the chain's label as the owner, and left to the route chosen for
+      it otherwise. Needs mux-route.
 
-  select-mcu:
-    type: int
+  mux-route:
+    type: string
     description: |
-      Value written to the select lines while a client is connected:
-      bit i sets line i active. Required with select.
-
-  select-idle:
-    type: int
-    description: |
-      Value written to the select lines while no client is connected.
-      Without it the lines are left as inputs so the board's pull
-      resistors or switches decide.
+      The route of mux that reaches the MCU, one of its mux-state-names.
+      Needs mux.

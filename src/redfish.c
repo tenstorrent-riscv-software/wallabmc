@@ -1626,7 +1626,8 @@ DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, SERIAL_INTERFACE_DEFINE)
  * manager's Oem.WallaBMC. A member tells the routes a mux has, the one
  * chosen for it and its default; a PATCH of Route moves it, and the route
  * is kept across reboots. While a subsystem holds the mux on a route of
- * its own, ActiveRoute and Owner tell so, and the PATCH is refused.
+ * its own, a JTAG session say, ActiveRoute and Owner tell so, and the
+ * PATCH is refused.
  */
 #ifdef CONFIG_APP_MUXES
 #define MUX_URL(node)		MUXES_URL "/" DT_PROP(node, label)
