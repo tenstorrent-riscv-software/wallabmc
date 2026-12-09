@@ -356,10 +356,27 @@ whether the mux is on it, and the web UI's terminal notes it when
 opened.
 
 A subsystem that needs a route for a while holds the mux on it: the
-member's ``ActiveRoute``, the route the lines are on, then differs from
-``Route``, the choice the mux goes back to, ``Owner`` names the holder
-for as long as it holds, and the PATCH is refused with 409 until it
-lets go. The shell's listing says the same. See [the bindings](dts/bindings/).
+member then shows ``ActiveRoute``, the route the lines are on, and
+``Owner``, the holder's name, ``Route`` stays the choice the mux goes
+back to, and the PATCH is refused with 409 until the holder lets go.
+The shell's listing says the same. See [the bindings](dts/bindings/).
+
+### Board validation
+
+``scripts/bringup/board-test.py`` checks a board's MCU pins and buses through the
+BMC shell, over the network or the console UART: the inputs' idle levels, each mux's select lines on every
+route, the DIP switches, the spare pins at their test points, the I2C
+buses and what answers on them, the boot flash or the Nucleo variant's
+NOR identified, written and, on request, erased and rewritten whole, the
+NOR at rising SPI clocks, the TMP117's alert
+made and seen, the JTAG chains and
+host console UARTs looped at the socket and the UARTs wired to each
+other, the muxes' USB and header routes looped from the bench PC, the
+host power sequence with
+the PMICs' view of it, the MCU's die temperature and its reset button. It
+needs the BMC built with the ``board-test`` snippet, which adds Zephyr's
+``gpio``, ``i2c``, ``spi``, ``flash`` and ``kernel`` shells. See
+[Board validation](docs/board-test.md).
 
 ### HTTPS certificates
 

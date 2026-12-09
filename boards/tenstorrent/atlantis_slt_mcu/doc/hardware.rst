@@ -960,6 +960,9 @@ Bring-up checklist
    powering off`` names the first rail whose power good did not rise
    (``<PG> not good``) or was already high (``<PG> still good``). The
    per-step ``<ENABLE> on`` lines are at debug level.
+   ``scripts/bringup/board-test.py --only power`` on the board-test build
+   does this, reads the pins and the PMICs at each stage and asks for
+   TJ_MAX to be driven at the SoC side (``docs/board-test.md``).
 #. Watch both consoles through a ``power on``: the boot ROM and HILT
    banners on the RCPU console (TCP port 23, ``nc <bmc> 23``, or the web
    terminal) at 9600 baud, then the OpenSBI/Linux banner on the host
