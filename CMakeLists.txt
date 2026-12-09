@@ -123,6 +123,10 @@ target_sources_ifdef(CONFIG_APP_SD app PRIVATE
 	src/sd.c
 )
 
+target_sources_ifdef(CONFIG_APP_SD_HTTP app PRIVATE
+	src/sd_http.c
+)
+
 target_sources_ifdef(CONFIG_APP_CONSOLE_LOGGER app PRIVATE
 	src/console_logger.c
 )

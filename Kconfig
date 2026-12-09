@@ -241,6 +241,7 @@ config APP_HTTP_BULK_UPLOAD
 # requests the BMC gets fit in 4 KiB, Redfish and curl with auth headers
 # need more than 1500 bytes, and a firmware upload is sent in records or
 # requests that fit, see the UpdateService upload handler.
+# An SD card image is sent the same way, see APP_SD_HTTP.
 config MBEDTLS_SSL_IN_CONTENT_LEN
 	int
 	depends on APP_CRYPTO
@@ -728,8 +729,25 @@ config APP_SD
 
 	  The sd shell command probes the card.
 	  It also shows the writer's state.
+	  An image comes over HTTP, see APP_SD_HTTP.
 
 if APP_SD
+
+config APP_SD_HTTP
+	bool "Take SD card images as HTTP uploads"
+	depends on APP_HTTP || APP_HTTPS
+	default y
+	select APP_HTTP_BULK_UPLOAD
+	select JSON_LIBRARY
+	select NET_CONTEXT_RCVBUF
+	help
+	  POST /sd/write takes an image, in one request or in pieces with
+	  a Content-Range as the firmware upload does, and GET /sd shows
+	  the writer's state. Both need the admin login.
+
+	  Over HTTPS a client must send the image in TLS records that fit
+	  MBEDTLS_SSL_IN_CONTENT_LEN, as scripts/sd-write.py does, or in
+	  requests that fit.
 
 config APP_SD_CHUNK_SIZE
 	int "Bytes per card write"
