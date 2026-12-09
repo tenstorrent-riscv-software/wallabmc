@@ -4,17 +4,20 @@
 """
 Upload a firmware image to a WallaBMC with a Redfish HTTP push update.
 
-    fw-upload.py -k https://10.0.0.1 build/wallabmc/zephyr/zephyr.signed.bin
+    fw-upload.py -k 10.0.0.1 build/wallabmc/zephyr/zephyr.signed.bin
 
-The image is POSTed over HTTP/1.1 to the UpdateService's HttpPushUri, written
-to the socket in pieces of --chunk bytes. Over TLS each piece becomes one TLS
-record, so --chunk bounds the record size the BMC has to buffer, which is
-what MBEDTLS_SSL_IN_CONTENT_LEN sizes. Only the standard library is used.
+The BMC is reached over HTTPS; one that serves no HTTPS, such as the P550's,
+is given as http://address. The image is POSTed over HTTP/1.1 to the
+UpdateService's HttpPushUri, written to the socket in pieces of --chunk
+bytes. Over TLS each piece becomes one TLS record, so --chunk bounds the
+record size the BMC has to buffer, which is what MBEDTLS_SSL_IN_CONTENT_LEN
+sizes. Only the standard library is used.
 """
 import argparse
 import base64
 import getpass
 import json
+import os
 import socket
 import ssl
 import struct
@@ -33,14 +36,24 @@ class HttpError(Exception):
     pass
 
 
+def bmc_url(arg):
+    """The BMC argument split into its parts, or a ValueError saying what is wrong with it."""
+    try:
+        u = urlsplit(arg if "://" in arg else f"https://{arg}")
+        if u.scheme not in ("http", "https") or not u.hostname or u.port == 0:
+            raise ValueError
+    except ValueError:  # brackets that do not match, a port that is no number
+        raise ValueError(f"bad BMC {arg!r}, want address, https://address or http://address") from None
+    if u.path.strip("/") or u.query or u.fragment:
+        raise ValueError(f"{arg!r}: the BMC takes no path; an upload path goes in --uri")
+    return u
+
+
 class Bmc:
     def __init__(self, url, password, insecure=False, cafile=None, timeout=60):
-        u = urlsplit(url)
-        if u.scheme not in ("http", "https") or not u.hostname:
-            raise ValueError(f"bad URL {url!r}, want http[s]://host[:port]")
-        self.tls = u.scheme == "https"
-        self.host = u.hostname
-        self.port = u.port or (443 if self.tls else 80)
+        self.tls = url.scheme == "https"
+        self.host = url.hostname
+        self.port = url.port or (443 if self.tls else 80)
         self.auth = "Basic " + base64.b64encode(f"admin:{password}".encode()).decode()
         self.timeout = timeout
         self.ctx = None
@@ -161,9 +174,10 @@ def check_image(data):
 
 def main():
     p = argparse.ArgumentParser(description="Upload a firmware image to a WallaBMC with a Redfish HTTP push update")
-    p.add_argument("url", help="BMC base URL, e.g. https://10.0.0.1")
+    p.add_argument("url", help="BMC address, or http://address for a BMC that serves no HTTPS")
     p.add_argument("image", help="firmware image, the build's zephyr.signed.bin")
-    p.add_argument("-p", "--password", help="BMC admin password (prompted for if not given)")
+    p.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
+                   help="BMC admin password (default $WALLABMC_PASSWORD, prompted for if neither)")
     p.add_argument("-k", "--insecure", action="store_true", help="do not verify the TLS certificate")
     p.add_argument("--cafile", help="CA certificate to verify the BMC against")
     p.add_argument("-c", "--chunk", type=int, default=4096, metavar="BYTES",
@@ -178,6 +192,10 @@ def main():
 
     if not 1 <= args.chunk <= TLS_MAX_RECORD:
         p.error(f"--chunk must be between 1 and {TLS_MAX_RECORD}")
+    try:
+        url = bmc_url(args.url)
+    except ValueError as e:
+        p.error(str(e))
 
     with open(args.image, "rb") as f:
         image = f.read()
@@ -188,7 +206,7 @@ def main():
 
     if args.password is None:
         args.password = getpass.getpass("BMC password: ")
-    bmc = Bmc(args.url, args.password, args.insecure, args.cafile, args.timeout)
+    bmc = Bmc(url, args.password, args.insecure, args.cafile, args.timeout)
 
     try:
         uri = args.uri

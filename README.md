@@ -179,8 +179,11 @@ BMC in TLS records of at most 4 KiB, which curl can't arrange, so use
 first, and can reboot the BMC afterwards (``--reboot``):
 
 ```
-scripts/fw-upload.py -k https://<addr> build/wallabmc/zephyr/zephyr.signed.bin
+scripts/fw-upload.py -k <addr> build/wallabmc/zephyr/zephyr.signed.bin
 ```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. A BMC that
+serves no HTTPS is given as ``http://<addr>``.
 
 Over plain HTTP, when the BMC serves it, curl works too:
 
@@ -261,6 +264,44 @@ $ curl -sk -u admin:$PW https://wallabmc.local.net/redfish/v1/Managers/bmc/Netwo
   }
 ]
 ```
+
+### Console input pacing
+
+The BMC passes input to the host only as fast as the UART sends it, and it
+answers a websocket ping only once it has sent the input that came before
+the ping. A client that sends a lot of input, such as a file piped to the
+console, can wait for the pong after each piece before sending the next,
+so that the input doesn't pile up ahead of the BMC and reaching the end of
+it means the BMC has it all. ``scripts/ws-pipe.py`` does this. It connects
+a console websocket to a terminal, a pipeline, a command or a socket:
+
+```
+scripts/ws-pipe.py -k wss://wallabmc.local.net/console/host
+cat commands.txt | scripts/ws-pipe.py -k wss://wallabmc.local.net/console/host
+```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. The BMC shell
+websocket doesn't answer pings, so input to it isn't paced.
+
+### wallabmctl
+
+``scripts/wallabmctl.py`` is a terminal UI for a BMC and its host. It shows
+the host's power state and the BMC's firmware over Redfish, offers the power
+actions, a BMC reboot and a firmware update, and brings the host consoles,
+the BMC shell and the JTAG chains from their websockets to local TCP ports,
+where a terminal, a YMODEM sender or OpenOCD can use them over the one
+secure connection to the BMC. It can also log a console to a file and serve
+a YMODEM receiver on the host with a file armed in advance.
+
+```
+export WALLABMC_PASSWORD=<password>
+scripts/wallabmctl.py -k wallabmc.local.net
+openocd -c 'set BMC 127.0.0.1' -f boards/tenstorrent/common/openocd/ascalon-bmc.cfg
+nc 127.0.0.1 5001
+```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for; a BMC that
+serves no HTTPS is given as ``http://<addr>``.
 
 ### HTTPS certificates
 
