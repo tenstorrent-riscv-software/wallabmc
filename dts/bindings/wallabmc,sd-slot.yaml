@@ -1,0 +1,106 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  An SD card slot the BMC can write an image to. src/sd.c takes the slot
+  for the length of a job: a write, a probe of the card, or a hold,
+  which powers the slot and leaves the card alone so that the board can
+  be measured. A job starts only while the host is off. It locks out
+  host power on, brings up the host rails the slot is powered from
+  (power-on-sequence) and points the board mux (select) at the MCU. At
+  its end the job gives the slot back.
+
+  The mux lines (enable, select) must be pins of the MCU, not of an I/O
+  expander: src/sd.c does not check that a line was driven. Give the
+  enable a gpio-hog at its active level and, with select-idle, each
+  select line a gpio-hog at its idle level: at boot the BMC takes the
+  lines over in that state and does not disconnect the mux first.
+  Select lines without select-idle stay inputs and need no hog.
+
+  The node has no effect on a board with a momentary power button
+  (CONFIG_APP_HOST_POWER_PULSE), because the BMC cannot keep that host
+  off. Only one node can be enabled. docs/sd-card.md describes the
+  writer.
+
+  Example:
+
+    sd_slot: sd-slot {
+        compatible = "wallabmc,sd-slot";
+        label = "S2";
+        disk = <&sdmmc1>;
+        enable = <&sdio_mux_en>;
+        select = <&sdio_mux_in1 &sdio_mux_in2>;
+        select-mcu = <3>;
+        select-idle = <0>;
+        card-detect = <&sdio1_det>;
+        power-on-sequence = <&p5v &vcore_0v8 &mpm54304>;
+    };
+
+compatible: "wallabmc,sd-slot"
+
+include: base.yaml
+
+properties:
+  label:
+    type: string
+    required: true
+    description: Name of the slot, such as "S2". Log lines and GET /sd use it.
+
+  disk:
+    type: phandle
+    required: true
+    description: |
+      Node whose driver registers the card as a disk, such as the SD
+      host controller. It must be enabled. The disk is found by the
+      node's disk-name, or "SD" if the node has none.
+
+  enable:
+    type: phandle
+    description: |
+      Node with a gpios property that connects the mux when active. It
+      is active except while the select lines change: they change one
+      at a time, and a connected mux would split the bus meanwhile. A
+      mux with more than one select line needs it.
+
+  select:
+    type: phandles
+    description: |
+      Nodes with a gpios property for the mux select lines that route
+      the slot between the host and the MCU, bit 0 first, four at most.
+      Driven to select-mcu during a job. The rest of the time they are
+      driven to select-idle, or left as inputs without it.
+
+  select-mcu:
+    type: int
+    description: |
+      Value written to the select lines during a job: bit i sets
+      line i active. Required with select.
+
+  select-idle:
+    type: int
+    description: |
+      Value written to the select lines when no job runs. Without it the
+      lines are left as inputs.
+
+  card-detect:
+    type: phandle
+    description: |
+      Node with a gpios property that is active when a card is present.
+      Read at the start of a job, once the slot has power. Without this
+      property a missing card shows up as a card that fails to
+      initialise.
+
+  power-on-sequence:
+    type: phandles
+    description: |
+      The wallabmc,power-rail nodes that power the slot, in the order to
+      bring them up. Set it when the slot, its mux or its card-detect
+      pull-up has no power while the host is off. A job brings the rails
+      up with the host held in reset and takes them down again before it
+      gives the slot back. If a rail cannot be taken down, the job fails
+      with "slot power not released". Host power off is refused during
+      the job.
+      Each rail must also be in the power-on-sequence of the
+      wallabmc,power-sequencer, and the board must have a host reset
+      line (the reset-gpio-1 alias), or every job fails. Without this
+      property the slot is assumed to have power whenever the BMC does.
