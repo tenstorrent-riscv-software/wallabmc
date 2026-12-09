@@ -13,10 +13,13 @@
 #include <zephyr/net/tls_credentials.h>
 #include <zephyr/net/http/server.h>
 #include <zephyr/net/http/service.h>
+#include <zephyr/sys/base64.h>
 #if defined(CONFIG_SHELL_BACKEND_WEBSOCKET)
 #include <zephyr/shell/shell_websocket.h>
 #endif
+#include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <zephyr/logging/log.h>
@@ -393,6 +396,418 @@ int shell_https_ws_auth_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 
 	return shell_https_ws_cb(ws_socket, request_ctx, user_data);
 }
+
+/* "Basic" (not session based) authentication, uses HTTP Authorization header */
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_authorization, "authorization");
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_x_auth_code, "x-auth-code");
+
+int validate_auth(struct http_client_ctx *client)
+{
+	size_t header_count = client->header_capture_ctx.count;
+	const struct http_header *headers = client->header_capture_ctx.headers;
+	const char *auth_header = NULL;
+	const char *prefix = "Basic ";
+
+	for (unsigned int i = 0; i < header_count; i++) {
+		const struct http_header *h = &headers[i];
+		if (!strcmp(h->name, "authorization") ||
+		    !strcmp(h->name, "Authorization")) {
+			auth_header = h->value;
+			break;
+		}
+	}
+
+	if (auth_header == NULL) {
+		LOG_WRN("No auth header");
+		return -1;
+	}
+
+	if (strncmp(auth_header, prefix, strlen(prefix)) != 0) {
+		LOG_WRN("Not basic auth");
+		return -1; // Not Basic auth
+	}
+
+	// Extract the Base64 token part
+	const char *b64_token = auth_header + strlen(prefix);
+	size_t token_len = strlen(b64_token);
+
+	uint8_t decoded_buf[CREDENTIALS_MAX_LEN];
+	size_t decoded_len = 0;
+
+	int ret = base64_decode(decoded_buf, sizeof(decoded_buf) - 1, &decoded_len,
+				b64_token, token_len);
+	if (ret < 0) {
+		LOG_WRN("BASE64 decode failed");
+		return ret;
+	}
+
+	decoded_buf[decoded_len] = '\0';
+
+	uint8_t expected[CREDENTIALS_MAX_LEN];
+	snprintf(expected, sizeof(expected), "%s:%s", "admin", config_bmc_admin_password());
+
+	if (strcmp((char *)decoded_buf, expected) == 0)
+		return 0; // Success!
+
+	LOG_WRN("Authentication did not match");
+
+	return -1;
+}
+
+int validate_and_set_headers(struct http_client_ctx *client,
+			     struct http_response_ctx *ctx,
+			     uint32_t supported_methods)
+{
+	if (!(BIT(client->method) & supported_methods)) {
+		ctx->status = HTTP_405_METHOD_NOT_ALLOWED;
+		if (supported_methods == (BIT(HTTP_GET))) {
+			static const struct http_header headers[] = {
+				{ .name = "allow", .value = "GET" },
+			};
+			ctx->headers = headers;
+			ctx->header_count = ARRAY_SIZE(headers);
+		} else if (supported_methods == (BIT(HTTP_POST))) {
+			static const struct http_header headers[] = {
+				{ .name = "allow", .value = "POST" },
+			};
+			ctx->headers = headers;
+			ctx->header_count = ARRAY_SIZE(headers);
+		} else if (supported_methods == (BIT(HTTP_GET) | BIT(HTTP_PATCH))) {
+			static const struct http_header headers[] = {
+				{ .name = "allow", .value = "GET, PATCH" },
+			};
+			ctx->headers = headers;
+			ctx->header_count = ARRAY_SIZE(headers);
+		} else if (supported_methods == (BIT(HTTP_GET) | BIT(HTTP_DELETE))) {
+			static const struct http_header headers[] = {
+				{ .name = "allow", .value = "GET, DELETE" },
+			};
+			ctx->headers = headers;
+			ctx->header_count = ARRAY_SIZE(headers);
+		} else {
+			LOG_ERR("Unsupported supported methods!");
+		}
+		ctx->final_chunk = true;
+		ctx->body = NULL;
+		ctx->body_len = 0;
+		return -1;
+	}
+
+	if (client->method == HTTP_GET) {
+		static const struct http_header headers[] = {
+			{ .name = "content-type", .value = "application/json" },
+			{ .name = "cache-control", .value = "no-cache" },
+		};
+		ctx->headers = headers;
+		ctx->header_count = ARRAY_SIZE(headers);
+	}
+
+	return 0;
+}
+
+/*
+ * XXX: Zephyr could provide a send_http1_401 response to send a
+ * canonical 401 header, but this still seems to work.
+ */
+void set_unauth_response(struct http_client_ctx *client,
+			 struct http_response_ctx *ctx)
+{
+	/* XXX: should this also include allow header? */
+	static struct http_header extra_headers[] = {
+		{ .name = "www-authenticate", .value = "Basic realm=\"BMC\"" },
+	};
+	size_t header_count = client->header_capture_ctx.count;
+	const struct http_header *headers = client->header_capture_ctx.headers;
+	bool webui = false;
+
+	for (unsigned int i = 0; i < header_count; i++) {
+		if (!strcmp(headers[i].name, "x-auth-code") &&
+		    !strcmp(headers[i].value, "webui")) {
+			webui = true;
+			break;
+		}
+	}
+
+	ctx->status = HTTP_401_UNAUTHORIZED;
+	ctx->final_chunk = true;
+	if (!webui) {
+		/*
+		 * Special case hack for the JS request coming from the WebUI.
+		 * If we return a www-authenticate header here, the browser
+		 * intercepts it and pops up a standard HTTP login box, which
+		 * is not what we want (the JS interprets the request and
+		 * displays an authentication error).
+		 */
+		ctx->headers = extra_headers;
+		ctx->header_count = ARRAY_SIZE(extra_headers);
+	}
+	ctx->body = NULL;
+	ctx->body_len = 0;
+}
+
+static bool alloc_user_data(struct http_resource_user_data *user_data, size_t size)
+{
+	/*
+	 * Don't wait, this runs on the HTTP server thread, which is the only
+	 * thread that frees.
+	 */
+	user_data->data_buffer = k_heap_alloc(&heap_data_buffer, size, K_NO_WAIT);
+	if (!user_data->data_buffer) {
+		LOG_ERR("No memory for %zu byte request buffer", size);
+		return false;
+	}
+
+	user_data->started = true;
+	user_data->respond = false;
+	user_data->size = size;
+	user_data->data_len = 0;
+	return true;
+}
+
+static void free_user_data(struct http_resource_user_data *user_data)
+{
+	if (!user_data->started)
+		return;
+
+	user_data->started = false;
+	user_data->respond = false;
+	user_data->size = 0;
+	user_data->data_len = 0;
+	k_heap_free(&heap_data_buffer, user_data->data_buffer);
+	user_data->data_buffer = NULL;
+}
+
+static bool append_user_data(struct http_resource_user_data *user_data, const void *src, size_t size)
+{
+	if (user_data->data_len + size > user_data->size) {
+		LOG_WRN("HTTP user_data buffer out of space size=%zu < %zu",
+			user_data->size, user_data->data_len + size);
+		return false;
+	}
+
+	memcpy(user_data->data_buffer + user_data->data_len, src, size);
+	user_data->data_len += size;
+
+	return true;
+}
+
+int user_data_json_append(const char *bytes, size_t len, void *data)
+{
+	struct http_resource_user_data *user_data = data;
+
+	if (!append_user_data(user_data, bytes, len))
+		return -ENOSPC;
+	return 0;
+}
+
+int http_handler(struct http_client_ctx *client,
+		 enum http_transaction_status status,
+		 const struct http_request_ctx *request_ctx,
+		 struct http_response_ctx *response_ctx,
+		 struct http_resource_user_data *user_data,
+		 bool require_auth,
+		 int (*get_fn)(struct http_resource_user_data *user_data),
+		 int (*patch_fn)(struct http_resource_user_data *user_data),
+		 int (*post_fn)(struct http_resource_user_data *user_data),
+		 int (*delete_fn)(struct http_resource_user_data *user_data))
+{
+	uint32_t allow_methods = 0;
+	int ret;
+
+	if (status == HTTP_SERVER_TRANSACTION_COMPLETE) {
+		if (client->method == HTTP_GET || user_data->respond) {
+			free_user_data(user_data);
+		} else {
+			if (user_data->started) {
+				LOG_ERR("user_data not cleared before transaction complete");
+				free_user_data(user_data);
+			}
+		}
+		return 0;
+	}
+
+	if (status == HTTP_SERVER_TRANSACTION_ABORTED) {
+		free_user_data(user_data);
+		return 0;
+	}
+
+	if (get_fn)
+		allow_methods |= BIT(HTTP_GET);
+	if (patch_fn)
+		allow_methods |= BIT(HTTP_PATCH);
+	if (post_fn)
+		allow_methods |= BIT(HTTP_POST);
+	if (delete_fn)
+		allow_methods |= BIT(HTTP_DELETE);
+
+	if (validate_and_set_headers(client, response_ctx, allow_methods) < 0)
+		return 0;
+
+	if (require_auth && validate_auth(client) < 0) {
+		LOG_ERR("Failed to authenticate");
+		set_unauth_response(client, response_ctx);
+		return 0;
+	}
+
+	if (client->method == HTTP_PATCH || client->method == HTTP_POST ||
+	    client->method == HTTP_DELETE) {
+		if (!user_data->started && !alloc_user_data(user_data, user_data->post_size)) {
+			response_ctx->status = HTTP_503_SERVICE_UNAVAILABLE;
+			response_ctx->final_chunk = true;
+			return 0;
+		}
+
+		/* Accumulate requests into the user_buffer, until the final request. */
+		if (request_ctx->data && request_ctx->data_len > 0) {
+			if (!append_user_data(user_data, request_ctx->data, request_ctx->data_len)) {
+				LOG_ERR("Payload too large");
+				free_user_data(user_data);
+				response_ctx->status = HTTP_400_BAD_REQUEST;
+				response_ctx->final_chunk = true;
+				return 0;
+			}
+		}
+
+		if (status != HTTP_SERVER_REQUEST_DATA_FINAL)
+			return 0;
+
+		if (client->method == HTTP_PATCH)
+			ret = patch_fn(user_data);
+		else if (client->method == HTTP_POST)
+			ret = post_fn(user_data);
+		else /* client->method == HTTP_DELETE, any body is ignored */
+			ret = delete_fn(user_data);
+
+		if (user_data->respond) {
+			static const struct http_header headers[] = {
+				{ .name = "content-type", .value = "application/json" },
+				{ .name = "cache-control", .value = "no-cache" },
+			};
+
+			/* Freed when the transaction completes */
+			response_ctx->headers = headers;
+			response_ctx->header_count = ARRAY_SIZE(headers);
+			response_ctx->body = user_data->data_buffer;
+			response_ctx->body_len = user_data->data_len;
+			response_ctx->status = ret ? ret : HTTP_200_OK;
+		} else {
+			free_user_data(user_data);
+			if (ret)
+				response_ctx->status = ret;
+			else
+				response_ctx->status = HTTP_204_NO_CONTENT; /* 204 is success */
+		}
+
+	} else if (client->method == HTTP_GET && get_fn) {
+		if (user_data->started) {
+			LOG_ERR("HTTP_GET has started user data");
+			free_user_data(user_data);
+		}
+
+		if (status != HTTP_SERVER_REQUEST_DATA_FINAL) {
+			/* No support for accumulating GET requests (they should be small) */
+			response_ctx->status = HTTP_400_BAD_REQUEST;
+			response_ctx->final_chunk = true;
+			return 0;
+		}
+
+		if (!alloc_user_data(user_data, user_data->get_size)) {
+			response_ctx->status = HTTP_503_SERVICE_UNAVAILABLE;
+			response_ctx->final_chunk = true;
+			return 0;
+		}
+
+		ret = get_fn(user_data);
+		if (ret) {
+			response_ctx->status = ret;
+		} else {
+			response_ctx->body = user_data->data_buffer;
+			response_ctx->body_len = user_data->data_len;
+			response_ctx->status = HTTP_200_OK;
+		}
+	} else {
+		/* Should not get here (validate should have caught it) */
+		response_ctx->status = HTTP_500_INTERNAL_SERVER_ERROR;
+	}
+
+	response_ctx->final_chunk = true;
+	return 0;
+}
+
+#ifdef CONFIG_APP_HTTP_BULK_UPLOAD
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_length, "content-length");
+uint64_t get_content_length(const struct http_client_ctx *client)
+{
+	size_t header_count = client->header_capture_ctx.count;
+	const struct http_header *headers = client->header_capture_ctx.headers;
+
+	for (unsigned int i = 0; i < header_count; i++) {
+		const struct http_header *h = &headers[i];
+		char *endptr;
+		uint64_t ret;
+
+		if (strcmp(h->name, "content-length"))
+			continue;
+		if (h->value[0] == '\0')
+			continue;
+
+		ret = strtoull(h->value, &endptr, 10);
+		if (*endptr == '\0')
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * An image can be uploaded in pieces, each a POST with a Content-Range
+ * header, "bytes first-last/total", saying where it goes. The web UI does
+ * this because a browser can't limit the size of the TLS records it sends,
+ * and the BMC's TLS receive buffer is smaller than a record can be, so each
+ * request is kept small enough that no record can exceed it.
+ *
+ * Returns 0 with the fields filled, -ENOENT without the header, -EINVAL if
+ * it's malformed or the range doesn't fit the total.
+ */
+HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_range, "content-range");
+int get_content_range(const struct http_client_ctx *client,
+		      uint64_t *first, uint64_t *last, uint64_t *total)
+{
+	size_t header_count = client->header_capture_ctx.count;
+	const struct http_header *headers = client->header_capture_ctx.headers;
+
+	for (unsigned int i = 0; i < header_count; i++) {
+		const struct http_header *h = &headers[i];
+		const char *p = h->value;
+		char *endptr;
+
+		if (strcmp(h->name, "content-range"))
+			continue;
+		if (strncmp(p, "bytes ", 6))
+			return -EINVAL;
+		p += 6;
+
+		if (!isdigit((unsigned char)*p))
+			return -EINVAL;
+		*first = strtoull(p, &endptr, 10);
+		if (*endptr != '-' || !isdigit((unsigned char)endptr[1]))
+			return -EINVAL;
+		*last = strtoull(endptr + 1, &endptr, 10);
+		if (*endptr != '/' || !isdigit((unsigned char)endptr[1]))
+			return -EINVAL;
+		*total = strtoull(endptr + 1, &endptr, 10);
+		if (*endptr != '\0')
+			return -EINVAL;
+
+		if (*last < *first || *last >= *total)
+			return -EINVAL;
+
+		return 0;
+	}
+
+	return -ENOENT;
+}
+#endif /* CONFIG_APP_HTTP_BULK_UPLOAD */
 
 int app_http_server_init(void)
 {
