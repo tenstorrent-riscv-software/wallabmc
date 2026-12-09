@@ -3261,7 +3261,7 @@ REDFISH_HANDLER(update_service, "/redfish/v1/UpdateService",
 /*** UpdateService HttpPushUri ***/
 
 HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_length, "content-length");
-static size_t get_content_length(const struct http_client_ctx *client)
+static uint64_t get_content_length(const struct http_client_ctx *client)
 {
 	size_t header_count = client->header_capture_ctx.count;
 	const struct http_header *headers = client->header_capture_ctx.headers;
@@ -3269,14 +3269,14 @@ static size_t get_content_length(const struct http_client_ctx *client)
 	for (unsigned int i = 0; i < header_count; i++) {
 		const struct http_header *h = &headers[i];
 		char *endptr;
-		size_t ret;
+		uint64_t ret;
 
 		if (strcmp(h->name, "content-length"))
 			continue;
 		if (h->value[0] == '\0')
 			continue;
 
-		ret = strtoul(h->value, &endptr, 10);
+		ret = strtoull(h->value, &endptr, 10);
 		if (*endptr == '\0')
 			return ret;
 	}
@@ -3296,7 +3296,7 @@ static size_t get_content_length(const struct http_client_ctx *client)
  */
 HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_range, "content-range");
 static int get_content_range(const struct http_client_ctx *client,
-			     size_t *first, size_t *last, size_t *total)
+			     uint64_t *first, uint64_t *last, uint64_t *total)
 {
 	size_t header_count = client->header_capture_ctx.count;
 	const struct http_header *headers = client->header_capture_ctx.headers;
@@ -3314,13 +3314,13 @@ static int get_content_range(const struct http_client_ctx *client,
 
 		if (!isdigit((unsigned char)*p))
 			return -EINVAL;
-		*first = strtoul(p, &endptr, 10);
+		*first = strtoull(p, &endptr, 10);
 		if (*endptr != '-' || !isdigit((unsigned char)endptr[1]))
 			return -EINVAL;
-		*last = strtoul(endptr + 1, &endptr, 10);
+		*last = strtoull(endptr + 1, &endptr, 10);
 		if (*endptr != '/' || !isdigit((unsigned char)endptr[1]))
 			return -EINVAL;
-		*total = strtoul(endptr + 1, &endptr, 10);
+		*total = strtoull(endptr + 1, &endptr, 10);
 		if (*endptr != '\0')
 			return -EINVAL;
 
@@ -3375,7 +3375,7 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 		goto failed;
 
 	if (!in_request) {
-		size_t request_length, first = 0, last = 0, total = 0;
+		uint64_t request_length, first = 0, last = 0, total = 0;
 		bool piece;
 
 		if (validate_and_set_headers(client, response_ctx, BIT(HTTP_POST)) < 0) {
@@ -3415,7 +3415,7 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 			/* The next piece of an upload that's under way */
 			if (!upload_started || !in_pieces || total != content_length ||
 			    first != received) {
-				LOG_ERR("Firmware upload error: piece at %zu of %zu out of order, %zu of %zu received",
+				LOG_ERR("Firmware upload error: piece at %llu of %llu out of order, %zu of %zu received",
 					first, total, received, content_length);
 				response_ctx->status = HTTP_409_CONFLICT;
 				goto failed;
@@ -3424,7 +3424,8 @@ static int update_service_upload_post_handler(struct http_client_ctx *client,
 			if (upload_started)
 				LOG_WRN("Firmware upload abandoned at %zu of %zu bytes",
 					received, content_length);
-			content_length = piece ? total : request_length;
+			/* Clamped: 4 GiB or more is turned down below */
+			content_length = MIN(piece ? total : request_length, SIZE_MAX);
 
 			ret = flash_img_init(&flash_ctx);
 			if (ret) {
