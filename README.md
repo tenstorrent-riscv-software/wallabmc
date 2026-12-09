@@ -179,10 +179,11 @@ BMC in TLS records of at most 4 KiB, which curl can't arrange, so use
 first, and can reboot the BMC afterwards (``--reboot``):
 
 ```
-scripts/fw-upload.py -k https://<addr> build/wallabmc/zephyr/zephyr.signed.bin
+scripts/fw-upload.py -k <addr> build/wallabmc/zephyr/zephyr.signed.bin
 ```
 
-The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for.
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. A BMC that
+serves no HTTPS is given as ``http://<addr>``.
 
 Over plain HTTP, when the BMC serves it, curl works too:
 
