@@ -203,6 +203,8 @@ properties.
 
 | Board | Its slot |
 | --- | --- |
+| Atlantis SLT and EVB | Slot S2, behind a mux and on a host rail: described and kept disabled |
+| Nucleo F7 builds | A card breakout on jumper wires: [nucleo_f7.md](../boards/nucleo_f7.md#sd-card-breakout) |
 | `qemu_cortex_m3` | A RAM disk of four sectors: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#sd-card-writer) |
 
 `CONFIG_APP_SD` builds the writer, and is on wherever such a node is

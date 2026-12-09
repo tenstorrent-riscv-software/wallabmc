@@ -365,6 +365,9 @@ writing to it, and ``sd abort`` stops a write.
   failed``, or ``sd status`` says that a write has stalled, see
   [When a write fails or stalls](docs/sd-card.md#when-a-write-fails-or-stalls).
 
+The Nucleo F7 builds take a card breakout for this
+([nucleo_f7.md](boards/nucleo_f7.md#sd-card-breakout)).
+
 [The SD card writer](docs/sd-card.md) has the rest: what the BMC does
 during a write, the HTTP endpoints, and how to test a change to the
 writer.

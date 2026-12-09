@@ -16,6 +16,12 @@
         tdi-gpios = <&gpioe  6 GPIO_ACTIVE_HIGH>;
     };
 
+    sd-slot {
+        compatible = "wallabmc,sd-slot";
+        label = "CN8";
+        disk = <&sdmmc1>;
+    };
+
     // Zephyr configures ACTIVE_LOW by default, which reads 0 when the
     // button is pressed and 1 when it is released. Flip to 1 on press.
     gpio_keys {
@@ -58,5 +64,15 @@
 
 &usart6 {
 	current-speed = <115200>;
+	status = "okay";
+};
+
+// SD card breakout on CN8 (D43-D48). The pin groups enable the pull-ups.
+&sdmmc1 {
+	pinctrl-0 = <&sdmmc1_d0_pc8 &sdmmc1_d1_pc9 &sdmmc1_d2_pc10
+		     &sdmmc1_d3_pc11 &sdmmc1_ck_pc12 &sdmmc1_cmd_pd2>;
+	pinctrl-names = "default";
+	bus-width = <4>;
+	clk-div = <2>;	// 12 MHz, as margin for the jumper wires
 	status = "okay";
 };

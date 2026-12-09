@@ -673,6 +673,41 @@ Boot flash and SD muxes
   U20, both slots and their pull-ups are on DVDD_3V3 and are dead until
   MPM54304 is enabled, so the card-detect inputs read low until then.
 
+The ``sd-slot`` node in
+``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` describes S2 for
+the BMC's SD card writer (``sd`` shell command, ``scripts/sd-write.py``):
+``sdmmc1`` in 4-bit mode at 24 MHz, U20 switched to the MCU (IN1 = IN2 =
+1) for the length of a write, a probe or a hold with EN released around
+each change, and card detect on PA9.
+``boards/atlantis_slt_mcu.overlay`` leaves it and ``sdmmc1`` disabled.
+
+The writer takes the slot only while the host is off, when S2, U20 and
+the pull-ups have no power. So the node lists the rails they need
+(``power-on-sequence = <&p5v &vcore_0v8 &mpm54304>``), and for the
+length of a job the writer has them brought up with SYS_RSTN asserted:
+steps 1 to 3 of the table under "SoC rails controlled by the MCU", P5V,
+VCORE_0V8 and the MPM54304. The DDR and PCIe rails stay off and the
+handshakes low; what else P5V feeds has power meanwhile. The BMC logs
+``Host rails held up to MPM54304_EN, host in reset``, reads card detect
+50 ms later, and at the end of the job takes the three rails down again
+(``Host rails released``). ``power state`` says off throughout; ``power
+on`` is refused until the job is over, and so is ``power off``, which
+would take the rail away under the card. A step that fails logs what
+``power on`` logs for it and fails the job with ``slot power failed``.
+
+A write lasts as long as its sender takes, and the rails stay up for
+that time: ``sd abort`` ends such a job. A job whose card stops
+answering after a transfer does not end, and its rails stay up until
+the BMC is reset. A BMC that stops on a fatal error takes the held
+rails down first. No document says how long the SoC may be held in this
+state, not even whether one second is allowed. The rail order is kept,
+and no times between rails are specified. If the node lists every rail
+of the board's sequence, a job gives the SoC every rail, and the SoC is
+still held in reset. ``sd hold`` takes the slot and leaves the card
+alone, so that the rail, the mux lines and card detect can be measured.
+
+The writer has not run on this board.
+
 I2C buses
 =========
 

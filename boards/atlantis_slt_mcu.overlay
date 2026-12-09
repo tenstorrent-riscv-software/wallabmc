@@ -27,3 +27,13 @@
 		fault = <&tj_max>;
 	};
 };
+
+/*
+ * SD slot S2 for the BMC's card writer (src/sd.c). The slot, its mux
+ * and their pull-ups are on DVDD_3V3, an output of the MPM54304. A job
+ * brings up the sequence above as far as the MPM54304, with the SoC
+ * held in reset.
+ */
+&sd_slot {
+	power-on-sequence = <&p5v &vcore_0v8 &mpm54304>;
+};
