@@ -718,6 +718,7 @@ config APP_SD
 	depends on !APP_HOST_POWER_PULSE
 	default y
 	select DISK_ACCESS
+	select CRC
 	help
 	  Write a raw image to the card in the wallabmc,sd-slot devicetree
 	  node while the host is off. Host power on is refused while the BMC
@@ -726,6 +727,23 @@ config APP_SD
 	  a momentary power button (APP_HOST_POWER_PULSE).
 
 	  The sd shell command probes the card.
+	  It also shows the writer's state.
+
+if APP_SD
+
+config APP_SD_CHUNK_SIZE
+	int "Bytes per card write"
+	default 4096
+	help
+	  Size of the writer's buffer, and of a card write or read. The
+	  buffer is the only copy of the image data the BMC holds. Must be
+	  a multiple of 512.
+
+config APP_SD_STACK_SIZE
+	int "SD thread stack size"
+	default 2048
+
+endif
 
 # use `kernel thread stack` shell command
 config APP_STACK_DEBUG

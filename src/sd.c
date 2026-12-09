@@ -8,6 +8,21 @@
  * only while the host is off: it locks out host power on, powers the
  * slot if it runs from host rails, points the board's mux at the MCU,
  * does the job and gives everything back.
+ *
+ * Jobs run on the slot's own thread, for three reasons. A write reads
+ * the card back after its caller has returned, which takes minutes
+ * for a large image. A write that comes in several calls keeps the
+ * slot between them and must give it back if the next one never comes.
+ * And the STM32 SD driver can wait for a card without a time limit,
+ * which must not happen on the HTTP server's thread or the shell's.
+ *
+ * A write takes its image from the thread that brings it (the HTTP
+ * server's), writes it to the card and reads it back. The thread that
+ * brings the image sleeps in sd_write_data() while the card is busy.
+ * Sector 0 is written last, after the read-back of everything else, so
+ * a card that holds part of an image has zeros in sector 0.
+ *
+ * docs/sd-card.md describes the writer and its tests.
  */
 #include <zephyr/kernel.h>
 
@@ -17,8 +32,13 @@ LOG_MODULE_REGISTER(wallabmc_sd, LOG_LEVEL_INF);
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/storage/disk_access.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/crc.h>
 #include <zephyr/sys/util.h>
+#include <ctype.h>
 #include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "main.h"
 #include "power.h"
@@ -46,6 +66,21 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
 #define SD_MAX_SELECT	4
 #define SD_SECTOR	512
 #define SD_POWER_UP_MS	50	/* rail good to card detect; not yet measured */
+#define SD_CHUNK	((size_t)CONFIG_APP_SD_CHUNK_SIZE)
+#define SD_UPLOAD_S	60	/* a write fails after this long without data */
+#define SD_ROOM_MS	5000	/* sd_write_data() waits this long for room */
+#define SD_STALL_MS	15000	/* a job that has not moved for this long is stalled */
+#define SD_HOLD_MAX_S	600	/* the longest "sd hold" */
+#define SD_PRIO		K_LOWEST_APPLICATION_THREAD_PRIO
+
+BUILD_ASSERT(CONFIG_APP_SD_CHUNK_SIZE > 0 &&
+	     CONFIG_APP_SD_CHUNK_SIZE % SD_SECTOR == 0,
+	     "APP_SD_CHUNK_SIZE must be a multiple of 512");
+/* A pipe without a buffer copies to the reader that waits: not with this option */
+BUILD_ASSERT(!IS_ENABLED(CONFIG_KERNEL_COHERENCE), "the SD writer's pipe needs KERNEL_COHERENCE=n");
+/* The hardware handler returns 0 for an error, which reads as a CRC here */
+BUILD_ASSERT(!IS_ENABLED(CONFIG_CRC_HW_HANDLER),
+	     "the SD writer needs the software CRC-32: CONFIG_CRC_HW_HANDLER=n");
 
 /* One wallabmc,sd-slot node */
 struct sd_slot {
@@ -68,6 +103,43 @@ struct sd_slot {
 	bool card_up;
 	/* What sd_slot_open() found */
 	uint32_t card_sectors;
+	int detected;		/* card detect as last read: 1, 0, or -ENODATA */
+
+	struct k_thread thread;	/* runs the jobs */
+	struct k_sem wake;	/* a job is there to run */
+	uint8_t *buf;		/* SD_CHUNK bytes, the only copy of the image data */
+	uint8_t *sector0;	/* the image's sector 0, which is written last */
+
+	/*
+	 * What the job is to do: a write if size is set, a hold if hold is,
+	 * a probe if neither. Written by sd_start() under lock.
+	 */
+	struct {
+		uint64_t size;	/* image bytes; 0 for a probe or a hold */
+		uint16_t hold;	/* seconds to hold the slot, card left alone */
+	} job;
+
+	/* What sd_get_status() reads. The sd thread writes each as it goes. */
+	atomic_t state;		/* enum sd_state */
+	atomic_t abort;		/* the job is asked to stop */
+	atomic_t alive;		/* k_uptime_get_32() when the sd thread last ran */
+	int result;		/* 1 no job yet or still running, 0 ok, -errno */
+	const char *error;
+	uint32_t done;		/* sectors written, or read back */
+	uint32_t crc;		/* of the image as it came */
+	bool boot_sig;		/* a probe found 55 AA at the end of sector 0 */
+
+	struct k_mutex lock;	/* a job starts and ends under it */
+
+	/*
+	 * Image data on its way from the caller's thread. The pipe has no
+	 * buffer of its own: the sd thread reads a chunk into buf and sleeps
+	 * until it has it, and the caller's bytes are copied straight there.
+	 * The caller sleeps while the card is busy with the previous chunk.
+	 * The pipe is open while a write takes data.
+	 */
+	struct k_pipe pipe;
+	uint64_t got;		/* image bytes that the caller has brought */
 };
 
 #define SD_GPIO_OR(node, prop)							\
@@ -95,6 +167,7 @@ struct sd_slot {
 		     DT_NODE_HAS_PROP(node, select_mcu),			\
 		     "select needs select-mcu");
 
+/* result and detected are not 0 before the first job: "sd status" reads them */
 #define SD_SLOT_DEFINE(node)							\
 	{									\
 		.name = DT_PROP(node, label),					\
@@ -108,6 +181,9 @@ struct sd_slot {
 		.nrails = DT_PROP_LEN_OR(node, power_on_sequence, 0),		\
 		.rails = COND_CODE_1(DT_NODE_HAS_PROP(node, power_on_sequence),	\
 				     (SD_RAILS(node)), (NULL)),			\
+		.detected = -ENODATA,						\
+		.state = ATOMIC_INIT(SD_IDLE),					\
+		.result = 1,							\
 	},
 
 DT_FOREACH_STATUS_OKAY(wallabmc_sd_slot, SD_SLOT_CHECK)
@@ -121,6 +197,21 @@ static struct sd_slot sd_slots[] = {
 
 /* sd.h and the sd command name no slot, and host power has one borrower */
 BUILD_ASSERT(NSD == 1, "one wallabmc,sd-slot only");
+
+K_THREAD_STACK_ARRAY_DEFINE(sd_stacks, NSD, CONFIG_APP_SD_STACK_SIZE);
+
+/*
+ * A slot's buffer for image data, and the image's sector 0 behind it,
+ * aligned so the driver can DMA. Where the devicetree has a DTCM they
+ * go there, to spare the main RAM: on the STM32F7 boards that memory
+ * only holds the Ethernet driver's buffers.
+ */
+#if DT_NODE_HAS_STATUS_OKAY(DT_CHOSEN(zephyr_dtcm))
+#define SD_BUF_SECTION __dtcm_bss_section
+#else
+#define SD_BUF_SECTION
+#endif
+static uint8_t sd_bufs[NSD][SD_CHUNK + SD_SECTOR] __aligned(32) SD_BUF_SECTION;
 
 /*
  * Point the mux at the MCU (value = select_mcu) or back to its idle
@@ -157,19 +248,32 @@ static void sd_mux(struct sd_slot *slot, int value)
 }
 
 /*
- * Take the slot from the host: power it, point the mux at the MCU,
- * initialise the card and read its size. The caller has locked out host
- * power on.
+ * Stamp the time, so that sd_get_status() can tell a job that is
+ * stuck. The sd thread calls this before every call that can block for
+ * long. Returns true if the job has been asked to stop.
+ */
+static bool sd_tick(struct sd_slot *slot)
+{
+	atomic_set(&slot->alive, k_uptime_get_32());
+
+	return atomic_get(&slot->abort) != 0;
+}
+
+/*
+ * Take the slot from the host: power it and point the mux at the MCU.
+ * With card, also initialise the card and read its size. The caller has
+ * locked out host power on.
  *
  * Returns 0, or a negative errno with *error set. Either way
  * sd_slot_close() undoes what was done.
  */
-static int sd_slot_open(struct sd_slot *slot, const char **error)
+static int sd_slot_open(struct sd_slot *slot, bool card, const char **error)
 {
 	uint32_t val;
 	int ret;
 
 	if (slot->nrails > 0) {
+		sd_tick(slot);
 		ret = power_hold_rails(slot->rails, slot->nrails);
 		if (ret < 0) {
 			*error = "slot power failed";
@@ -180,15 +284,21 @@ static int sd_slot_open(struct sd_slot *slot, const char **error)
 		k_msleep(SD_POWER_UP_MS);
 	}
 
-	if (slot->card_detect.port != NULL &&
-	    gpio_pin_get_dt(&slot->card_detect) == 0) {
-		*error = "no card";
-		return -ENODEV;
+	if (slot->card_detect.port != NULL) {
+		slot->detected = gpio_pin_get_dt(&slot->card_detect);
+		if (slot->detected == 0 && card) {
+			*error = "no card";
+			return -ENODEV;
+		}
 	}
 
 	sd_mux(slot, slot->select_mcu);
+	if (!card) {
+		return 0;
+	}
 
 	slot->card_up = true;
+	sd_tick(slot);
 	if (disk_access_ioctl(slot->disk, DISK_IOCTL_CTRL_INIT, NULL) != 0) {
 		*error = "card init failed";
 		return -EIO;
@@ -220,6 +330,7 @@ static int sd_slot_close(struct sd_slot *slot)
 		 */
 		bool force = true;
 
+		sd_tick(slot);
 		disk_access_ioctl(slot->disk, DISK_IOCTL_CTRL_DEINIT, &force);
 		slot->card_up = false;
 	}
@@ -227,11 +338,491 @@ static int sd_slot_close(struct sd_slot *slot)
 	sd_mux(slot, slot->select_idle);
 
 	if (slot->powered) {
+		sd_tick(slot);
 		ret = power_hold_rails(NULL, 0);
 		slot->powered = false;
 	}
 
 	return ret;
+}
+
+static int sd_card_read(struct sd_slot *slot, uint8_t *buf, uint32_t sector,
+			uint32_t count)
+{
+	if (disk_access_read(slot->disk, buf, sector, count) != 0) {
+		LOG_ERR("%s: read of %u sectors at %u failed", slot->name,
+			count, sector);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int sd_card_write(struct sd_slot *slot, const uint8_t *buf,
+			 uint32_t sector, uint32_t count)
+{
+	if (disk_access_write(slot->disk, buf, sector, count) != 0) {
+		LOG_ERR("%s: write of %u sectors at %u failed", slot->name,
+			count, sector);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/*
+ * Write nothing once the job has been asked to stop. An abort that
+ * comes with the last of the image, or while the card is busy with it,
+ * then keeps sector 0 off the card.
+ */
+static int sd_job_write(struct sd_slot *slot, const uint8_t *buf,
+			uint32_t sector, uint32_t count, const char **error)
+{
+	if (sd_tick(slot)) {
+		*error = "aborted";
+		return -ECANCELED;
+	}
+	if (sd_card_write(slot, buf, sector, count) < 0) {
+		*error = "write failed";
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/*
+ * Read nothing once the job has been asked to stop. Also fail a read if
+ * the abort came while it ran: a probe has no later step that would see
+ * the abort.
+ */
+static int sd_job_read(struct sd_slot *slot, uint8_t *buf, uint32_t sector,
+		       uint32_t count, const char **error)
+{
+	if (sd_tick(slot)) {
+		*error = "aborted";
+		return -ECANCELED;
+	}
+	if (sd_card_read(slot, buf, sector, count) < 0) {
+		*error = "read failed";
+		return -EIO;
+	}
+	if (sd_tick(slot)) {
+		*error = "aborted";
+		return -ECANCELED;
+	}
+
+	return 0;
+}
+
+/*
+ * Read the next len bytes of the image into buf. Wakes every second to
+ * look for an abort. Returns 0, or a negative errno with *error set.
+ */
+static int sd_fill(struct sd_slot *slot, size_t len, const char **error)
+{
+	size_t have = 0;
+	int quiet = 0;		/* seconds without data */
+
+	while (have < len) {
+		int n;
+
+		if (sd_tick(slot)) {
+			*error = "aborted";
+			return -ECANCELED;
+		}
+
+		n = k_pipe_read(&slot->pipe, slot->buf + have, len - have, K_SECONDS(1));
+		if (n > 0) {
+			have += n;
+			quiet = 0;
+		} else if (n == -EPIPE) {
+			/* sd_write_cancel() has closed the pipe */
+			*error = "upload ended early";
+			return -ECONNRESET;
+		} else if (++quiet >= SD_UPLOAD_S) {
+			*error = "upload stalled";
+			return -ETIMEDOUT;
+		}
+	}
+
+	return 0;
+}
+
+int sd_write_data(const uint8_t *data, size_t len)
+{
+	struct sd_slot *slot = &sd_slots[0];
+	int n;
+
+	if (len == 0) {
+		return 0;
+	}
+	if (len > slot->job.size - slot->got) {
+		/* The image is not that long */
+		return -EFBIG;
+	}
+
+	/*
+	 * Sleeps until the sd thread reads: while the card is busy with the
+	 * previous chunk, or the job has not reached the card yet. The pipe
+	 * returns -EPIPE if it is closed: the write has ended or was
+	 * cancelled.
+	 */
+	n = k_pipe_write(&slot->pipe, data, len, K_MSEC(SD_ROOM_MS));
+	if (n > 0) {
+		slot->got += n;
+	}
+	if (n == (int)len) {
+		return 0;
+	}
+
+	return n == -EPIPE ? -EIO : -ETIMEDOUT;
+}
+
+void sd_write_cancel(void)
+{
+	k_pipe_close(&sd_slots[0].pipe);
+}
+
+/*
+ * Take the image and write it chunk by chunk, with sector 0 zeroed. The
+ * image's sector 0 is kept in sector0 for sd_write() to write last. It
+ * is the MBR, or the protective MBR of a GPT image, so a card that
+ * holds part of an image has none. Nothing is written before the first
+ * chunk is whole: a write that ends sooner leaves the card as it was.
+ */
+static int sd_receive(struct sd_slot *slot, const char **error)
+{
+	uint64_t left = slot->job.size;
+	uint32_t sector = 0;
+	uint32_t crc = 0;
+	int ret;
+
+	while (left > 0) {
+		size_t len = MIN(left, SD_CHUNK);
+		uint32_t count = DIV_ROUND_UP(len, SD_SECTOR);
+
+		ret = sd_fill(slot, len, error);
+		if (ret < 0) {
+			return ret;
+		}
+
+		crc = crc32_ieee_update(crc, slot->buf, len);
+		memset(slot->buf + len, 0, count * SD_SECTOR - len);
+		if (sector == 0) {
+			memcpy(slot->sector0, slot->buf, SD_SECTOR);
+			memset(slot->buf, 0, SD_SECTOR);
+		}
+
+		ret = sd_job_write(slot, slot->buf, sector, count, error);
+		if (ret < 0) {
+			return ret;
+		}
+
+		sector += count;
+		left -= len;
+		slot->done = sector;
+	}
+
+	slot->crc = crc;
+
+	return 0;
+}
+
+/*
+ * Read the image back and compare its CRC-32 with the one received.
+ * Sector 0 is still zero on the card, so sector0 is summed in its place.
+ */
+static int sd_verify(struct sd_slot *slot, const char **error)
+{
+	uint64_t left = slot->job.size;
+	uint32_t sector = 0;
+	uint32_t crc = 0;
+	int ret;
+
+	while (left > 0) {
+		size_t len = MIN(left, SD_CHUNK);
+		uint32_t count = DIV_ROUND_UP(len, SD_SECTOR);
+
+		ret = sd_job_read(slot, slot->buf, sector, count, error);
+		if (ret < 0) {
+			return ret;
+		}
+
+		if (sector == 0) {
+			memcpy(slot->buf, slot->sector0, SD_SECTOR);
+		}
+		crc = crc32_ieee_update(crc, slot->buf, len);
+		sector += count;
+		left -= len;
+		slot->done = sector;
+	}
+
+	if (crc != slot->crc) {
+		*error = "verify mismatch";
+		return -EILSEQ;
+	}
+
+	return 0;
+}
+
+static int sd_write(struct sd_slot *slot, const char **error)
+{
+	int ret;
+
+	/* Compare in bytes: DIV_ROUND_UP() wraps for a size close to 2^64 */
+	if (slot->job.size > (uint64_t)slot->card_sectors * SD_SECTOR) {
+		*error = "image larger than card";
+		return -EFBIG;
+	}
+
+	atomic_set(&slot->state, SD_WRITING);
+	LOG_INF("%s: writing %llu bytes", slot->name, slot->job.size);
+	ret = sd_receive(slot, error);
+	if (ret < 0) {
+		return ret;
+	}
+
+	slot->done = 0;
+	atomic_set(&slot->state, SD_VERIFYING);
+	ret = sd_verify(slot, error);
+	if (ret < 0) {
+		return ret;
+	}
+
+	/*
+	 * The card has read back right. Write sector 0, last, and read it
+	 * back as well.
+	 */
+	ret = sd_job_write(slot, slot->sector0, 0, 1, error);
+	if (ret == 0) {
+		ret = sd_job_read(slot, slot->buf, 0, 1, error);
+	}
+	if (ret == 0 && memcmp(slot->buf, slot->sector0, SD_SECTOR) != 0) {
+		*error = "verify mismatch";
+		ret = -EILSEQ;
+	}
+	if (ret < 0) {
+		/*
+		 * Zero sector 0 again: a write that fails here must not
+		 * leave the image's sector 0 on the card. Call
+		 * sd_card_write() directly, because sd_job_write() writes
+		 * nothing after an abort. A failure is only logged.
+		 */
+		memset(slot->buf, 0, SD_SECTOR);
+		sd_tick(slot);
+		if (sd_card_write(slot, slot->buf, 0, 1) < 0) {
+			LOG_WRN("%s: sector 0 not wiped", slot->name);
+		}
+	}
+
+	return ret;
+}
+
+/* Read sector 0 and note whether it ends in a boot signature */
+static int sd_probe(struct sd_slot *slot, const char **error)
+{
+	int ret;
+
+	ret = sd_job_read(slot, slot->buf, 0, 1, error);
+	if (ret == 0) {
+		slot->boot_sig = slot->buf[510] == 0x55 && slot->buf[511] == 0xaa;
+		LOG_INF("%s: %u MiB card, sector 0 %s in 55 AA", slot->name,
+			slot->card_sectors / 2048,
+			slot->boot_sig ? "ends" : "does not end");
+	}
+
+	return ret;
+}
+
+/*
+ * Keep the slot powered and its mux at the MCU for a while and leave
+ * the card alone, so that the board can be measured. Card detect is
+ * read every second.
+ */
+static int sd_hold(struct sd_slot *slot, const char **error)
+{
+	atomic_set(&slot->state, SD_HOLDING);
+	LOG_INF("%s: held for %u s", slot->name, slot->job.hold);
+
+	for (unsigned int i = 0; i < slot->job.hold; i++) {
+		k_msleep(1000);
+		if (slot->card_detect.port != NULL) {
+			slot->detected = gpio_pin_get_dt(&slot->card_detect);
+		}
+
+		/* After the sleep, so that an abort in the last second counts too */
+		if (sd_tick(slot)) {
+			*error = "aborted";
+			return -ECANCELED;
+		}
+	}
+
+	return 0;
+}
+
+static void sd_thread_fn(void *a, void *b, void *c)
+{
+	struct sd_slot *slot = a;
+
+	ARG_UNUSED(b);
+	ARG_UNUSED(c);
+
+	while (1) {
+		const char *error = NULL;
+		int ret;
+
+		k_sem_take(&slot->wake, K_FOREVER);
+
+		ret = sd_slot_open(slot, slot->job.hold == 0, &error);
+		if (ret == 0) {
+			ret = slot->job.hold > 0 ? sd_hold(slot, &error) :
+			      slot->job.size > 0 ? sd_write(slot, &error) :
+			      sd_probe(slot, &error);
+		}
+		/*
+		 * A rail that could not be taken down is reported in place of
+		 * the job's own result: host power on and the next job are
+		 * refused until a power off succeeds.
+		 */
+		if (sd_slot_close(slot) < 0) {
+			ret = -EIO;
+			error = "slot power not released";
+		}
+		host_power_lockout(false);
+
+		if (ret < 0) {
+			LOG_ERR("%s: %s", slot->name, error);
+		} else if (slot->job.size > 0) {
+			LOG_INF("%s: wrote %llu bytes, crc32 %08x", slot->name,
+				slot->job.size, slot->crc);
+		}
+
+		/*
+		 * Go idle last, with the result, under the lock that a job
+		 * starts under. Closing the pipe wakes a caller that still
+		 * waits for room: it finds the result in sd_get_status().
+		 * Whoever then sees the slot idle is not turned away by this
+		 * job's lockout.
+		 */
+		k_mutex_lock(&slot->lock, K_FOREVER);
+		slot->error = error;
+		slot->result = ret;
+		atomic_set(&slot->state, SD_IDLE);
+		k_pipe_close(&slot->pipe);
+		k_mutex_unlock(&slot->lock);
+	}
+}
+
+/*
+ * Hand a job to the sd thread: a write of size bytes, a hold of hold
+ * seconds, or a probe if both are 0. Returns at once: 0, -EALREADY if a
+ * job is running, -EBUSY if a host power operation is in progress,
+ * -EPERM if the host is not off, -ENODEV if sd_slot_init() failed.
+ */
+static int sd_start(struct sd_slot *slot, uint64_t size, unsigned int hold)
+{
+	int ret = 0;
+
+	if (!slot->ready) {
+		return -ENODEV;
+	}
+
+	/* Under the lock, so that two callers cannot both find the slot idle */
+	k_mutex_lock(&slot->lock, K_FOREVER);
+	if (atomic_get(&slot->state) != SD_IDLE) {
+		ret = -EALREADY;
+		goto out;
+	}
+
+	ret = host_power_lockout(true);
+	if (ret < 0) {
+		goto out;
+	}
+
+	atomic_set(&slot->alive, k_uptime_get_32());
+	atomic_set(&slot->state, SD_STARTING);
+	/* An abort from here on is meant for this job */
+	atomic_clear(&slot->abort);
+
+	slot->job.size = size;
+	slot->job.hold = hold;
+
+	slot->got = 0;
+	if (size > 0) {
+		/* Open the pipe again: the job before left it closed */
+		k_pipe_init(&slot->pipe, NULL, 0);
+	}
+
+	slot->done = 0;
+	slot->card_sectors = 0;
+	slot->crc = 0;
+	slot->detected = -ENODATA;
+	slot->boot_sig = false;
+	slot->result = 1;
+	k_sem_give(&slot->wake);
+
+out:
+	k_mutex_unlock(&slot->lock);
+
+	return ret;
+}
+
+int sd_write_begin(uint64_t size, uint64_t offset)
+{
+	struct sd_slot *slot = &sd_slots[0];
+	int ret = 0;
+
+	if (size == 0 || offset >= size) {
+		return -EINVAL;
+	}
+	if (offset == 0) {
+		return sd_start(slot, size, 0);
+	}
+
+	/* More of the write that is under way, if these are its next bytes */
+	k_mutex_lock(&slot->lock, K_FOREVER);
+	if (atomic_get(&slot->state) == SD_IDLE || slot->job.size != size ||
+	    slot->got != offset) {
+		ret = -EINVAL;
+	}
+	k_mutex_unlock(&slot->lock);
+
+	return ret;
+}
+
+static const char *const sd_state_names[] = {
+	[SD_IDLE] = "idle",
+	[SD_STARTING] = "starting",
+	[SD_WRITING] = "writing",
+	[SD_VERIFYING] = "verifying",
+	[SD_HOLDING] = "holding",
+};
+
+void sd_get_status(struct sd_status *st)
+{
+	struct sd_slot *slot = &sd_slots[0];
+	uint32_t alive;
+
+	/* A job starts and ends under the lock: its state and result agree */
+	k_mutex_lock(&slot->lock, K_FOREVER);
+	st->name = slot->name;
+	st->state = atomic_get(&slot->state);
+	st->state_name = sd_state_names[st->state];
+	/* The stamp before the clock: a stamp from after it would look 49 days old */
+	alive = atomic_get(&slot->alive);
+	st->stalled = st->state != SD_IDLE &&
+		      k_uptime_get_32() - alive > SD_STALL_MS;
+	st->result = slot->result;
+	st->error = st->result < 0 ? slot->error : NULL;
+	st->size = slot->job.size;
+	/* The last sector is padded; never report more than the image */
+	st->done = MIN((uint64_t)slot->done * SD_SECTOR, st->size);
+	st->card_size = (uint64_t)slot->card_sectors * SD_SECTOR;
+	st->crc32 = slot->crc;
+	st->card_detect = slot->detected;
+	st->boot_sig = slot->boot_sig;
+	st->hold = slot->job.hold > 0;
+	k_mutex_unlock(&slot->lock);
 }
 
 int sd_slot_init(void)
@@ -243,6 +834,14 @@ int sd_slot_init(void)
 		bool ready = (slot->enable.port == NULL || gpio_is_ready_dt(&slot->enable)) &&
 			     (slot->card_detect.port == NULL ||
 			      gpio_is_ready_dt(&slot->card_detect));
+
+		/* Also for a slot that is not ready: its functions take these */
+		k_mutex_init(&slot->lock);
+		k_pipe_init(&slot->pipe, NULL, 0);
+		k_pipe_close(&slot->pipe);
+		k_sem_init(&slot->wake, 0, 1);
+		slot->buf = sd_bufs[i];
+		slot->sector0 = slot->buf + SD_CHUNK;
 
 		for (int n = 0; n < slot->nselect; n++) {
 			ready = ready && gpio_is_ready_dt(&slot->select[n]);
@@ -267,6 +866,10 @@ int sd_slot_init(void)
 			gpio_pin_configure_dt(&slot->enable, GPIO_OUTPUT_ACTIVE);
 		}
 
+		k_thread_create(&slot->thread, sd_stacks[i],
+				K_THREAD_STACK_SIZEOF(sd_stacks[i]), sd_thread_fn,
+				slot, NULL, NULL, SD_PRIO, 0, K_NO_WAIT);
+		k_thread_name_set(&slot->thread, "sd");
 		slot->ready = true;
 	}
 
@@ -276,6 +879,8 @@ int sd_slot_init(void)
 static const char *sd_start_error(int err)
 {
 	switch (err) {
+	case -EALREADY:
+		return "a job is already running";
 	case -EPERM:
 		return "host is not off";
 	case -EBUSY:
@@ -286,13 +891,82 @@ static const char *sd_start_error(int err)
 }
 
 /*
- * Runs on the shell's own thread: it waits for the slot's power and for
- * the card, and a card that stops answering keeps it for as long.
+ * Poll until the job that the shell started is over, or until a hold
+ * has started. Returns false if the status is another job's by then: a
+ * write can start in the moment after a job has ended.
  */
+static bool sd_wait(struct sd_status *st, bool hold)
+{
+	for (int i = 0; i < 300; i++) {
+		sd_get_status(st);
+		if (st->size != 0 || st->hold != hold) {
+			return false;
+		}
+		if (st->state == SD_IDLE || (hold && st->state == SD_HOLDING)) {
+			break;
+		}
+		k_msleep(100);
+	}
+
+	return true;
+}
+
+static void sd_print_card(const struct shell *sh, const struct sd_status *st)
+{
+	shell_print(sh, "card: %llu sectors (%llu MiB)",
+		    st->card_size / SD_SECTOR, st->card_size >> 20);
+}
+
+static int cmd_sd_status(const struct shell *sh, size_t argc, char **argv)
+{
+	struct sd_status st;
+	int host = host_power_state();
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	/* sd_get_status() takes the slot's lock, which sd_slot_init() sets up */
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	sd_get_status(&st);
+
+	shell_print(sh, "%s: %s%s, host %s", st.name, st.state_name,
+		    st.stalled ? " (stalled)" : "",
+		    host < 0 ? "unknown" : host ? "on" : "off");
+
+	if (st.card_detect >= 0) {
+		shell_print(sh, "card detect %d, as the job read it", st.card_detect);
+	}
+
+	if (st.card_size > 0) {
+		sd_print_card(sh, &st);
+	}
+
+	if (st.result < 0) {
+		shell_print(sh, "last job: failed: %s (err=%d)", st.error,
+			    st.result);
+	} else if (st.result > 0 && st.state == SD_IDLE) {
+		shell_print(sh, "last job: none");
+	} else if (st.size == 0) {
+		shell_print(sh, "last job: %s %s", st.hold ? "hold" : "probe",
+			    st.result == 0 ? "ok" : "running");
+	} else if (st.result == 0) {
+		shell_print(sh, "last job: ok, %llu bytes, crc32 %08x", st.size,
+			    st.crc32);
+	} else {
+		shell_print(sh, "last job: running, %llu of %llu bytes", st.done,
+			    st.size);
+	}
+
+	return 0;
+}
+
 static int cmd_sd_probe(const struct shell *sh, size_t argc, char **argv)
 {
-	struct sd_slot *slot = &sd_slots[0];
-	const char *error = NULL;
+	struct sd_status st;
 	int rc;
 
 	ARG_UNUSED(argc);
@@ -303,39 +977,110 @@ static int cmd_sd_probe(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	/* The lockout has one holder, so it also keeps a second probe out */
-	rc = slot->ready ? host_power_lockout(true) : -ENODEV;
+	rc = sd_start(&sd_slots[0], 0, 0);
 	if (rc < 0) {
 		shell_error(sh, "sd probe failed: %s (err=%d)",
 			    sd_start_error(rc), rc);
 		return rc;
 	}
 
-	rc = sd_slot_open(slot, &error);
-	/*
-	 * A rail that could not be taken down is reported in place of
-	 * the probe's own result: host power on and the next probe are
-	 * refused until a power off succeeds.
-	 */
-	if (sd_slot_close(slot) < 0) {
-		rc = -EIO;
-		error = "slot power not released";
+	if (!sd_wait(&st, false)) {
+		shell_error(sh, "sd probe is over and another job has the slot, "
+			    "see sd status");
+		return -EBUSY;
 	}
-	host_power_lockout(false);
+	if (st.result < 0) {
+		shell_error(sh, "sd probe failed: %s (err=%d)", st.error,
+			    st.result);
+		return st.result;
+	}
+	if (st.result > 0) {
+		shell_error(sh, "sd probe still running, see sd status");
+		return -ETIMEDOUT;
+	}
+
+	sd_print_card(sh, &st);
+
+	return 0;
+}
+
+static int cmd_sd_hold(const struct shell *sh, size_t argc, char **argv)
+{
+	unsigned long seconds = 60;
+	struct sd_status st;
+	char *end;
+	int rc;
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	if (argc > 1) {
+		seconds = strtoul(argv[1], &end, 10);
+		if (!isdigit((unsigned char)argv[1][0]) || *end != '\0') {
+			seconds = 0;
+		}
+	}
+	if (seconds == 0 || seconds > SD_HOLD_MAX_S) {
+		shell_error(sh, "sd hold failed: 1 to %d seconds (err=%d)",
+			    SD_HOLD_MAX_S, -EINVAL);
+		return -EINVAL;
+	}
+
+	rc = sd_start(&sd_slots[0], 0, seconds);
 	if (rc < 0) {
-		shell_error(sh, "sd probe failed: %s (err=%d)", error, rc);
+		shell_error(sh, "sd hold failed: %s (err=%d)",
+			    sd_start_error(rc), rc);
 		return rc;
 	}
 
-	shell_print(sh, "card: %u sectors (%u MiB)", slot->card_sectors,
-		    slot->card_sectors / 2048);
+	/* Wait until the slot is held or the job has failed */
+	if (!sd_wait(&st, true)) {
+		shell_error(sh, "sd hold is over and another job has the slot, "
+			    "see sd status");
+		return -EBUSY;
+	}
+	if (st.result < 0) {
+		shell_error(sh, "sd hold failed: %s (err=%d)", st.error,
+			    st.result);
+		return st.result;
+	}
+	if (st.state == SD_STARTING) {
+		shell_error(sh, "sd hold still starting, see sd status");
+		return -ETIMEDOUT;
+	}
+
+	shell_print(sh, "%s: held for %lu s, sd abort ends it", st.name, seconds);
+
+	return 0;
+}
+
+static int cmd_sd_abort(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	atomic_set(&sd_slots[0].abort, 1);
 
 	return 0;
 }
 
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_sd_cmds,
-	SHELL_CMD(probe,  NULL, "Initialise the card and print its size.",
+	SHELL_CMD(status, NULL, "Show the slot and the last job.", cmd_sd_status),
+	SHELL_CMD(probe,  NULL, "Initialise the card and read sector 0.",
 		  cmd_sd_probe),
+	SHELL_CMD_ARG(hold, NULL,
+		      "Power the slot and take its mux, the card left alone,\n"
+		      "to measure the board.\n"
+		      "Usage: sd hold [<seconds>]",
+		      cmd_sd_hold, 1, 1),
+	SHELL_CMD(abort,  NULL, "Stop the running job.", cmd_sd_abort),
 	SHELL_SUBCMD_SET_END
 );
 

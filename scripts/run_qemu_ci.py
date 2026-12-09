@@ -52,6 +52,16 @@ def expect(out, want):
         raise RuntimeError(f"Expected '{want}'")
 
 
+def sd_status(proc, start_time, timeout_sec):
+    """Return 'sd status' once the job is over."""
+    # uart_cmd() fails once the whole test has taken too long
+    while True:
+        out = uart_cmd(proc, "sd status", start_time, timeout_sec)
+        if ": idle" in out:
+            return out
+        time.sleep(0.2)
+
+
 def run_qemu_ci():
     # --- CONFIGURATION ---
     # Load from CI environment variables or use defaults for local testing
@@ -114,9 +124,48 @@ def run_qemu_ci():
             if "uart:~$" in line:
                 seen_prompt = True
 
+        # Nothing has run yet
+        out = uart_cmd(qemu_proc, "sd status", start_time, timeout_sec)
+        expect(out, "last job: none")
+
         # The RAM disk that stands in for an SD card
         out = uart_cmd(qemu_proc, "sd probe", start_time, timeout_sec)
         expect(out, "card: 4 sectors")
+
+        # A hold: the slot is powered and the card is left alone
+        out = uart_cmd(qemu_proc, "sd hold 1", start_time, timeout_sec)
+        expect(out, "ramdisk: held for 1 s")
+        out = sd_status(qemu_proc, start_time, timeout_sec)
+        expect(out, "last job: hold ok")
+
+        # An abort in the last second of a hold counts too. Both lines go out
+        # in one write, so the shell runs the abort as soon as the hold has
+        # begun. If this machine was slow and needed half a second or more
+        # for that, a hold that ended ok proves nothing: try again
+        for attempt in range(5):
+            began = time.time()
+            qemu_proc.stdin.write("sd hold 1\nsd abort\n")
+            uart_cmd(qemu_proc, "sd status", start_time, timeout_sec)
+            in_time = time.time() - began < 0.5
+            out = sd_status(qemu_proc, start_time, timeout_sec)
+            if in_time or "last job: failed: aborted" in out:
+                break
+        expect(out, "last job: failed: aborted")
+
+        out = uart_cmd(qemu_proc, "sd hold 30", start_time, timeout_sec)
+        expect(out, "ramdisk: held for 30 s")
+
+        # Host power on is refused while a job holds the slot
+        out = uart_cmd(qemu_proc, "power on", start_time, timeout_sec)
+        expect(out, "power on failed (err=-16)")
+
+        # And so is a power off, which would cut the slot's rail
+        out = uart_cmd(qemu_proc, "power off", start_time, timeout_sec)
+        expect(out, "power off failed (err=-16)")
+
+        uart_cmd(qemu_proc, "sd abort", start_time, timeout_sec)
+        out = sd_status(qemu_proc, start_time, timeout_sec)
+        expect(out, "last job: failed: aborted")
 
         # A job that is over gives the host back
         out = uart_cmd(qemu_proc, "power on", start_time, timeout_sec)
