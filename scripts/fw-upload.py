@@ -24,7 +24,7 @@ import time
 
 # No __pycache__ beside the scripts for the module that this one imports
 sys.dont_write_bytecode = True
-from bmc_upload import TLS_MAX_RECORD, Bmc, HttpError, bmc_url  # noqa: E402
+from bmc_upload import CHUNK, TLS_MAX_RECORD, Bmc, HttpError, bmc_url  # noqa: E402
 
 # MCUboot image_header: magic, load_addr, hdr_size, protect_tlv_size, img_size,
 # flags, version (major, minor, revision, build), pad
@@ -52,8 +52,9 @@ def main():
                    help="BMC admin password (default $WALLABMC_PASSWORD, prompted for if neither)")
     p.add_argument("-k", "--insecure", action="store_true", help="do not verify the TLS certificate")
     p.add_argument("--cafile", help="CA certificate to verify the BMC against")
-    p.add_argument("-c", "--chunk", type=int, default=4096, metavar="BYTES",
-                   help="bytes per socket write, and so per TLS record (default 4096, max 16384)")
+    p.add_argument("-c", "--chunk", type=int, default=CHUNK, metavar="BYTES",
+                   help=f"bytes per socket write, and so per TLS record (default {CHUNK}, "
+                        f"max {TLS_MAX_RECORD})")
     p.add_argument("-d", "--delay", type=float, default=0, metavar="SECONDS",
                    help="pause between chunks")
     p.add_argument("--uri", help="push URI (default: HttpPushUri from /redfish/v1/UpdateService)")
@@ -65,7 +66,7 @@ def main():
     if not 1 <= args.chunk <= TLS_MAX_RECORD:
         p.error(f"--chunk must be between 1 and {TLS_MAX_RECORD}")
     try:
-        url = bmc_url(args.url)
+        url = bmc_url(args.url, "; an upload path goes in --uri")
     except ValueError as e:
         p.error(str(e))
 
@@ -96,11 +97,12 @@ def main():
         start = time.monotonic()
         status, _, body = bmc.request("POST", uri, image, "application/octet-stream",
                                       args.chunk, args.delay, progress)
+        if status != 204:
+            # The upload stops where the BMC turns the image down
+            text = body.decode("utf-8", "replace").strip()
+            sys.exit(f"\nupload failed: HTTP {status}" + (f": {text}" if text else ""))
         if not args.quiet:
             print(f"\rUploaded {len(image)} bytes in {time.monotonic() - start:.1f}s" + " " * 20)
-        if status != 204:
-            text = body.decode("utf-8", "replace").strip()
-            sys.exit(f"upload failed: HTTP {status}" + (f": {text}" if text else ""))
         print("Upload accepted; the BMC will install it on its next reboot.")
 
         if args.reboot:
