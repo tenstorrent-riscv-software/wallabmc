@@ -25,6 +25,8 @@
         compatible = "wallabmc,console-uart";
         label = "Host";
         uart = <&usart6>;
+        mux = <&host_uart>;
+        mux-route = "bmc";
     };
 
     /*

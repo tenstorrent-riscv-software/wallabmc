@@ -337,6 +337,10 @@ class WSConsole {
 		};
 		this.term.focus();
 	}
+	// A line in yellow, for something the BMC knows about the console
+	note(text) {
+		this.term.write(`\r\n\x1b[33m${text}\x1b[0m\n`);
+	}
 	destroy() {
 		this.ro.disconnect();
 		this.ws.onclose = null;
@@ -374,7 +378,9 @@ function openTerm(sec) {
 
 // The console's SerialInterface again when its terminal opens, while the
 // terminal is this one: the rate may have been set from the shell or
-// wallabmctl since the page loaded, and the selector shows the BMC's
+// wallabmctl since the page loaded, and the selector shows the BMC's; and
+// a host console behind a board mux that is routed elsewhere shows nothing,
+// which is said, from its mux
 async function refreshConsole(sec, t) {
 	const c = CONSOLES[sec];
 	if (!c.res)
@@ -387,6 +393,13 @@ async function refreshConsole(sec, t) {
 		if (state.activeSec === sec)
 			showBaud(sec);
 	}
+	if (w?.Connected !== false || !w.Mux?.['@odata.id'])
+		return;
+	const m = await api(w.Mux['@odata.id']);
+	if (state.terms[sec] === t)
+		t.note((m.ActiveRoute ? `The BMC has this UART routed to "${m.ActiveRoute}", not to itself: `
+				      : `The BMC has this UART's mux on no route: `) +
+		       `nothing arrives until mux ${m.Id} is on "${w.MuxRoute}".`);
 }
 
 function removeConsoles() {

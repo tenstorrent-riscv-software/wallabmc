@@ -8,12 +8,19 @@ description: |
   websocket. The first node in the devicetree gets TCP port 22, the next
   23 and so on. The websocket is /console/ and the label in lower case.
 
+  A UART behind a board mux (mux, a wallabmc,mux node) is captured on
+  whichever route the mux is on: the console does not move the mux, it
+  only tells, in its Redfish SerialInterface and the web terminal,
+  whether the mux is on the route that reaches the BMC (mux-route).
+
   Example:
 
     console_host: console-host {
         compatible = "wallabmc,console-uart";
         label = "Host";
         uart = <&usart3>;
+        mux = <&host_uart>;
+        mux-route = "bmc";
     };
 
 compatible: "wallabmc,console-uart"
@@ -41,3 +48,16 @@ properties:
       console, by the console baud shell command, Redfish or the web
       UI, which the BMC keeps across reboots; the format is 8N1 without
       flow control.
+
+  mux:
+    type: phandle
+    description: |
+      The wallabmc,mux node of the board mux the UART is behind, when
+      there is one. Reported, never driven, by the console. Needs
+      mux-route.
+
+  mux-route:
+    type: string
+    description: |
+      The route of mux that reaches the BMC, one of its mux-state-names.
+      Needs mux.

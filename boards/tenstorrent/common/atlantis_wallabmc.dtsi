@@ -155,18 +155,22 @@
 	 * nodes. SoC UART1 carries the Ascalon OpenSBI/Linux console and
 	 * is the default: it comes first and so keeps port 22. SoC UART0
 	 * carries the RCPU boot ROM and HILT console and follows on 23.
-	 * The Uart mux below routes both to the MCU.
+	 * Both are behind the Uart mux below, on the MCU by default.
 	 */
 	console_host: console-host {
 		compatible = "wallabmc,console-uart";
 		label = "Host";
 		uart = <&usart3>;
+		mux = <&host_uart>;
+		mux-route = "bmc";
 	};
 
 	console_rcpu: console-rcpu {
 		compatible = "wallabmc,console-uart";
 		label = "RCPU";
 		uart = <&usart2>;
+		mux = <&host_uart>;
+		mux-route = "bmc";
 	};
 
 	/*

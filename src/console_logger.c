@@ -17,13 +17,32 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 
 #include "config.h"
 #include "console_logger.h"
+#include "muxes.h"
+
+#define CONSOLE_MUX_LABEL(node)							\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux),				\
+		    (DT_PROP(DT_PHANDLE(node, mux), label)), (NULL))
 
 #define CONSOLE_DEFINE(node) {							\
 	.name = DT_PROP(node, label),						\
 	.uart = DEVICE_DT_GET(DT_PHANDLE(node, uart)),				\
 	.baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200),	\
 	.default_baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200), \
+	.mux_label = CONSOLE_MUX_LABEL(node),					\
+	.mux_route = DT_PROP_OR(node, mux_route, NULL),				\
 },
+
+#define CONSOLE_CHECK(node)							\
+	BUILD_ASSERT(DT_NODE_HAS_PROP(node, mux) ==				\
+		     DT_NODE_HAS_PROP(node, mux_route),				\
+		     DT_NODE_PATH(node) ": mux and mux-route go together");	\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux),				\
+		    (BUILD_ASSERT(DT_NODE_HAS_COMPAT(DT_PHANDLE(node, mux),	\
+						     wallabmc_mux),		\
+				  DT_NODE_PATH(node) ": mux is not a wallabmc,mux");), \
+		    ())
+
+DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, CONSOLE_CHECK)
 
 struct console consoles[NCONSOLE] = {
 	DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, CONSOLE_DEFINE)
@@ -180,6 +199,17 @@ int console_baud_set(struct console *c, uint32_t baud)
 	k_mutex_unlock(&bauds_lock);
 
 	return rc;
+}
+
+bool console_connected(const struct console *c)
+{
+	const char *route;
+
+	if (!c->mux)
+		return true;
+	route = mux_active_route(c->mux);
+
+	return route && !strcmp(route, c->mux_route);
 }
 
 static uint8_t log_buffers[NCONSOLE][CONFIG_APP_CONSOLE_LOG_SIZE];
@@ -398,6 +428,23 @@ int console_logger_init(void)
 #endif
 		c->buf = log_buffers[i];
 
+		/*
+		 * The mux is the mux subsystem's, which routed it before this;
+		 * the console only reports whether the UART reaches it, and
+		 * works the same without the mux being known.
+		 */
+		if (c->mux_label && !IS_ENABLED(CONFIG_APP_MUXES)) {
+			LOG_WRN("%s console: behind mux %s, and APP_MUXES is not built: its routing is not reported",
+				c->name, c->mux_label);
+		} else if (c->mux_label) {
+			c->mux = mux_find(c->mux_label);
+			if (!c->mux || !mux_has_route(c->mux, c->mux_route)) {
+				LOG_ERR("%s console: no mux %s with route %s", c->name,
+					c->mux_label, c->mux_route);
+				c->mux = NULL;
+			}
+		}
+
 		if (!device_is_ready(c->uart)) {
 			LOG_ERR("%s console: UART not ready", c->name);
 			continue;
@@ -444,6 +491,9 @@ static void console_show(const struct shell *sh, const struct console *c)
 		shell_fprintf(sh, SHELL_NORMAL, " (the devicetree's is %u)", c->default_baud);
 	if (!c->ready)
 		shell_fprintf(sh, SHELL_NORMAL, ", not started");
+	if (c->mux)
+		shell_fprintf(sh, SHELL_NORMAL, ", behind mux %s%s", c->mux_label,
+			      console_connected(c) ? "" : ", routed away from the BMC");
 	shell_fprintf(sh, SHELL_NORMAL, "\n");
 }
 
