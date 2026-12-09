@@ -30,7 +30,8 @@ chip select on D10 (PD14). Not every
 Nucleo has it wired, so `boards/nucleo_f767zi_atlantis.overlay` leaves
 the `nor_flash` node disabled and the partitions out; the `#if 0` block
 there and the options in `boards/nucleo_f767zi_atlantis.conf` enable
-them for DFU.
+them for DFU. The board validation build enables the chip by itself and
+checks it: see [Board validation](../docs/board-test.md).
 
 ### Building
 ```

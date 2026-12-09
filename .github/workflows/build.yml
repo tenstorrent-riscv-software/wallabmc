@@ -43,6 +43,10 @@ jobs:
             name: hifive_premier_p550_mcu
           - board: atlantis_slt_mcu
             name: atlantis_slt_mcu
+          # The board validation build, snippets/board-test
+          - board: atlantis_slt_mcu
+            name: atlantis_slt_mcu_test
+            snippet: board-test
           - board: atlantis_evb_mcu
             name: atlantis_evb_mcu
           - board: qemu_cortex_m3
@@ -54,6 +58,8 @@ jobs:
       CMAKE_PREFIX_PATH: /opt/toolchains
       ZEPHYR_TOOLCHAIN_VARIANT: zephyr
       BOARD: ${{ matrix.board }}
+      # Not SNIPPET: Zephyr reads that from the environment, for every image
+      APP_SNIPPET: ${{ matrix.snippet }}
 
     steps:
       - name: Checkout
@@ -106,7 +112,9 @@ jobs:
         working-directory: workspace
         shell: bash
         run: |
-          west build --sysbuild -p always -b "$BOARD" ../wallabmc 2>&1 | tee build.log
+          # A snippet goes to the application alone: MCUboot has no shell for it
+          west build --sysbuild -p always -b "$BOARD" ../wallabmc \
+            ${APP_SNIPPET:+-- -Dwallabmc_SNIPPET=$APP_SNIPPET} 2>&1 | tee build.log
           for report in rom_report ram_report; do
             west build -t $report --domain wallabmc > $report.log 2>&1 || {
               echo "::warning::$report failed for $BOARD"

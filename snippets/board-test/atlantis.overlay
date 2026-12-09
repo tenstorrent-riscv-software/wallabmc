@@ -1,0 +1,60 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* The PMIC bus, I2C5 on the SLT behind J67/J68 at 1-2, for i2c scan */
+&i2c4 {
+	status = "okay";
+};
+
+/*
+ * The boot flash MX25L12833F U19 on the MCU's QUADSPI, for flash read.
+ * The driver reads the chip's SFDP when it starts, before main() routes
+ * the muxes, so the BootFlash hogs give the flash to the MCU from boot
+ * in this build and bmc is its default route. The SoC cannot boot from
+ * NOR under the test image unless BootFlash is routed to soc.
+ */
+&quadspi {
+	status = "okay";
+
+	mx25l12833f: qspi-nor-flash@90000000 {
+		compatible = "st,stm32-qspi-nor";
+		reg = <0x90000000 DT_SIZE_M(16)>;
+		size = <DT_SIZE_M(128)>;	/* bits */
+		qspi-max-frequency = <40000000>;
+		jedec-id = [c2 20 18];
+		spi-bus-width = <4>;
+		status = "okay";
+
+		/*
+		 * The partition the flash check erases and rewrites: the top
+		 * 256 KiB of the SoC's boot flash, which its image must not
+		 * reach.
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			board_test_partition: partition@fc0000 {
+				label = "board-test";
+				reg = <0xfc0000 DT_SIZE_K(256)>;
+			};
+		};
+	};
+};
+
+&qspi_mux_in1_hog {
+	/delete-property/ output-low;
+	output-high;
+};
+
+&qspi_mux_in2_hog {
+	/delete-property/ output-low;
+	output-high;
+};
+
+&boot_flash {
+	default-route = "bmc";
+};
