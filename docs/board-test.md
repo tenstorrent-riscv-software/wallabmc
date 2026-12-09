@@ -63,6 +63,9 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
   route stay the board's, and the SoC boots from NOR under the test
   image as under the production one. The host power sequencer logs
   each step at debug level, for the `power` check's order and timing.
+- The Atlantis SLT: the driver of the identity EEPROM and the `eeprom`
+  shell, with which [eeprom-slt.md](eeprom-slt.md) checks the part at
+  bring-up.
 - The Nucleo boards: the `i2c` shell, for the Arduino header's `i2c1`.
 
 The shells drive pins behind the firmware's back. A pin reconfigured by
