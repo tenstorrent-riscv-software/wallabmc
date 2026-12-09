@@ -18,6 +18,7 @@ WallaBMC is designed for embedded systems requiring BMC capabilities without the
 * **Persistent Configuration**: Settings stored across reboots
 * **Host Power Control**: Power on/off management for host systems
 * **Host Consoles**: Serial console access
+* **SD Card Imaging**: Write a raw image to a host SD card over the network ([Writing an SD card](#writing-an-sd-card))
 
 ### Hardware Support
 
@@ -326,6 +327,47 @@ certificates](docs/https-certificates.md).
   over-temperature line) asserts, and, with a ``reset-gpio-1`` alias,
   hold the host in reset until the last rail is up; see
   [the bindings](dts/bindings/).
+* ``sd`` shows what the writer of the host's SD card is doing, probes
+  the card and stops a job; see
+  [Writing an SD card](#writing-an-sd-card).
+
+### Writing an SD card
+
+The BMC can write a raw image to the host's SD card while the host is
+off. **Everything on the card is overwritten.**
+[sd-write.py](scripts/sd-write.py) sends the image and checks the
+result:
+
+```
+scripts/sd-write.py -k <addr> os.img
+```
+
+The password is ``-p``, ``--password-file``, ``$WALLABMC_PASSWORD`` or
+prompted for. A BMC that serves no HTTPS is given as ``http://<addr>``.
+
+``os.img`` is the image, and ``-k`` accepts the BMC's self-signed
+certificate. On a terminal the tool shows the progress of the upload,
+then that of the read-back of the card. When the BMC has written the
+card, has read it back and has found the same data, the tool prints its
+last line: ``ok, crc32`` and a number.
+
+In the BMC shell, ``power state`` says whether the host is off and
+``power off`` turns it off. ``sd status`` shows the progress of a write
+and the last result, ``sd probe`` checks that a card answers without
+writing to it, and ``sd abort`` stops a write.
+
+* Host power on is refused until the write is over.
+* A card that holds part of an image has zeros in sector 0 (the MBR,
+  or the protective MBR of a GPT image), so that it does not look
+  like a whole one. A write that fails before the BMC has written
+  anything leaves the card as it was.
+* If the tool ends with ``sd-write:`` and a reason such as ``card init
+  failed``, or ``sd status`` says that a write has stalled, see
+  [When a write fails or stalls](docs/sd-card.md#when-a-write-fails-or-stalls).
+
+[The SD card writer](docs/sd-card.md) has the rest: what the BMC does
+during a write, the HTTP endpoints, and how to test a change to the
+writer.
 
 ## Contributing
 

@@ -730,6 +730,7 @@ config APP_SD
 	  The sd shell command probes the card.
 	  It also shows the writer's state.
 	  An image comes over HTTP, see APP_SD_HTTP.
+	  docs/sd-card.md describes the writer.
 
 if APP_SD
 
