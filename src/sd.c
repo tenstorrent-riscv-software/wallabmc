@@ -72,10 +72,15 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
 #define SD_STALL_MS	15000	/* a job that has not moved for this long is stalled */
 #define SD_HOLD_MAX_S	600	/* the longest "sd hold" */
 #define SD_PRIO		K_LOWEST_APPLICATION_THREAD_PRIO
+/* The lowest cooperative priority, to start a read: see sd_card_read() */
+#define SD_READ_PRIO	K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1)
+#define SD_READ_MS	10
 
 BUILD_ASSERT(CONFIG_APP_SD_CHUNK_SIZE > 0 &&
 	     CONFIG_APP_SD_CHUNK_SIZE % SD_SECTOR == 0,
 	     "APP_SD_CHUNK_SIZE must be a multiple of 512");
+BUILD_ASSERT(!IS_ENABLED(CONFIG_SDMMC_STM32) || CONFIG_NUM_COOP_PRIORITIES > 0,
+	     "a read from the STM32 SD driver needs a cooperative priority");
 /* A pipe without a buffer copies to the reader that waits: not with this option */
 BUILD_ASSERT(!IS_ENABLED(CONFIG_KERNEL_COHERENCE), "the SD writer's pipe needs KERNEL_COHERENCE=n");
 /* The hardware handler returns 0 for an error, which reads as a CRC here */
@@ -107,6 +112,7 @@ struct sd_slot {
 
 	struct k_thread thread;	/* runs the jobs */
 	struct k_sem wake;	/* a job is there to run */
+	struct k_timer read_timer;	/* see sd_card_read() */
 	uint8_t *buf;		/* SD_CHUNK bytes, the only copy of the image data */
 	uint8_t *sector0;	/* the image's sector 0, which is written last */
 
@@ -346,10 +352,44 @@ static int sd_slot_close(struct sd_slot *slot)
 	return ret;
 }
 
+/*
+ * The STM32 SD driver fails a read of several sectors, and every job
+ * after it until a reboot, if the calling thread is kept off the CPU
+ * from the read command until the transfer has ended. So sd_card_read()
+ * starts a read at a cooperative priority. Writes are not affected.
+ *
+ * The driver's wait after the transfer has no timeout, so this timer
+ * puts SD_PRIO back SD_READ_MS into a read, whatever the sd thread is
+ * doing. If the sd thread is ready but not running,
+ * k_thread_priority_set() picks the next thread as k_yield() does,
+ * which from a timer would preempt a cooperative thread. k_reschedule()
+ * picks again and leaves a cooperative thread running.
+ */
+static void sd_read_running(struct k_timer *timer)
+{
+	struct sd_slot *slot = CONTAINER_OF(timer, struct sd_slot, read_timer);
+
+	k_thread_priority_set(&slot->thread, SD_PRIO);
+	k_reschedule();
+}
+
 static int sd_card_read(struct sd_slot *slot, uint8_t *buf, uint32_t sector,
 			uint32_t count)
 {
-	if (disk_access_read(slot->disk, buf, sector, count) != 0) {
+	int ret;
+
+	if (IS_ENABLED(CONFIG_SDMMC_STM32)) {
+		k_thread_priority_set(&slot->thread, SD_READ_PRIO);
+		k_timer_start(&slot->read_timer, K_MSEC(SD_READ_MS), K_NO_WAIT);
+	}
+	ret = disk_access_read(slot->disk, buf, sector, count);
+	if (IS_ENABLED(CONFIG_SDMMC_STM32)) {
+		k_timer_stop(&slot->read_timer);
+		if (k_thread_priority_get(&slot->thread) != SD_PRIO) {
+			k_thread_priority_set(&slot->thread, SD_PRIO);
+		}
+	}
+	if (ret != 0) {
 		LOG_ERR("%s: read of %u sectors at %u failed", slot->name,
 			count, sector);
 		return -EIO;
@@ -840,6 +880,7 @@ int sd_slot_init(void)
 		k_pipe_init(&slot->pipe, NULL, 0);
 		k_pipe_close(&slot->pipe);
 		k_sem_init(&slot->wake, 0, 1);
+		k_timer_init(&slot->read_timer, sd_read_running, NULL);
 		slot->buf = sd_bufs[i];
 		slot->sector0 = slot->buf + SD_CHUNK;
 
