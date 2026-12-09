@@ -485,7 +485,7 @@ int main(void)
 		fail_status = true;
 	}
 
-	/* The muxes route the consoles, so before them */
+	/* The muxes route the consoles and JTAG chains, so before them */
 	LOG_DBG("Muxes init");
 	if (muxes_init() < 0) {
 		LOG_ERR("Muxes init failed");

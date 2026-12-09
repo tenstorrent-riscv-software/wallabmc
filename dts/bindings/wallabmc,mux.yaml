@@ -10,8 +10,9 @@ description: |
   entry, named by mux-state-names, all of a node on the one
   controller: a change sets that controller's lines, and another's
   would stay where they were. A BMC subsystem that needs a route for
-  a while holds the mux on it, after which the mux goes back to the
-  route chosen.
+  a while, the JTAG daemon for a session, names the mux and the route
+  from its own node and holds the mux on it, after which the mux goes
+  back to the route chosen.
 
   The controller drives its lines to their inactive level when its
   driver starts, before the routes are applied, and MCUboot does not
