@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  An I2C bus for tests on qemu, which has none. On it are a model of the
+  identity EEPROM of the Atlantis boards, an M24M01 at 0x56 and 0x57, and
+  a device that only answers at 0x49, where those boards have a
+  temperature sensor. The shell command "fakei2c" gives the bus or the
+  EEPROM a fault.
+
+compatible: "wallabmc,fake-i2c"
+
+include: i2c-controller.yaml
