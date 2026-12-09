@@ -19,8 +19,10 @@ checks at bring-up that the BMC reaches the board's identity EEPROM,
 `eeprom@56` on the bus `i2c@40005800`, on the BMC's serial console:
 [docs/eeprom-slt.md](../docs/eeprom-slt.md) is the procedure. It needs
 an image with Zephyr's `eeprom` and `i2c` shell commands, which this
-image does not have: the procedure has the line that builds one. No
-Atlantis board has run it.
+image does not have. Its `test` variant, the build of
+[Board validation](../docs/board-test.md), has them, and the procedure
+has the line that builds this image with them. No Atlantis board has
+run it.
 
 ### Host serial consoles
 

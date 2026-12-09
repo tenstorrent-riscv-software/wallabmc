@@ -51,7 +51,7 @@ status 2.
 | You need | How to check | If not |
 | --- | --- | --- |
 | The board on its 12 V supply | The LED DS3 (12V Ready) is lit | The console's USB chip has its power from the cable: without 12 V the port is there and shows nothing |
-| An image on the BMC that has the `eeprom` and `i2c` commands | Every run says so at its start: `ok    the image has the eeprom command` | Build one with the line below, and flash it as [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md) says |
+| An image on the BMC that has the `eeprom` and `i2c` commands | Every run says so at its start: `ok    the image has the eeprom command` | The `test` variant of the `atlantis_slt_mcu` image has them: the build of [Board validation](board-test.md). The image itself does not: the line below builds it with them. Flash either as [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md) says |
 | The BMC's console | The USB-C port J39 gives the computer four serial ports, and the console is the third, at 115200 baud, 8N1. `ls -l /dev/serial/by-path/` lists them under Linux: it is the entry ending in `:1.2-port0` that appears when J39 is plugged in | The names under `/dev/serial/by-id/` do not tell two boards apart: a USB chip of this kind without a serial number has the same four on every board, and so has the SoC's on the other USB-C port, J71. Leave J71 unplugged if you can: whoever opens or closes its first port moves the SoC's reset line |
 | The port to itself | Close your terminal program before a run | Two readers of one port each get part of what the BMC prints. A port that cannot be opened ends the run `NOT READY` |
 | Python 3.8 or later and pyserial | `pip install pyserial`, or the package `python3-serial` | Without pyserial the run ends `NOT READY` |
