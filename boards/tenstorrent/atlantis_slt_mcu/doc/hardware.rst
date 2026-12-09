@@ -220,7 +220,18 @@ Implemented in WallaBMC
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sdio_mux_*`` + gpio-hogs
-     - SD slot S2 given to the SoC (all low)
+     - SD slot S2 given to the SoC (all low); the mux lines of the
+       ``sd-slot`` node, which turns them to the MCU for a job
+   * - PC8-PC12, PD2
+     - STM_SDIO_*
+     - ``sdmmc1``
+     - MCU access to SD slot S2 when the mux selects it; the ``disk`` of
+       the ``sd-slot`` node
+   * - PA9
+     - SDIO1_DET
+     - ``sdio1_det``
+     - Card detect of slot S2, assumed active low; read by the card
+       writer at the start of a job
 
 Defined in the DTS, not yet used
 --------------------------------
@@ -244,16 +255,11 @@ Defined in the DTS, not yet used
      - ``quadspi`` (disabled)
      -
      - MCU access to the boot flash when the mux selects it
-   * - PC8-PC12, PD2
-     - STM_SDIO_*
-     - ``sdmmc1`` (disabled)
-     -
-     - MCU access to SD slot S2 when the mux selects it
-   * - PA8 / PA9
-     - SDIO0_DET / SDIO1_DET
-     - ``sdio0_det`` / ``sdio1_det``
+   * - PA8
+     - SDIO0_DET
+     - ``sdio0_det``
      - In
-     - Card detect for slots S1 / S2, assumed active low
+     - Card detect for slot S1, assumed active low
    * - PD3
      - Sensor_ALERT
      - ``tmp117`` alert-gpios
@@ -679,7 +685,7 @@ the BMC's SD card writer (``sd`` shell command, ``scripts/sd-write.py``):
 ``sdmmc1`` in 4-bit mode at 24 MHz, U20 switched to the MCU (IN1 = IN2 =
 1) for the length of a write, a probe or a hold with EN released around
 each change, and card detect on PA9.
-``boards/atlantis_slt_mcu.overlay`` leaves it and ``sdmmc1`` disabled.
+``boards/atlantis_slt_mcu.overlay`` enables it and ``sdmmc1``.
 
 The writer takes the slot only while the host is off, when S2, U20 and
 the pull-ups have no power. So the node lists the rails they need
@@ -705,6 +711,12 @@ and no times between rails are specified. If the node lists every rail
 of the board's sequence, a job gives the SoC every rail, and the SoC is
 still held in reset. ``sd hold`` takes the slot and leaves the card
 alone, so that the rail, the mux lines and card detect can be measured.
+
+The first probe or write that card detect lets through turns on the
+MCU's internal pull-ups on its six SDMMC1 pins, whether a card answers
+or not, and they stay on until the BMC reboots. With the host off these
+pins then pull up against a mux that has no supply. A hold does not
+initialise the card and leaves the pins alone.
 
 The writer has not run on this board.
 
@@ -956,6 +968,33 @@ Bring-up checklist
    With J81 fitted and J51 open the x16 slot PERST# must follow it.
 #. Measure SYS_RSTN with a USB-C cable on J71 to an idle host (Known
    issues).
+#. SD card slot S2: this item and the three after it. Before the first
+   job of the SD card writer, ask whether the SoC may be held with P5V,
+   VCORE_0V8 and the outputs of the MPM54304 up and in reset, and for
+   how long: ``sd probe`` holds it so for about a second, a write for
+   as long as its image takes. Check in the datasheet of U20, a
+   TS3A27518E, that its signal pins may be at 3.3 V while it has no
+   supply: after the first probe or write that card detect lets
+   through, the MCU's pull-ups are on CMD, CLK and D0 to D3.
+#. With the host off, run ``sd hold`` on the BMC's shell: it brings up
+   steps 1 to 3 with SYS_RSTN asserted, turns the mux and leaves the
+   card alone for a minute. Measure meanwhile: 3.3 V at S2, PE8 low,
+   PG3 and PG4 high, PG5 high, and PA9 low with a card in the slot and
+   high without, which ``sd status`` reports as the BMC reads it.
+   Nothing has tried a card pushed into the slot while it is held: to
+   be careful, run it once with a card and once without. If card
+   detect reads the other way round, ``sdio1_det`` in
+   ``atlantis_mcu.dtsi`` needs ``GPIO_ACTIVE_HIGH``. Before and after:
+   PE8, PG3 and PG4 low, and DVDD_3V3 at 0 V.
+#. With a card in slot S2 that may be overwritten, run ``sd probe``:
+   the BMC also initialises the card and reads one sector. Nothing is
+   written. Afterwards, with the host off, measure DVDD_3V3 again: it
+   must be at 0 V. If it is not, the MCU's pull-ups feed the rail
+   through U20.
+#. Write an image with ``scripts/sd-write.py``, as "Writing an SD card"
+   in the README says, and have the SoC read it from slot S2: the only
+   proof that the mux gives the slot back. Which J42 setting boots from
+   SD, and from which slot, is not documented here.
 
 Feature work
 ============
@@ -970,6 +1009,6 @@ Feature work
    brought back after a BMC reset, which powers it off.
 #. TMP117 and EEPROM support on ``i2c2`` (board temperature, identity).
 #. PMBus telemetry over ``i2c4`` when J67/J68 give the bus to the MCU.
-#. QSPI flash programming and SD slot S2 access through the muxes.
+#. QSPI flash programming through its mux.
 #. RTC on the LSE crystal once Y13 is verified.
 #. Report the fault inputs and the last trip in the shell and Redfish.

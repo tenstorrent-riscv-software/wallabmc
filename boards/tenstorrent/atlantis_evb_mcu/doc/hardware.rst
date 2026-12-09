@@ -743,6 +743,10 @@ reset.
 
 The node and ``sdmmc1`` are disabled until the writer has run on an
 SLT.
+The SLT enables them. To do so here, set ``status = "okay"`` for both
+in ``boards/atlantis_evb_mcu.overlay``, where the slot's sequence starts
+with the ATX supply, and run the SD card checks of the SLT's bring-up
+checklist.
 
 I2C buses
 =========

@@ -36,4 +36,9 @@
  */
 &sd_slot {
 	power-on-sequence = <&p5v &vcore_0v8 &mpm54304>;
+	status = "okay";
+};
+
+&sdmmc1 {
+	status = "okay";
 };
