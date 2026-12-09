@@ -343,7 +343,11 @@ curl -k -u admin:admin -X PATCH -H 'Content-Type: application/json' \
 ```
 
 A console whose UART is routed away from the BMC stays listed and
-logging, and sees nothing until the UART comes back.
+logging, and sees nothing until the UART comes back; its
+SerialInterface says so, in ``Oem.WallaBMC``: ``Mux``, a link to the
+mux, ``MuxRoute``, the route that reaches the BMC, and ``Connected``,
+whether the mux is on it, and the web UI's terminal notes it when
+opened.
 
 A subsystem that needs a route for a while holds the mux on it: the
 member's ``ActiveRoute``, the route the lines are on, then differs from

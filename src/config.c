@@ -947,9 +947,13 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_bmc_wifi_cmds,
 
 static void config_bmc_console_show(const struct shell *sh, const struct console *c)
 {
-	shell_print(sh, "%s console: %u baud%s%s", c->name, c->baud,
-		    c->baud == c->default_baud ? " (devicetree)" : "",
-		    c->ready ? "" : ", not started");
+	shell_fprintf(sh, SHELL_NORMAL, "%s console: %u baud%s%s", c->name, c->baud,
+		      c->baud == c->default_baud ? " (devicetree)" : "",
+		      c->ready ? "" : ", not started");
+	if (c->mux)
+		shell_fprintf(sh, SHELL_NORMAL, ", behind mux %s%s", c->mux_label,
+			      console_connected(c) ? "" : ", routed away from the BMC");
+	shell_fprintf(sh, SHELL_NORMAL, "\n");
 }
 
 static int cmd_config_bmc_console(const struct shell *sh, size_t argc, char **argv)

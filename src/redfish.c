@@ -1420,26 +1420,44 @@ REDFISH_HANDLER(serial_interfaces, SERIAL_INTERFACES_URL,
 /*** /redfish/v1/Managers/bmc/SerialInterfaces/<console label> ***/
 
 #ifdef CONFIG_APP_CONSOLE_LOGGER
-/* Where the console is served goes in an OEM object: the schema has no property for it */
+/*
+ * Where the console is served goes in an OEM object: the schema has no
+ * property for it. A console behind a board mux adds the mux, the route
+ * that reaches the BMC and whether the mux is on it; the descriptors come
+ * in two versions for that, as a nested object cannot be shortened.
+ */
 struct redfish_serial_oem_wallabmc {
 	const char *odata_type;
 	const char *web_socket_uri;
 	int32_t raw_tcp_port;
 	const char *default_bit_rate;
+	struct redfish_link mux;
+	const char *mux_route;
+	bool connected;
 };
-static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
-				  "@odata.type", odata_type, JSON_TOK_STRING),
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
-				  "WebSocketUri", web_socket_uri, JSON_TOK_STRING),
-#endif
-#ifdef CONFIG_CONSOLE_BRIDGE
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
-				  "RawTcpPort", raw_tcp_port, JSON_TOK_NUMBER),
-#endif
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
+#define SERIAL_OEM_WALLABMC_DESCR						\
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,		\
+				  "@odata.type", odata_type, JSON_TOK_STRING),	\
+	IF_ENABLED(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL,				\
+		   (JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc, \
+					      "WebSocketUri", web_socket_uri,	\
+					      JSON_TOK_STRING),))		\
+	IF_ENABLED(CONFIG_CONSOLE_BRIDGE,					\
+		   (JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc, \
+					      "RawTcpPort", raw_tcp_port,	\
+					      JSON_TOK_NUMBER),))		\
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,		\
 				  "DefaultBitRate", default_bit_rate, JSON_TOK_STRING),
+static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
+	SERIAL_OEM_WALLABMC_DESCR
+};
+static const struct json_obj_descr serial_oem_wallabmc_mux_descr[] = {
+	SERIAL_OEM_WALLABMC_DESCR
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem_wallabmc, "Mux", mux, link_descr),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc, "MuxRoute", mux_route,
+				  JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc, "Connected", connected,
+				  JSON_TOK_TRUE),
 };
 struct redfish_serial_oem {
 	struct redfish_serial_oem_wallabmc wallabmc;
@@ -1447,6 +1465,10 @@ struct redfish_serial_oem {
 static const struct json_obj_descr serial_oem_descr[] = {
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem, "WallaBMC",
 				    wallabmc, serial_oem_wallabmc_descr),
+};
+static const struct json_obj_descr serial_oem_mux_descr[] = {
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem, "WallaBMC",
+				    wallabmc, serial_oem_wallabmc_mux_descr),
 };
 
 struct redfish_serial_interface {
@@ -1458,15 +1480,22 @@ struct redfish_serial_interface {
 	struct redfish_serial_oem oem;
 	const char *bit_rate;
 };
-static const struct json_obj_descr serial_interface_descr[] = {
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.id", odata_id, JSON_TOK_STRING),
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.type", odata_type, JSON_TOK_STRING),
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Id", id, JSON_TOK_STRING),
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Name", name, JSON_TOK_STRING),
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "InterfaceEnabled", interface_enabled, JSON_TOK_TRUE),
-	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_interface, "Oem", oem, serial_oem_descr),
+#define SERIAL_INTERFACE_DESCR(oem_descr)					\
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.id", odata_id, JSON_TOK_STRING), \
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.type", odata_type, JSON_TOK_STRING), \
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Id", id, JSON_TOK_STRING), \
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Name", name, JSON_TOK_STRING), \
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "InterfaceEnabled", interface_enabled, JSON_TOK_TRUE), \
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_interface, "Oem", oem, oem_descr), \
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "BitRate", bit_rate, JSON_TOK_STRING),
+static const struct json_obj_descr serial_interface_descr[] = {
+	SERIAL_INTERFACE_DESCR(serial_oem_descr)
 };
+static const struct json_obj_descr serial_interface_mux_descr[] = {
+	SERIAL_INTERFACE_DESCR(serial_oem_mux_descr)
+};
+BUILD_ASSERT(ARRAY_SIZE(serial_interface_mux_descr) == ARRAY_SIZE(serial_interface_descr),
+	     "one shape, encoded with the one length");
 
 /*
  * GET of any member. A get handler is not told its URL, so each member has
@@ -1474,7 +1503,7 @@ static const struct json_obj_descr serial_interface_descr[] = {
  * label and URL on.
  */
 static int serial_interface_get(struct http_resource_user_data *user_data,
-				const char *label, const char *odata_id)
+				const char *label, const char *odata_id, const char *mux_url)
 {
 	struct redfish_serial_interface serial_interface = {
 		.odata_id = odata_id,
@@ -1482,6 +1511,7 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
 		.id = label,
 		.name = label,
 	};
+	const struct json_obj_descr *descr = serial_interface_descr;
 	const struct console *c = console_find(label);
 	char bit_rate[11];
 	char default_bit_rate[11];
@@ -1502,8 +1532,13 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
 		serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
 	if (IS_ENABLED(CONFIG_CONSOLE_BRIDGE))
 		serial_interface.oem.wallabmc.raw_tcp_port = console_bridge_port(c);
-	ret = json_obj_encode(serial_interface_descr, ARRAY_SIZE(serial_interface_descr),
-			      &serial_interface,
+	if (c->mux && mux_url) {
+		serial_interface.oem.wallabmc.mux.odata_id = mux_url;
+		serial_interface.oem.wallabmc.mux_route = c->mux_route;
+		serial_interface.oem.wallabmc.connected = console_connected(c);
+		descr = serial_interface_mux_descr;
+	}
+	ret = json_obj_encode(descr, ARRAY_SIZE(serial_interface_descr), &serial_interface,
 			      user_data_json_append, user_data);
 	if (ret < 0) {
 		LOG_ERR("Failed to encode serial interface %s: %d", label, ret);
@@ -1587,11 +1622,17 @@ static int serial_interface_patch(struct http_resource_user_data *user_data, con
 #define SERIAL_INTERFACE_GET(node)	UTIL_CAT(serial_interface_get_, DT_DEP_ORD(node))
 #define SERIAL_INTERFACE_PATCH(node)	UTIL_CAT(serial_interface_patch_, DT_DEP_ORD(node))
 
+/* The console's mux resource, when it names a mux, made at build time as the URLs are */
+#define SERIAL_INTERFACE_MUX_URL(node)						\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux),				\
+		    (MUXES_URL "/" DT_PROP(DT_PHANDLE(node, mux), label)), (NULL))
+
 #define SERIAL_INTERFACE_DEFINE(node)						\
 static int SERIAL_INTERFACE_GET(node)(struct http_resource_user_data *user_data) \
 {										\
 	return serial_interface_get(user_data, DT_PROP(node, label),		\
-				    SERIAL_INTERFACE_URL(node));		\
+				    SERIAL_INTERFACE_URL(node),			\
+				    SERIAL_INTERFACE_MUX_URL(node));		\
 }										\
 static int SERIAL_INTERFACE_PATCH(node)(struct http_resource_user_data *user_data) \
 {										\
