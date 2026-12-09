@@ -305,8 +305,9 @@ actions, a BMC reboot and a firmware update, and brings the host consoles,
 the BMC shell and the JTAG chains from their websockets to local TCP ports,
 where a terminal, a YMODEM sender or OpenOCD can use them over the one
 secure connection to the BMC. It can also log a console to a file and serve
-a YMODEM receiver on the host with a file armed in advance, and sets a
-console's baud rate.
+a YMODEM receiver on the host with a file armed in advance, sets a
+console's baud rate, and it lists the board's muxes (see Board muxes) and
+routes them.
 
 ```
 export WALLABMC_PASSWORD=<password>
