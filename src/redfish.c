@@ -1623,9 +1623,10 @@ DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, SERIAL_INTERFACE_DEFINE)
 /*
  * The board's muxes, the wallabmc,mux nodes: the schema has no resource
  * for a signal router, so they are an OEM collection, linked from the
- * manager's Oem.WallaBMC. A member tells the routes a mux has, the one it
- * is on and its default; a PATCH of Route moves it, and the route is kept
- * across reboots.
+ * manager's Oem.WallaBMC. A member tells the routes a mux has, the one
+ * chosen for it and its default; a PATCH of Route moves it, and the route
+ * is kept across reboots. While a subsystem holds the mux on a route of
+ * its own, ActiveRoute and Owner tell so, and the PATCH is refused.
  */
 #ifdef CONFIG_APP_MUXES
 #define MUX_URL(node)		MUXES_URL "/" DT_PROP(node, label)
@@ -1671,8 +1672,14 @@ struct redfish_mux {
 	const char *routes[MUX_ROUTES_MAX];
 	size_t routes_len;
 	const char *route;
+	const char *active_route;
+	const char *owner;
 };
-/* Route stays last: mux_get() leaves it out while the mux is on none */
+/*
+ * The optional ones stay last, in this order: mux_get() leaves out Owner
+ * while nobody holds the mux, ActiveRoute too before a route is applied,
+ * and Route as well before one is chosen.
+ */
 static const struct json_obj_descr mux_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "@odata.id", odata_id, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "@odata.type", odata_type, JSON_TOK_STRING),
@@ -1682,6 +1689,8 @@ static const struct json_obj_descr mux_descr[] = {
 	JSON_OBJ_DESCR_ARRAY_NAMED(struct redfish_mux, "Routes", routes, MUX_ROUTES_MAX, routes_len,
 				   JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "Route", route, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "ActiveRoute", active_route, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "Owner", owner, JSON_TOK_STRING),
 };
 
 /* PATCH parses with its own descriptor: Route is the only settable property */
@@ -1713,8 +1722,14 @@ static int mux_get(struct http_resource_user_data *user_data, const char *label,
 	for (int i = 0; i < mux.routes_len; i++)
 		mux.routes[i] = mux_route_name(m, i);
 	mux.route = mux_route(m);
-	if (!mux.route)
+	mux.active_route = mux_active_route(m);
+	mux.owner = mux_owner(m);
+	if (!mux.owner)
 		descr_len--;
+	if (!mux.active_route)
+		descr_len = MIN(descr_len, ARRAY_SIZE(mux_descr) - 2);
+	if (!mux.route)
+		descr_len = MIN(descr_len, ARRAY_SIZE(mux_descr) - 3);
 
 	ret = json_obj_encode(mux_descr, descr_len, &mux, user_data_json_append, user_data);
 	if (ret < 0) {
@@ -1751,6 +1766,14 @@ static int mux_patch(struct http_resource_user_data *user_data, const char *labe
 		snprintf(message, sizeof(message), "Mux %s has no route %s", label, payload.route);
 		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
 				     "Base.1.8.PropertyValueNotInList", message);
+	}
+	if (ret == -EBUSY) {
+		/* Told without the lock: the holder may have let go since, and the lines moved */
+		const char *owner = mux_owner(m), *active = mux_active_route(m);
+
+		snprintf(message, sizeof(message), "Mux %s is held on %s by %s", label,
+			 active ? active : "no route", owner ? owner : "a subsystem");
+		return redfish_error(user_data, HTTP_409_CONFLICT, "Base.1.8.ResourceInUse", message);
 	}
 	if (ret) {
 		snprintf(message, sizeof(message), "Mux %s: route %s failed (err=%d)", label,

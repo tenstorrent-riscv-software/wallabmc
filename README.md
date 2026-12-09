@@ -337,8 +337,13 @@ curl -k -u admin:admin -X PATCH -H 'Content-Type: application/json' \
 ```
 
 A console whose UART is routed away from the BMC stays listed and
-logging, and sees nothing until the UART comes back. See
-[the bindings](dts/bindings/).
+logging, and sees nothing until the UART comes back.
+
+A subsystem that needs a route for a while holds the mux on it: the
+member's ``ActiveRoute``, the route the lines are on, then differs from
+``Route``, the choice the mux goes back to, ``Owner`` names the holder
+for as long as it holds, and the PATCH is refused with 409 until it
+lets go. The shell's listing says the same. See [the bindings](dts/bindings/).
 
 ### HTTPS certificates
 
