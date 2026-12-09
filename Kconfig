@@ -712,6 +712,21 @@ endif # JTAG_SERVER_TCP
 
 endif
 
+config APP_SD
+	bool "Write images to an SD card slot"
+	depends on DT_HAS_WALLABMC_SD_SLOT_ENABLED
+	depends on !APP_HOST_POWER_PULSE
+	default y
+	select DISK_ACCESS
+	help
+	  Write a raw image to the card in the wallabmc,sd-slot devicetree
+	  node while the host is off. Host power on is refused while the BMC
+	  has the slot. The BMC can keep the host off only on a board where
+	  it drives the host power level. So this option is not offered with
+	  a momentary power button (APP_HOST_POWER_PULSE).
+
+	  The sd shell command probes the card.
+
 # use `kernel thread stack` shell command
 config APP_STACK_DEBUG
 	bool
