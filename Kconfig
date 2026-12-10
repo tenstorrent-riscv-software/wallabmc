@@ -610,6 +610,11 @@ config POWEROFF
 	bool
 	default y if HAS_POWEROFF
 
+# The sequencer logs each step of a power on at debug level
+module = WALLABMC_POWER
+module-str = host power sequencer
+source "subsys/logging/Kconfig.template.log_config"
+
 config APP_HOST_POWER_PULSE
 	bool "Host power pin uses momentary-button (pulse) semantics"
 	default n
