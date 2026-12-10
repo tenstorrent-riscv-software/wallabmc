@@ -1,0 +1,25 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * For tests on qemu_cortex_m3, see boards/qemu_cortex_m3.md: a disk
+ * that can be made slow or faulty, between the SD slot and the RAM
+ * disk that stands in for its card.
+ */
+
+/ {
+	/*
+	 * A card of 8 GiB and four sectors: the RAM disk's first two
+	 * sectors are its start, the other two its end
+	 */
+	test_disk: test-disk {
+		compatible = "wallabmc,test-disk";
+		disk-name = "TEST";
+		backing = "SD";
+		gap-sectors = <0x1000000>;
+	};
+
+	sd-slot {
+		disk = <&test_disk>;
+	};
+};

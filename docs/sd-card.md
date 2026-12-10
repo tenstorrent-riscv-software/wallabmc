@@ -362,6 +362,7 @@ enabled.
 | --- | --- | --- | --- |
 | [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no card image, on a RAM disk: a probe, a hold, a dump, a write of two bytes, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
 | [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` build with the Redfish server and without the boot flash writer | The HTTP endpoints over plain HTTP: card images that are sent whole, in pieces, cut, aborted or turned down, HTTP/2, the shell's `sd` commands during an upload, and `sd-write.py` | no |
+| [run_qemu_hexdump.py](../scripts/run_qemu_hexdump.py) | A `qemu_cortex_m3` build with the test disk of `sim/test-devices` | The `hexdump` command: dumps and writes at both ends of a card of 8 GiB, their limits and refusals, reads and writes that fail, a card that stalls, and two shells at once | no |
 | [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card, over HTTPS: the tests of the set `firmware`, which `test-sd.py --list` names | no |
 | [run_sd_selftest.py](../scripts/bringup/run_sd_selftest.py) | No board. pyserial, as the test itself | `test-sd.py` itself, against the simulated board [sd_sim.py](../scripts/bringup/sd_sim.py). It does not run `src/sd.c` | no |
 
@@ -376,7 +377,11 @@ That run needs `qemu-system-arm` and `telnet`, and this computer's
 port 5023 free. Then make the build for `run_qemu_sd.py` and run that
 test: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#sd-card-writer)
 has both lines. That build has no TLS, so neither QEMU test sends a
-card image over HTTPS.
+card image over HTTPS. After a change to the `hexdump` command or to
+the jobs behind it, make the build for `run_qemu_hexdump.py` as well
+and run that test:
+[qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#hexdump-command) has
+its lines too.
 
 With a board, run `scripts/bringup/test-sd.py -k --tty TTY BMC firmware`.
 `BMC` is the BMC's address and `TTY` its serial console, where the
