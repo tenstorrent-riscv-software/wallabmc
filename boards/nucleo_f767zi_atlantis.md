@@ -21,6 +21,17 @@ shell command, Redfish, wallabmctl and the web terminal, and routing it
 to `usb` or `header` only has the consoles report that they do not reach
 the BMC; they keep working.
 
+### SPI NOR
+
+Atlantis keeps the `image-1` and `image-scratch` partitions of a firmware
+update on a SPI NOR, and a Nucleo can carry one too: a 16 MB chip on
+`spi1`, SCK, MISO and MOSI on CN7 D23, D25 and D22 (PB3, PB4 and PB5),
+chip select on D10 (PD14). Not every
+Nucleo has it wired, so `boards/nucleo_f767zi_atlantis.overlay` leaves
+the `nor_flash` node disabled and the partitions out; the `#if 0` block
+there and the options in `boards/nucleo_f767zi_atlantis.conf` enable
+them for DFU.
+
 ### Building
 ```
 cd wallabmc
