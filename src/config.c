@@ -998,10 +998,10 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_host_cmds,
 );
 
 /*
- * Items in the configuration flash, by the names "config show -f" uses.
- * CFG_VERSION isn't listed, it's managed by config_init(). Wi-Fi items
- * are listed even without CONFIG_APP_WIFI, they may still be in flash
- * from another build.
+ * Items in the configuration flash, by the names "config show -f" and
+ * "config clear" use. CFG_VERSION isn't listed, it's managed by
+ * config_init(). Wi-Fi items are listed even without CONFIG_APP_WIFI,
+ * they may still be in flash from another build.
  */
 enum config_item_type {
 	CFG_TYPE_STR,		/* C string, stored without its NUL */
@@ -1149,6 +1149,102 @@ static int cmd_config_show(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static void config_item_name_get(size_t idx, struct shell_static_entry *entry)
+{
+	entry->syntax = idx < ARRAY_SIZE(config_items) ? config_items[idx].name : NULL;
+	entry->handler = NULL;
+	entry->help = NULL;
+	entry->subcmd = NULL;
+}
+
+SHELL_DYNAMIC_CMD_CREATE(dsub_config_item_name, config_item_name_get);
+
+static const char *config_item_name(uint16_t id)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(config_items); i++) {
+		if (config_items[i].id == id)
+			return config_items[i].name;
+	}
+
+	return "unknown";
+}
+
+static int config_item_lookup(const char *name)
+{
+	char *end;
+	unsigned long id;
+
+	for (size_t i = 0; i < ARRAY_SIZE(config_items); i++) {
+		if (!strcmp(name, config_items[i].name))
+			return config_items[i].id;
+	}
+
+	/* Allow a raw ID, eg. for an item that's no longer used */
+	id = strtoul(name, &end, 0);
+	if (end == name || *end != '\0' || id == 0 || id > UINT16_MAX)
+		return -EINVAL;
+
+	return id;
+}
+
+#define CMD_HELP_CLEAR_ITEM						\
+	"Mark one item deleted in the configuration flash. The data is not\n"	\
+	"erased, it stays in flash until NVS garbage collects its sector,\n"	\
+	"use clear_and_reboot to erase it. The running value is unchanged,\n"	\
+	"the item gets its default at the next boot.\n"			\
+	"\"config show -f\" shows the items in flash.\n"			\
+	"Usage: config clear <item|id>"
+
+static int cmd_config_clear_item(const struct shell *sh, size_t argc, char **argv)
+{
+	ssize_t rc;
+	int id;
+
+	ARG_UNUSED(argc);
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	id = config_item_lookup(argv[1]);
+	if (id < 0) {
+		shell_error(sh, "unknown config item %s", argv[1]);
+		return id;
+	}
+
+	if (id == CFG_VERSION) {
+		shell_error(sh, "the config version can't be cleared");
+		return -EINVAL;
+	}
+
+	/*
+	 * Like config_clear(), test fs_enabled() rather than config_use_fs,
+	 * so items can be cleared from a config that failed to load.
+	 */
+	if (!fs_enabled()) {
+		shell_error(sh, "no persistent config storage");
+		return -ENODEV;
+	}
+
+	/*
+	 * A zero length NVS write appends a record marking the item
+	 * deleted. The old data isn't erased, it stays in flash until NVS
+	 * garbage collects its sector.
+	 */
+	rc = fs_key_write(id, NULL, 0);
+	if (rc < 0) {
+		shell_error(sh, "could not clear config item %s (err=%zd)", argv[1], rc);
+		return rc;
+	}
+
+	shell_info(sh, "Config item %s (id %d) marked deleted, reboot to use its default",
+		   config_item_name(id), id);
+	shell_info(sh, "The old data is still in flash, \"config clear_and_reboot\" erases it");
+
+	return 0;
+}
+
 static int cmd_config_clear(const struct shell *sh, size_t argc, char **argv)
 {
 	int rc;
@@ -1176,6 +1272,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_cmds,
 	SHELL_CMD_ARG(show, NULL, CMD_HELP_SHOW, cmd_config_show, 1, 1),
 	SHELL_CMD(bmc,	&sub_config_bmc_cmds, "BMC configuration commands.", NULL),
 	SHELL_CMD(host,	&sub_config_host_cmds, "Host configuration commands.", NULL),
+	SHELL_CMD_ARG(clear, &dsub_config_item_name, CMD_HELP_CLEAR_ITEM, cmd_config_clear_item, 2, 0),
 	SHELL_CMD(clear_and_reboot, NULL, "Clear configuration and reboot system.", &cmd_config_clear),
 	SHELL_SUBCMD_SET_END
 );

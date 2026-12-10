@@ -102,9 +102,24 @@ nucleo_f767zi and its atlantis variant the blue button, and on the Atlantis
 boards button B2. Everything goes back to its default, and a new HTTPS key
 is generated.
 
+`config clear <item>` marks one item deleted, eg. `config clear
+bmc_hostname`. The item names are the ones `config show -f` uses, and tab
+completion lists them. A numeric ID from `enum config_id` also works, eg.
+for an item that's no longer used. The configuration version can't be
+cleared. The running value isn't changed, the item gets its default at the
+next boot, unless it's set again before then. `config show -f` shows the
+item as not stored straight away.
+
+`config clear <item>` doesn't erase the item's data. Like any NVS delete,
+it appends a record saying the item is deleted, and the old data stays in
+flash until its sector is garbage collected, see above. Anyone who can
+read the flash can still read it. Use `config clear_and_reboot` to erase
+it, eg. to remove a password or key.
+
 If the configuration can't be used at boot, eg. the version can't be
 written, the BMC logs an error and runs with the defaults, without saving
-changes. `config clear_and_reboot` still works then, and clears it. If the
+changes. `config clear_and_reboot` and `config clear <item>` still work
+then, and clear it. If the
 partition can't be mounted at all, the BMC also runs with the defaults.
 
 Erasing the whole chip, or changing the flash layout so the partition
