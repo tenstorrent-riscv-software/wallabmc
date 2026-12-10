@@ -68,6 +68,7 @@ DT_FOREACH_STATUS_OKAY(wallabmc_mux, MUX_ROUTES_DEFINE)
 	.nroutes = ARRAY_SIZE(MUX_ROUTES(node)),				\
 	.default_route = DT_PROP_OR(node, default_route, NULL),			\
 	.off = DT_PROP(node, off_state),						\
+	.host_route = DT_PROP_OR(node, host_route, NULL),			\
 	.wanted = -1,								\
 	.route = -1,								\
 },
@@ -153,6 +154,40 @@ void mux_status(const struct mux *m, const char **route, const char **active, co
 const char *mux_default_route(const struct mux *m)
 {
 	return mux_route_name(m, default_index(m));
+}
+
+static int mux_lines_set(struct mux *m, int i);
+
+int muxes_host_power_check(void)
+{
+	int rc = 0;
+
+	k_mutex_lock(&muxes_lock, K_FOREVER);
+	for (int i = 0; i < NMUX; i++) {
+		struct mux *m = &muxes[i];
+		const char *active;
+
+		if (!m->host_route)
+			continue;
+		/* Lines a failed change left on no route get another go at the route chosen */
+		if (m->ready && m->route < 0 && !m->owner && m->wanted >= 0 &&
+		    !mux_lines_set(m, m->wanted))
+			LOG_INF("%s: %s, for the host", m->name, mux_route_name(m, m->wanted));
+		active = m->route < 0 ? NULL : mux_route_name(m, m->route);
+		if (active && !strcmp(active, m->host_route))
+			continue;
+		if (m->owner) {
+			LOG_ERR("%s is held on %s by %s, not on %s: host power on refused",
+				m->name, active ? active : "no route", m->owner, m->host_route);
+			rc = -EBUSY;
+		} else {
+			LOG_WRN("%s is on %s, not %s: the host starts without it",
+				m->name, active ? active : "no route", m->host_route);
+		}
+	}
+	k_mutex_unlock(&muxes_lock);
+
+	return rc;
 }
 
 /*
@@ -300,6 +335,8 @@ int muxes_init(void)
 		}
 		if (m->default_route && route_index(m, m->default_route) < 0)
 			LOG_ERR("%s: default route %s does not exist", m->name, m->default_route);
+		if (m->host_route && route_index(m, m->host_route) < 0)
+			LOG_ERR("%s: host route %s does not exist", m->name, m->host_route);
 		m->wanted = wanted[i] >= 0 ? wanted[i] : default_index(m);
 		if (!m->ready) {
 			rc = -ENODEV;

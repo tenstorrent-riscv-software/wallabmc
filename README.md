@@ -330,7 +330,12 @@ isolates it (``Off``); the mux on SD slot S2 is the card writer's, not
 one of these. The P550 has "UART", ``BMC`` or ``USB``. Each mux takes
 its saved route at boot, or its devicetree default, and keeps a change
 across reboots;
-``config clear_and_reboot`` restores the defaults. On the BMC shell,
+``config clear_and_reboot`` restores the defaults. A mux the host needs
+on one route, the boot flash on ``SoC``, says so in its devicetree
+``host-route``: ``power on`` is refused while a subsystem holds it
+elsewhere, and logs a warning when it was routed elsewhere, since the
+host may boot some other way; a mux a failed change left on no route
+is put back on its route first. On the BMC shell,
 ``mux`` lists the muxes, ``mux UART`` shows one and ``mux UART USB``
 routes it. Redfish lists them under
 ``/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes``, linked from the

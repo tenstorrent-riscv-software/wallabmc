@@ -225,6 +225,7 @@
 		mux-state-names = "SoC", "BMC";
 		off-state;
 		default-route = "SoC";
+		host-route = "SoC";
 	};
 
 	/*
