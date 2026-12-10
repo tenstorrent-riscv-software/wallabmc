@@ -339,7 +339,7 @@ static const char *ip4_atos(uint32_t a)
 
 	if (inet_ntop(AF_INET, &addr, ip4_str, sizeof(ip4_str)) == NULL) {
 		LOG_ERR("Could not convert IPv4 address 0x%08x to str", a);
-		return NULL;
+		return "(invalid)";
 	}
 
 	return ip4_str;
