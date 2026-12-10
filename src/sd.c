@@ -71,7 +71,7 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
 #define SD_ROOM_MS	5000	/* sd_write_data() waits this long for room */
 #define SD_STALL_MS	15000	/* a job that has not moved for this long is stalled */
 #define SD_HOLD_MAX_S	600	/* the longest "sd hold" */
-#define SD_PEEK_S	30	/* sd_peek() waits this long for its bytes */
+#define SD_PEEK_S	30	/* sd_peek() and sd_poke() wait this long */
 #define SD_PRIO		K_LOWEST_APPLICATION_THREAD_PRIO
 /* The lowest cooperative priority, to start a read: see sd_card_read() */
 #define SD_READ_PRIO	K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1)
@@ -88,11 +88,12 @@ BUILD_ASSERT(!IS_ENABLED(CONFIG_KERNEL_COHERENCE), "the SD writer's pipe needs K
 BUILD_ASSERT(!IS_ENABLED(CONFIG_CRC_HW_HANDLER),
 	     "the SD writer needs the software CRC-32: CONFIG_CRC_HW_HANDLER=n");
 
-/* What sd_peek() asks of a job, and where the job answers */
+/* What sd_peek() or sd_poke() asks of a job, and where the job answers */
 struct sd_peek {
 	uint64_t off;		/* bytes of the card from here on */
 	size_t len;
-	uint8_t *data;		/* where they go */
+	uint8_t *data;		/* where they go, or */
+	const uint8_t *poke;	/* the bytes to write there */
 	struct k_sem done;	/* the job is over */
 	int ret;		/* how it ended: 0 or -errno */
 	const char *error;
@@ -136,6 +137,7 @@ struct sd_slot {
 		uint16_t hold;	/* seconds to hold the slot, card left alone */
 		size_t peek;	/* bytes to read at off for sd_peek() */
 		uint64_t off;
+		bool poke;	/* sd_poke(): the bytes are written, not read */
 	} job;
 
 	/* What sd_get_status() reads. The sd thread writes each as it goes. */
@@ -161,9 +163,10 @@ struct sd_slot {
 	uint64_t got;		/* image bytes that the caller has brought */
 
 	/*
-	 * The caller of sd_peek() that waits for the job, or NULL: the job
-	 * is no peek, or its caller has stopped waiting. What this points
-	 * to is on that caller's stack, so it is only used under lock.
+	 * The caller of sd_peek() or sd_poke() that waits for the job, or
+	 * NULL: the job is no peek, or its caller has stopped waiting. What
+	 * this points to is on that caller's stack, so it is only used
+	 * under lock.
 	 */
 	struct sd_peek *peek;
 };
@@ -696,6 +699,59 @@ static int sd_probe(struct sd_slot *slot, const char **error)
 }
 
 /*
+ * Put the next n bytes of sd_poke() into the sector that buf holds,
+ * from skip on, write the sector and read it back. The rest of the
+ * sector goes back as it was read, and all of it is compared: what the
+ * caller did not bring went through the BMC too. got is how many bytes
+ * the sectors before had. sector0 is free: only an image uses it.
+ *
+ * An abort is acted on before the sector is written, not between its
+ * write and its check.
+ */
+static int sd_poke_sector(struct sd_slot *slot, uint32_t sector, size_t skip,
+			  size_t got, size_t n, const char **error)
+{
+	bool waits;
+	int ret;
+
+	k_mutex_lock(&slot->lock, K_FOREVER);
+	waits = slot->peek != NULL;
+	if (waits) {
+		memcpy(slot->buf + skip, slot->peek->poke + got, n);
+	}
+	k_mutex_unlock(&slot->lock);
+	if (!waits) {
+		/* The caller took its bytes along: write nothing more */
+		*error = "given up";
+		return -ECANCELED;
+	}
+
+	ret = sd_job_write(slot, slot->buf, sector, 1, error);
+	if (ret < 0) {
+		return ret;
+	}
+
+	/*
+	 * Not sd_job_read(): a sector that is written is read back also
+	 * after an abort, which the read of the next sector then sees
+	 */
+	sd_tick(slot);
+	if (sd_card_read(slot, slot->sector0, sector, 1) < 0) {
+		/* Unlike a read that fails before the sector is changed */
+		*error = "sector written, read back failed";
+		return -EIO;
+	}
+
+	if (memcmp(slot->sector0, slot->buf, SD_SECTOR) != 0) {
+		LOG_ERR("%s: sector %u read back differently", slot->name, sector);
+		*error = "verify mismatch";
+		return -EILSEQ;
+	}
+
+	return 0;
+}
+
+/*
  * Give the caller of sd_peek() the n bytes at buf, got bytes into its
  * data. Under the lock: the caller may stop waiting at any time, and
  * its data is then no longer there.
@@ -711,7 +767,8 @@ static void sd_peek_give(struct sd_slot *slot, const uint8_t *buf, size_t got, s
 
 /*
  * Read the job's bytes for sd_peek(), a sector at a time: they may
- * start anywhere in a sector and end in the next.
+ * start anywhere in a sector and end in the next. For sd_poke() each
+ * of these sectors is changed and written instead.
  */
 static int sd_peek_job(struct sd_slot *slot, const char **error)
 {
@@ -729,6 +786,11 @@ static int sd_peek_job(struct sd_slot *slot, const char **error)
 		return -ERANGE;
 	}
 
+	if (slot->job.poke) {
+		LOG_INF("%s: writing %u bytes at 0x%llx", slot->name,
+			(unsigned int)len, off);
+	}
+
 	for (size_t got = 0; got < len;) {
 		uint32_t sector = (off + got) / SD_SECTOR;
 		size_t skip = (off + got) % SD_SECTOR;
@@ -738,7 +800,14 @@ static int sd_peek_job(struct sd_slot *slot, const char **error)
 		if (ret < 0) {
 			return ret;
 		}
-		sd_peek_give(slot, slot->buf + skip, got, n);
+		if (slot->job.poke) {
+			ret = sd_poke_sector(slot, sector, skip, got, n, error);
+			if (ret < 0) {
+				return ret;
+			}
+		} else {
+			sd_peek_give(slot, slot->buf + skip, got, n);
+		}
 		got += n;
 	}
 
@@ -832,7 +901,7 @@ static void sd_thread_fn(void *a, void *b, void *c)
 		slot->error = error;
 		slot->result = ret;
 		if (slot->peek != NULL) {
-			/* The caller of sd_peek() still waits: wake it */
+			/* The caller of sd_peek() or sd_poke() still waits: wake it */
 			slot->peek->error = error;
 			slot->peek->ret = ret;
 			k_sem_give(&slot->peek->done);
@@ -882,6 +951,7 @@ static int sd_start(struct sd_slot *slot, uint64_t size, unsigned int hold,
 	slot->job.hold = hold;
 	slot->job.peek = peek != NULL ? peek->len : 0;
 	slot->job.off = peek != NULL ? peek->off : 0;
+	slot->job.poke = peek != NULL && peek->poke != NULL;
 	slot->peek = peek;
 
 	slot->got = 0;
@@ -1037,9 +1107,9 @@ static const char *sd_start_error(int err)
 }
 
 /*
- * Start the peek and sleep until its job is over. If that takes too
- * long, take the caller's block away from the job, which then has
- * nowhere to put what it reads.
+ * Start the peek or the poke and sleep until its job is over. If that
+ * takes too long, take the caller's block away from the job, which then
+ * has nowhere to put what it reads and no more bytes to write.
  */
 static int sd_peek_run(struct sd_slot *slot, struct sd_peek *peek, const char **error)
 {
@@ -1076,6 +1146,13 @@ static int sd_peek_run(struct sd_slot *slot, struct sd_peek *peek, const char **
 int sd_peek(uint64_t offset, uint8_t *data, size_t len, const char **error)
 {
 	struct sd_peek peek = { .off = offset, .len = len, .data = data };
+
+	return sd_peek_run(&sd_slots[0], &peek, error);
+}
+
+int sd_poke(uint64_t offset, const uint8_t *data, size_t len, const char **error)
+{
+	struct sd_peek peek = { .off = offset, .len = len, .poke = data };
 
 	return sd_peek_run(&sd_slots[0], &peek, error);
 }

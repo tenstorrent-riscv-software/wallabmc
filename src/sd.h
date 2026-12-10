@@ -28,7 +28,7 @@ struct sd_status {
 	int card_detect;	/* 1 present, 0 absent, -ENODATA not wired or not read */
 	bool boot_sig;		/* the job was a probe that found 55 AA in sector 0 */
 	bool hold;		/* the job is, or was, a hold */
-	bool peek;		/* the job is, or was, an sd_peek() */
+	bool peek;		/* the job is, or was, an sd_peek() or sd_poke() */
 };
 
 #ifdef CONFIG_APP_SD
@@ -96,6 +96,21 @@ void sd_get_status(struct sd_status *st);
  * or what the job failed with, as sd_get_status() has it
  */
 int sd_peek(uint64_t offset, uint8_t *data, size_t len, const char **error);
+
+/*
+ * Write the len bytes of data to the card, from byte offset on: what
+ * "hexdump write" does. A job of the slot's thread reads each sector
+ * that has some of them, changes it, writes it and reads it back, and
+ * the caller sleeps until that job is over, as for sd_peek(). Only
+ * these bytes change. They may lie in several sectors, which are
+ * written one after the other: a job that fails has written none, some
+ * or all of them.
+ *
+ * Returns 0 once the card has read back right, or a negative errno
+ * with *error set, as sd_peek(). After -ETIMEDOUT the job writes no
+ * further sector.
+ */
+int sd_poke(uint64_t offset, const uint8_t *data, size_t len, const char **error);
 #else
 static inline int sd_slot_init(void) { return 0; }
 #endif
