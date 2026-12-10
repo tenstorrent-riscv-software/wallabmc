@@ -4,7 +4,8 @@
  *
  * For tests on qemu_cortex_m3, see boards/qemu_cortex_m3.md: a disk
  * that can be made slow or faulty, between the SD slot and the RAM
- * disk that stands in for its card.
+ * disk that stands in for its card, and such a flash between the boot
+ * flash writer and the simulated flash.
  */
 
 / {
@@ -21,5 +22,16 @@
 
 	sd-slot {
 		disk = <&test_disk>;
+	};
+
+	test_flash: test-flash {
+		compatible = "wallabmc,test-flash";
+		backing = <&sim_flash>;
+		/* As the simulated flash: the first job starts the driver */
+		zephyr,deferred-init;
+	};
+
+	boot-nor {
+		flash = <&test_flash>;
 	};
 };

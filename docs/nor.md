@@ -432,6 +432,7 @@ the writer took there on 2026-12-11.
 | --- | --- | --- | --- |
 | [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no image, on a simulated flash: a probe, a write of four bytes and a dump, a hold, the mux held meanwhile, as its lines and the `mux` command show, host power on refused meanwhile, a job of either writer that keeps the other writer's jobs out | yes |
 | [run_qemu_nor.py](../scripts/run_qemu_nor.py) | A `qemu_cortex_m3` build with the Redfish server and without the SD card writer | The HTTP endpoints over plain HTTP: images that are sent whole, in pieces, at an offset, cut, aborted or turned down, with the simulated flash read out of the machine's memory and compared with what was sent, HTTP/2, the shell's `nor` commands during an upload, and `nor-write.py` | no |
+| [run_qemu_hexdump.py](../scripts/run_qemu_hexdump.py) | A `qemu_cortex_m3` build with the test flash of `sim/test-devices` | The `hexdump` command: dumps of the flash and writes to it, with and without an erase, their limits and refusals, reads and writes that fail, a flash that stalls, and two shells at once | no |
 | [test-nor.py](../scripts/bringup/test-nor.py) `--tty TTY BMC firmware` | A board whose flash the BMC can reach, and its console. **The flash is overwritten** | What the writer does with requests, on hardware and with a real flash, over HTTPS: the tests of the set `firmware`, which `test-nor.py --list` names | no |
 | [run_nor_selftest.py](../scripts/bringup/run_nor_selftest.py) | No board. pyserial, as the test itself | `test-nor.py` itself, against the simulated board [nor_sim.py](../scripts/bringup/nor_sim.py). It does not run `src/nor.c` | no |
 
@@ -447,12 +448,22 @@ port 5023 free. Then make the build for `run_qemu_nor.py` and run that
 test: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#boot-flash-writer)
 has both lines. That build has no TLS, so neither QEMU test sends an
 image over HTTPS. The simulated flash has no ID, always answers and
-never fails, and its sectors are of 512 bytes. So no QEMU test takes
-the firmware through an ID and its size check, a sector of 4 KiB, a
-flash that does not answer, a failed transfer or a read-back that
-differs. No test makes the firmware end a job with `flash mux held`
-or `flash mux not routed` either: each was made to happen by hand,
-on QEMU, on 2026-12-17.
+never fails, and its sectors are of 512 bytes. So these two tests do
+not take the firmware through an ID and its size check, a sector of
+4 KiB, a flash that does not answer, a failed transfer or a read-back
+that differs. No test makes the firmware end a job with
+`flash mux held` or `flash mux not routed` either: each was made to
+happen by hand, on QEMU, on 2026-12-17. `run_qemu_hexdump.py` has a
+test flash in front of the simulated one, which fails a read or a
+write and answers late when the test asks for it. With writes of a few
+bytes it takes the writer's sector code through a failed read, a
+failed write, a write that fails after its erase, and a flash that
+answers after 36 s:
+[qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#hexdump-command) has
+its build. The test flash has no ID either, keeps the sectors of 512
+bytes and returns what the simulated flash holds. So no QEMU test
+takes the firmware through an ID and its size check, a sector of
+4 KiB or a read-back that differs.
 
 With a board, run `scripts/bringup/test-nor.py -k --tty TTY BMC firmware`.
 `BMC` is the BMC's address and `TTY` its serial console, where the
