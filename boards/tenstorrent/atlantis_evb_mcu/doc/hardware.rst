@@ -119,12 +119,12 @@ Implemented in WallaBMC
        (TCP port 22, ``/console/host``)
    * - PD15
      - SYS_UART_SEL0
-     - ``sys_uart_sel0``, ``mux-select`` of both consoles
-     - UART mux S0, driven high while WallaBMC runs
+     - ``host_uart_mux``, the ``Uart`` mux
+     - UART mux S0, high on the ``bmc`` route (see Host console UART mux)
    * - PD14
      - SYS_UART_SEL1
-     - ``sys_uart_sel1`` + gpio-hog
-     - UART mux S1, held low
+     - ``host_uart_mux`` + gpio-hog
+     - UART mux S1, low on the ``bmc`` and ``usb`` routes and through MCUboot
    * - PG15
      - LED DS4
      - ``green_led`` / ``status-led``
@@ -250,8 +250,8 @@ Implemented in WallaBMC
      - Level-shifted link to SoC I2C0 (enabled, unused)
    * - PE5, PE6, PE7
      - QSPI_MUX_EN, IN1, IN2
-     - ``qspi_mux_*`` + gpio-hogs
-     - Boot flash given to the SoC (all low)
+     - ``boot_flash_mux``, the ``BootFlash`` mux, + gpio-hogs
+     - Boot flash to the SoC by default (all low), see Boot flash and SD muxes
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sdio_mux_*`` + gpio-hogs
@@ -373,11 +373,16 @@ SN74CB3Q3253 muxes U82/U83 with the SLT encoding:
 
 The selects have 4.7K pull-ups to P3V3 (R726/R727); the 499R grounding
 resistors are not fitted and there is no DIP switch, so the muxes idle at
-11 until the MCU drives them. WallaBMC hogs SEL1 low and drives SEL0 high
-as the ``mux-select`` of both console nodes at init, so while the BMC
-runs both SoC UARTs are on the MCU and the USB channels see nothing.
-Each is a ``wallabmc,console-uart`` node with its own log, raw TCP port
-and web terminal. UART1 is the Ascalon OpenSBI/Linux console (ttyS0, 115200
+11 until the MCU drives them. WallaBMC routes them as its ``Uart`` mux,
+a ``wallabmc,mux`` node (see ``dts/bindings``) with the routes ``bmc``
+(01), ``usb`` (00) and ``header`` (10), on ``bmc`` by default: while the
+BMC runs both SoC UARTs are on the MCU and the USB channels see nothing.
+``mux Uart usb`` on the BMC shell, or a Redfish PATCH of the mux, gives
+them to the FT4232 instead, and the choice is kept across reboots. SEL1
+is hogged low so that through MCUboot, which runs no mux driver, the
+pull-up on SEL0 alone picks the MCU. Each UART is a
+``wallabmc,console-uart`` node with its own log, raw TCP port and web
+terminal. UART1 is the Ascalon OpenSBI/Linux console (ttyS0, 115200
 8N1 in the Linux ``atlantis-evb.dts``): ``console_host``, TCP
 port 22 and ``/console/host``. UART0 is the console and Ymodem image
 loader of the RCPU boot ROM and of HILT, the first-stage boot loader (FSBL),
@@ -721,10 +726,13 @@ path cannot assert it; the BMC (01) and header J73 (10) can.
 Boot flash and SD muxes
 =======================
 
-The same TS3A27518E muxes and control scheme as the SLT: U21 for the
-MX25L12833F boot flash (PE5 EN, PE6/PE7 IN1/IN2) and U20 for SD
-slot S2 (PE8 EN, PG3/PG4). WallaBMC hogs all six lines low so
-the SoC owns both. The SLT's strap headers are gone: QSPI_MUX_IN1/IN2 have
+TS3A27518E muxes: U21 for the MX25L12833F boot flash (PE5 EN, PE6/PE7
+IN1/IN2) and U20 for SD slot S2 (PE8 EN, PG3/PG4 IN1/IN2), as on the
+SLT. WallaBMC hogs all six lines low so the SoC owns both, and routes
+the flash as its ``BootFlash`` mux, with the routes ``soc`` and ``bmc``
+and the state ``off``, as the SLT's Boot flash mux describes; the SD
+lines are the ``sd-slot`` node's. The SLT's strap headers are gone:
+QSPI_MUX_IN1/IN2 have
 4.7K pull-ups to P3V3 (R511/R513) that the hogs override, and the SD mux
 inputs have no pulls. Slot S1 is wired straight to SoC SDIO0; both slots
 gained ESD diodes. U21 and the flash are on P3V3, U20 and the slots on

@@ -90,12 +90,12 @@ Implemented in WallaBMC
        (TCP port 22, ``/console/host``)
    * - PD15
      - SYS_UART_SEL0
-     - ``sys_uart_sel0``, ``mux-select`` of both consoles
-     - UART mux S0, driven high while WallaBMC runs
+     - ``host_uart_mux``, the ``Uart`` mux
+     - UART mux S0, high on the ``bmc`` route (see Host console UART mux)
    * - PD14
      - SYS_UART_SEL1
-     - ``sys_uart_sel1`` + gpio-hog
-     - UART mux S1, held low
+     - ``host_uart_mux`` + gpio-hog
+     - UART mux S1, low on the ``bmc`` and ``usb`` routes and through MCUboot
    * - PG15
      - LED DS4
      - ``green_led`` / ``status-led``
@@ -215,8 +215,8 @@ Implemented in WallaBMC
      - Level-shifted link to SoC I2C2 (enabled, unused)
    * - PE5, PE6, PE7
      - QSPI_MUX_EN, IN1, IN2
-     - ``qspi_mux_*`` + gpio-hogs
-     - Boot flash given to the SoC (all low)
+     - ``boot_flash_mux``, the ``BootFlash`` mux, + gpio-hogs
+     - Boot flash to the SoC by default (all low), see Boot flash and SD muxes
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sdio_mux_*`` + gpio-hogs
@@ -346,10 +346,16 @@ select lines:
      - nothing (SoC RX lines float)
 
 Both lines have 4.7K pull-ups and a DIP switch (SW4) that grounds them
-through 499R when ON. WallaBMC hogs SEL1 low and drives SEL0 high as
-the ``mux-select`` of both console nodes at init, so while the BMC runs
-both SoC UARTs are on the MCU and the USB channels see nothing. Each is
-a ``wallabmc,console-uart`` node with its own log, raw TCP port and web
+through 499R when ON. WallaBMC routes them as its ``Uart`` mux, a
+``wallabmc,mux`` node (see ``dts/bindings``) with the routes ``bmc``
+(01), ``usb`` (00) and ``header`` (10), on ``bmc`` by default: while the
+BMC runs both SoC UARTs are on the MCU and the USB channels see nothing.
+``mux Uart usb`` on the BMC shell, or a Redfish PATCH of the mux, gives
+them to the FT4232 instead, and the choice is kept across reboots. SEL1
+is hogged low so that through MCUboot, which runs no mux driver, SEL0
+alone chooses: the MCU with SW4 section 1 off (its pull-up), the
+FT4232 with it on. Each UART is a
+``wallabmc,console-uart`` node with its own log, raw TCP port and web
 terminal. UART1 is the Ascalon OpenSBI/Linux console (ttyS0, 115200 8N1
 in the Linux ``atlantis-evb.dts``): ``console_host``, TCP port
 22 and ``/console/host``. UART0 is the console and Ymodem image loader
@@ -672,10 +678,14 @@ Boot flash and SD muxes
   EN (PE5) is pulled up, so the flash is isolated from everyone until the
   MCU drives it low; IN1/IN2 (PE6/PE7) both low route it to the SoC, both
   high to the MCU QUADSPI. Never drive IN1 and IN2 differently (it splits
-  the bus). WallaBMC hogs all three low so the SoC can boot from NOR as
-  soon as it is released from reset, in MCUboot as well as the app. The
-  ``quadspi`` node is defined but disabled; programming the flash from the
-  BMC is a follow-up.
+  the bus): a change of route raises EN first and lowers it last. WallaBMC
+  hogs all three low so the SoC can boot from NOR as soon as it is
+  released from reset, in MCUboot as well as the app, and routes the flash
+  as its ``BootFlash`` mux, with the routes ``soc`` and ``bmc`` and the
+  state ``off`` (EN high) and ``soc`` the default; take it with
+  ``mux BootFlash bmc`` only while the SoC is off or not running from NOR.
+  The ``quadspi`` node is defined but disabled; programming the flash from
+  the BMC is a follow-up.
 - **SD**: slot S1 is wired straight to SoC SDIO0 (the MCU sees only its
   card detect on PA8). Slot S2 is behind U20 with the same control scheme
   (PE8 EN, PG3/PG4 IN); WallaBMC hogs them low so S2 belongs to SoC SDIO1.
