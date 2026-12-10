@@ -29,6 +29,7 @@ struct mux {
 	int nroutes;
 	const char *default_route;		/* its name, NULL for the first */
 	bool off;				/* opens: off is a choice beside the routes, and a change of route goes through it */
+	const char *host_route;			/* the route the host needs, NULL when it needs none */
 	int wanted;				/* index of the route chosen, saved or default; -1 before init */
 	int route;				/* index of the route applied, -1 before any */
 	const char *owner;			/* who holds the mux on a route of their own, NULL when nobody */
@@ -52,6 +53,12 @@ const char *mux_active_route(const struct mux *m);
 const char *mux_owner(const struct mux *m);
 /* The route a mux takes at boot when none is saved */
 const char *mux_default_route(const struct mux *m);
+/*
+ * Whether the muxes let the host power on: -EBUSY while a subsystem
+ * holds a mux with a host-route on another route; 0 otherwise, with a
+ * warning logged for each such mux that the user has routed elsewhere.
+ */
+int muxes_host_power_check(void);
 /*
  * Choose a route for a mux, put it on it and save it: -EINVAL for no such
  * route, -EBUSY while someone holds the mux. A route made but not saved
@@ -85,6 +92,11 @@ static inline bool mux_has_route(const struct mux *m, const char *route)
 static inline const char *mux_active_route(const struct mux *m)
 {
 	return NULL;
+}
+
+static inline int muxes_host_power_check(void)
+{
+	return 0;
 }
 
 static inline int mux_claim(struct mux *m, const char *route, const char *owner)

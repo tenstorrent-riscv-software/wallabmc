@@ -689,10 +689,11 @@ Boot flash and SD muxes
   hogs all three low so the SoC can boot from NOR as soon as it is
   released from reset, in MCUboot as well as the app, and routes the flash
   as its ``BootFlash`` mux, with the routes ``soc`` and ``bmc`` and the
-  state ``off`` (EN high) and ``soc`` the default; take it with
-  ``mux BootFlash bmc`` only while the SoC is off or not running from NOR.
-  The ``quadspi`` node is defined but disabled; programming the flash from
-  the BMC is a follow-up.
+  state ``off`` (EN high) and ``soc`` the default and the host's route;
+  take it with ``mux BootFlash bmc`` only while the SoC is off or not
+  running from NOR, and ``power on`` warns while it is there. The
+  ``quadspi`` node is defined but disabled; programming the flash from the
+  BMC is a follow-up.
 - **SD**: slot S1 is wired straight to SoC SDIO0 (the MCU sees only its
   card detect on PA8). Slot S2 is behind U20 with the same control scheme
   (PE8 EN, PG3/PG4 IN); WallaBMC hogs them low so S2 belongs to SoC SDIO1.

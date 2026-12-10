@@ -88,3 +88,14 @@ properties:
     description: |
       The route taken at boot when none is saved in the configuration.
       The first of mux-state-names without it.
+
+  host-route:
+    type: string
+    description: |
+      The route the host needs, where the mux has one: a boot flash on
+      its SoC route. Host power on is refused while a subsystem holds
+      the mux on another route, since the host would start without what
+      is behind it and the holder would lose it, and is logged with a
+      warning when the chosen route is another, since the host may boot
+      some other way. Most muxes have none: a console or a JTAG chain
+      the host does not need.
