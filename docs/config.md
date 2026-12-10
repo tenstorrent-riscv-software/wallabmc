@@ -37,6 +37,13 @@ config_id` in `src/config.c`. Numbers are stored in their binary form,
 strings without their NUL, and the HTTPS key and certificate as binary
 blobs.
 
+`config show -f` lists the items stored in flash, by name, and what's
+stored for each. It reads the flash, not the running values `config show`
+prints, so it shows what the next boot will load. The admin password, the
+Wi-Fi password and the HTTPS key are redacted, and the HTTPS certificate
+is shown by its SHA-256 fingerprint, as `bmc cert` shows it. The
+configuration version isn't shown.
+
 At boot `config_init()` in `src/config.c` reads each setting into RAM. A
 setting that isn't in flash, or can't be read, gets its default, which is
 written back to flash. So new firmware that adds an item starts with its

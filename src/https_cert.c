@@ -1513,6 +1513,52 @@ out:
 	return ret;
 }
 
+int https_cert_stored_fingerprint(char *fingerprint, size_t size)
+{
+	mbedtls_x509_crt *crt = &scratch_crt;
+	uint8_t hash[SHA256_LEN];
+	uint8_t *buf;
+	ssize_t rc;
+	int ret;
+
+	if (size < SHA256_LEN * 3)
+		return -EINVAL;
+
+	/* Laid out as cert is, the source then the certificate */
+	buf = mbedtls_calloc(1, sizeof(cert));
+	if (!buf)
+		return -ENOMEM;
+
+	rc = config_blob_read_stored(CONFIG_BLOB_HTTPS_CERT, buf, sizeof(cert));
+	if (rc < 0) {
+		ret = rc;
+		goto out;
+	}
+	if (rc < 2 || (buf[0] != HTTPS_CERT_SELF_SIGNED && buf[0] != HTTPS_CERT_INSTALLED)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* For scratch_crt */
+	k_mutex_lock(&https_cert_lock, K_FOREVER);
+	ret = cert_parse(crt, buf + 1, rc - 1);
+	if (!ret) {
+		/* Of the leaf, the first in a chain */
+		ret = sha_compute(PSA_ALG_SHA_256, crt->raw.p, crt->raw.len, hash, sizeof(hash));
+		mbedtls_x509_crt_free(crt);
+	}
+	k_mutex_unlock(&https_cert_lock);
+	if (ret)
+		goto out;
+
+	for (int i = 0; i < sizeof(hash); i++)
+		sprintf(fingerprint + i * 3 - (i ? 1 : 0), i ? ":%02X" : "%02X", hash[i]);
+	ret = buf[0];
+out:
+	mbedtls_free(buf);
+	return ret;
+}
+
 /* Explains the last failure of https_cert_csr_generate() or https_cert_install() */
 static char err_msg[192];
 
