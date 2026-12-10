@@ -528,18 +528,15 @@ int config_bmc_use_dhcp4_set(bool use)
 {
 	int rc;
 
-	if (use) {
-		if (config_data.bmc_use_dhcp4 == 1)
-			return 0;
-		config_data.bmc_use_dhcp4 = 1;
-		net_start_dhcp4();
-	} else {
-		if (config_data.bmc_use_dhcp4 == 0)
-			return 0;
-		config_data.bmc_use_dhcp4 = 0;
-		net_stop_dhcp4();
+	if (use != config_data.bmc_use_dhcp4) {
+		config_data.bmc_use_dhcp4 = use;
+		if (use)
+			net_start_dhcp4();
+		else
+			net_stop_dhcp4();
 	}
 
+	/* Save it even if it's unchanged, it may not be in flash */
 	rc = config_write(CFG_BMC_USE_DHCP4, config_data.bmc_use_dhcp4);
 	if (rc < 0) {
 		LOG_ERR("Configuration could not be saved (err=%d)", rc);
@@ -580,18 +577,15 @@ int config_bmc_use_ntp_set(bool use)
 {
 	int rc;
 
-	if (use) {
-		if (config_data.bmc_use_ntp == 1)
-			return 0;
-		config_data.bmc_use_ntp = 1;
-		start_ntp();
-	} else {
-		if (config_data.bmc_use_ntp == 0)
-			return 0;
-		config_data.bmc_use_ntp = 0;
-		stop_ntp();
+	if (use != config_data.bmc_use_ntp) {
+		config_data.bmc_use_ntp = use;
+		if (use)
+			start_ntp();
+		else
+			stop_ntp();
 	}
 
+	/* Save it even if it's unchanged, it may not be in flash */
 	rc = config_write(CFG_BMC_USE_NTP, config_data.bmc_use_ntp);
 	if (rc < 0) {
 		LOG_ERR("Configuration could not be saved (err=%d)", rc);
@@ -738,21 +732,19 @@ int config_bmc_wifi_enable_set(bool use)
 {
 	int rc;
 
-	if (use) {
-		if (config_data.bmc_wifi_enable == 1)
-			return 0;
-		config_data.bmc_wifi_enable = 1;
-		rc = wifi_connect(config_bmc_wifi_ssid(), config_bmc_wifi_password());
-		if (rc) {
-			/* Can't do much about it. */
+	if (use != config_data.bmc_wifi_enable) {
+		config_data.bmc_wifi_enable = use;
+		if (use) {
+			rc = wifi_connect(config_bmc_wifi_ssid(), config_bmc_wifi_password());
+			if (rc) {
+				/* Can't do much about it. */
+			}
+		} else {
+			wifi_disconnect();
 		}
-	} else {
-		if (config_data.bmc_wifi_enable == 0)
-			return 0;
-		config_data.bmc_wifi_enable = 0;
-		wifi_disconnect();
 	}
 
+	/* Save it even if it's unchanged, it may not be in flash */
 	rc = config_write(CFG_BMC_WIFI_ENABLE, config_data.bmc_wifi_enable);
 	if (rc < 0) {
 		LOG_ERR("Configuration could not be saved (err=%d)", rc);
@@ -947,16 +939,9 @@ int config_host_auto_poweron_set(bool on)
 {
 	int rc;
 
-	if (on) {
-		if (config_data.host_auto_poweron == 1)
-			return 0;
-		config_data.host_auto_poweron = 1;
-	} else {
-		if (config_data.host_auto_poweron == 0)
-			return 0;
-		config_data.host_auto_poweron = 0;
-	}
+	config_data.host_auto_poweron = on;
 
+	/* Save it even if it's unchanged, it may not be in flash */
 	rc = config_write(CFG_HOST_AUTO_POWERON, config_data.host_auto_poweron);
 	if (rc < 0) {
 		LOG_ERR("Configuration could not be saved (err=%d)", rc);
