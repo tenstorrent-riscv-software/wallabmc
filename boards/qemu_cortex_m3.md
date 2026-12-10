@@ -121,10 +121,11 @@ CI does not make that build or run that test.
 CI types a dump and a write of the RAM disk and of the simulated flash
 with the [hexdump command](../docs/sd-card.md#the-hexdump-command).
 [scripts/run_qemu_hexdump.py](../scripts/run_qemu_hexdump.py) tests far
-more of the command. The RAM disk always answers, and at once. So that
-test needs a build with [sim/test-devices](../sim/test-devices), a
-Zephyr module that puts a test disk between the SD slot and the RAM
-disk:
+more of the command. The RAM disk and the simulated flash always answer,
+and at once. So that test needs a build with
+[sim/test-devices](../sim/test-devices), a Zephyr module that puts a
+test disk between the SD slot and the RAM disk and a test flash between
+the boot flash writer and the simulated flash:
 
 ```
 T=$PWD/sim/test-devices
@@ -140,19 +141,22 @@ scripts/run_qemu_hexdump.py build/zephyr/zephyr.elf
 - Its shell command `testsd` makes the next read or the next write of
   the card slow, or makes a read or a write fail, or a read return a
   wrong byte: `testsd` alone lists what it takes.
+- The test flash hands every call on to the simulated flash, and its
+  shell command `testnor` makes the next read or the next write slow,
+  or makes a read or a write fail.
 - The configuration stops the BMC on a stack that overflows and builds
   `kernel thread stacks` in, which the test prints at its end.
 
-The run needs `qemu-system-arm` and takes about two minutes. It takes
+The run needs `qemu-system-arm` and takes about four minutes. It takes
 a free port of this computer by itself. The test does not take the
-BMC's word for what the card holds: it has QEMU save the RAM disk from
-the machine's memory and compares that with every dump and after every
-write. `--stress SECONDS` then has both shells, the UART's and
-telnet's, type random dumps and writes at once. There each shell
-writes to bytes of its own and checks what its dumps show of them, and
-the RAM disk is compared once at the end.
+BMC's word for what a device holds: it has QEMU save the RAM disk and
+the simulated flash from the machine's memory and compares them with
+every dump and after every write. `--stress SECONDS` then has both
+shells, the UART's and telnet's, type random dumps and writes at once.
+There each shell writes to bytes of its own and checks what its dumps
+show of them, and the two devices are compared once at the end.
 
-The module changes no file of the firmware: it adds the disk and its
-command, and its configuration adds the stack checks.
+The module changes no file of the firmware: it adds the two devices
+and their commands, and its configuration adds the stack checks.
 
 CI does not make that build or run that test.

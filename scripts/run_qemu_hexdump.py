@@ -4,32 +4,36 @@
 """run_qemu_hexdump.py [--stress SECONDS] [--seed N] ZEPHYR.ELF
 
 Tests the hexdump shell command of the firmware itself, on QEMU: the
-dumps of the SD card and "hexdump write" to it.
+dumps of the SD card and of the boot flash, and "hexdump write" to both.
 
 It wants a qemu_cortex_m3 image built with sim/test-devices, which puts
 a test disk between the SD slot and the RAM disk that stands in for the
-card. boards/qemu_cortex_m3.md has the build line. That disk is a card of
+card, and a test flash in front of the simulated boot flash.
+boards/qemu_cortex_m3.md has the build line. That disk is a card of
 8 GiB whose first two sectors and last two are the RAM disk's four, and
 its "testsd" shell command makes a read or a write slow, a read wrong,
-or a read or a write fail.
+or a read or a write fail. "testnor" makes a read or a write of the
+flash slow, or makes one fail.
 
-The script does not take the BMC's word for what the card holds. The RAM
-disk is an array in the machine's memory: the script finds the array in
-the ELF file, has QEMU save those bytes, and compares them with every
-dump and after every write.
+The script does not take the BMC's word for what a device holds. The RAM
+disk and the simulated flash are arrays in the machine's memory: the
+script finds them in the ELF file, has QEMU save those bytes, and
+compares them with every dump and after every write.
 
-The fixed checks take about two minutes: dumps and writes at both ends
-of the card, inside a sector and across two, their limits and refusals,
-lines that do not hold the bytes they announce, lines pasted in one go,
-a job or a host that has the slot, reads and writes that fail, a read
-that comes back wrong, a card that stalls for longer than the command
-waits, "sd abort" under a dump and under a write, and a telnet client
-that hangs up during a dump.
+The fixed checks take about four minutes. For each device: dumps and
+writes at both of its ends, inside a sector and across two, their limits
+and refusals, a job or a host that has the device, reads and writes that
+fail, a device that stalls for longer than the command waits, an abort
+under a dump and under a write, and a telnet client that hangs up during
+a dump. For the card also lines that do not hold the bytes they
+announce, lines pasted in one go, and a read that comes back wrong. For
+the flash also writes that need an erase, and one that fails after its
+erase.
 
 With --stress the UART and the telnet shell then type random dumps and
 writes at once for that many seconds, beside probes, holds and host power
 changes. Each shell writes to bytes of its own, so it knows what its
-dumps must show, and at the end the whole card is compared. --seed starts
+dumps must show, and at the end both devices are compared. --seed starts
 each shell's random choices as an earlier run did.
 
 It needs qemu-system-arm, and takes a free port of this computer by
@@ -52,7 +56,7 @@ SECTOR = 512
 DUMP_MAX = 256
 WRITE_MAX = 128
 LINE_MAX = 319              # CONFIG_SHELL_CMD_BUFF_SIZE - 1
-PEEK_S = 30                 # SD_PEEK_S of src/sd.c: how long a command waits
+PEEK_S = 30                 # SD_PEEK_S, NOR_PEEK_S: how long a command waits
 STALL_MS = 36000            # a read that outlasts it
 
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
@@ -60,7 +64,8 @@ IAC = re.compile(rb"\xff[\xfb-\xfe].", re.S)
 # A log message, or the shell saying that it dropped some
 LOG = re.compile(r"^(\[\d\d:\d\d:\d\d\.\d{3},\d{3}\] <\w+> |--- \d+ messages dropped ---$)")
 HEXLINE = re.compile(r"^(0x[0-9a-f]{8,16}): ((?:[0-9a-f]{2} +)+)\|.*\|$")
-# Why a job cannot start: the texts of sd_start_error() in src/sd.c
+# Why a job cannot start: the texts of sd_start_error() in src/sd.c, and
+# of nor_start_error()
 REFUSALS = ("a job is already running", "host is not off",
             "host power operation in progress")
 
@@ -148,6 +153,20 @@ class Card(Device):
     size = gap + 4 * SECTOR
     # Two places where one of these sectors ends and the next begins
     edges = (SECTOR, gap + 3 * SECTOR)
+
+
+class Flash(Device):
+    """The boot flash of the test image: the test flash of
+    sim/test-devices, in front of Zephyr's simulated flash of four
+    sectors."""
+    name = "nor"
+    what = "flash"
+    label = "simflash"
+    knob = "testnor"
+    array = "mock_flash_0"
+    areas = ((0, 4 * SECTOR),)
+    size = 4 * SECTOR
+    edges = (SECTOR, 3 * SECTOR)
 
 
 class Shell:
@@ -871,12 +890,64 @@ class Test:
                         "hexdump write sd 0x20000000010 2 0000", "beyond the end of the card")
         self.logged("")
 
+    def flash(self, dev, card, pattern):
+        """What only the flash has: bits that an erase alone sets, and
+        the card's writer as the other borrower of host power"""
+        uart, telnet = self.uart, self.telnet
+
+        check("the image has the test flash",
+              "write-fail" in "\n".join(uart.cmd("testnor")))
+        self.write("write of zeros, with blanks between the pairs", uart, dev, 0x300,
+                   bytes(4), c="hexdump write nor 0x300 4 00 00  00 00 ")
+        # Offset 4 GiB + 16 would be 16 if it were cut to 32 bits
+        self.fails_with("write at 4 GiB is refused, and does not land at the start", uart,
+                        "hexdump write nor 0x100000010 2 0000", "beyond the end of the flash")
+        self.write("write that puts bits back to 1 keeps the rest of its sector", uart, dev,
+                   0x301, b"\xff\x5a")
+        self.write("such a write across two sectors keeps the rest of both", uart, dev,
+                   dev.edges[0] - 3, b"\xff" * 6)
+        self.write("write of the bytes that the flash holds", uart, dev, 0x300, b"\0\xff\x5a")
+
+        # A read-back that fails has no text of its own on the flash. A
+        # write inside a sector reads the sector's start, its end and its
+        # two pages first: the fifth read is the first of the read-back
+        uart.cmd("testnor read-fail 5")
+        self.fails_with("write to the flash whose read-back fails says so, and the sector "
+                        "is written", uart, "hexdump write nor 0x304 2 0000", "read failed",
+                        wrote=[(dev, 0x304, b"\0\0")])
+
+        # The risk of a write that erases: until the sector is written
+        # again, the BMC has the only copy of the rest of it
+        uart.cmd("testnor write-fail 1")
+        blank = dev.edges[0]
+        self.fails_with("write that fails after its erase leaves the sector blank", uart,
+                        "hexdump write nor 0x300 1 ff", "write failed",
+                        wrote=[(dev, blank, b"\xff" * SECTOR)])
+        for off in range(blank, blank + SECTOR, WRITE_MAX):
+            self.write("write that puts the sector back, at 0x%x" % off, uart, dev, off,
+                       pattern[off:off + WRITE_MAX])
+        self.logged("")
+
+        # Host power has one borrower: a job of one writer keeps the other out
+        uart.cmd("sd hold 20")
+        self.fails_with("dump of the flash while a job has the card is refused", telnet,
+                        "hexdump nor 0", "host power operation in progress")
+        uart.cmd("sd abort")
+        self.idle(card)
+        uart.cmd("nor hold 20")
+        self.fails_with("write to the card while a job has the flash is refused", telnet,
+                        "hexdump write sd 0 1 ff", "host power operation in progress")
+        uart.cmd("nor abort")
+        self.idle(dev)
+
     def fixed(self):
         pattern = bytes((i * 7 + 3) % 251 for i in range(8 * SECTOR))
-        self.parser(self.devices[0], pattern)
+        card, flash = self.devices
+        self.parser(card, pattern)
         for dev in self.devices:
             self.device(dev, pattern)
-        self.card(self.devices[0])
+        self.card(card)
+        self.flash(flash, card, pattern)
 
     def actor(self, sh, rng, mine, until, counts):
         """Random commands at one shell. mine has, for each device, the
@@ -994,7 +1065,7 @@ class Test:
         self.uart.cmd("power off")
         seen = 0
         for line in self.uart.cmd("kernel thread stacks"):
-            m = re.match(r"\S+ (sd|shell_uart|shell_telnet) .*unused +(\d+)\s+usage +(\d+) "
+            m = re.match(r"\S+ (sd|nor|shell_uart|shell_telnet) .*unused +(\d+)\s+usage +(\d+) "
                          r"/ +(\d+)", line)
             if m:
                 print("  stack of %s: %s of %s bytes used" % (m.group(1), m.group(3), m.group(4)),
@@ -1016,7 +1087,7 @@ def main():
     seed = args.seed if args.seed is not None else int(time.time())
 
     began = time.time()
-    test = Test(args.elf, [Card()])
+    test = Test(args.elf, [Card(), Flash()])
     try:
         test.fixed()
         if args.stress and not fails:
