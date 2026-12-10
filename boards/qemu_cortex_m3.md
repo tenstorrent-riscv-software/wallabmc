@@ -19,8 +19,9 @@ west build -p always -b qemu_cortex_m3
 The overlay gives the machine a RAM disk of four sectors as its SD card
 slot. It also gives the slot a host rail and the host a reset line.
 Neither line drives anything. With them CI runs the writer's jobs that
-need no card image, a probe, a dump and a hold, which is a command of the
-board validation build, `CONFIG_APP_BOARD_TEST`, set in this build's
+need no card image, a probe, a dump, a write of two bytes and a hold,
+which is a command of the board validation build,
+`CONFIG_APP_BOARD_TEST`, set in this build's
 `boards/qemu_cortex_m3.conf`. In each job the rail is held up with the
 host in reset, and host power on is refused.
 [The SD card writer](../docs/sd-card.md) describes the writer, and its
@@ -35,7 +36,7 @@ own, which fits the Redfish server into the machine's 64 KB of RAM:
 ```
 west build -p always -b qemu_cortex_m3 -- -DCONFIG_REDFISH=y \
     -DCONFIG_APP_HTTPS=n -DCONFIG_APP_NOR=n -DCONFIG_PSA_CRYPTO=y \
-    -DCONFIG_HTTP_SERVER_MAX_CLIENTS=4 \
+    -DCONFIG_HTTP_SERVER_MAX_CLIENTS=4 -DCONFIG_APP_HEXDUMP=n \
     '-DCONFIG_DEFAULT_ADMIN_PASSWORD="testpw"' -DCONFIG_NET_MAX_CONTEXTS=10 \
     -DCONFIG_NET_BUF_RX_COUNT=20 -DCONFIG_NET_BUF_TX_COUNT=20 \
     -DCONFIG_SHELL_BACKEND_TELNET=n -DCONFIG_SHELL_TELNET_SUPPORT_COMMAND=n \
@@ -54,6 +55,9 @@ writer out prints a Kconfig warning for the option that
 `boards/qemu_cortex_m3.conf` sets for that writer:
 `CONFIG_APP_NOR_SECTOR_SIZE` here, and `CONFIG_APP_SD_CHUNK_SIZE` in
 a build without the SD card writer. The warning does no harm.
+`CONFIG_APP_HEXDUMP=n` leaves the `hexdump` command out. The test does
+not type it, and its shell buffers would take most of the RAM that
+this build has left.
 
 The last two options build the web server's warnings in: the test looks
 for one of them. The run needs `qemu-system-arm` and port 8080 of this

@@ -154,6 +154,16 @@ def run_qemu_ci():
         out = uart_cmd(qemu_proc, "sd status", start_time, timeout_sec)
         expect(out, "last job: hexdump ok")
 
+        # A write of that sector's last two bytes, which the dump then
+        # shows. A line that has fewer bytes than it announces is refused
+        out = uart_cmd(qemu_proc, "hexdump write sd 0x1fe 2 55aa", start_time, timeout_sec)
+        expect(out, "sd: wrote 2 bytes at 0x1fe")
+        out = uart_cmd(qemu_proc, "hexdump write sd 0x1f0 3 1122", start_time, timeout_sec)
+        expect(out, "bytes announced 3, given 2")
+        out = uart_cmd(qemu_proc, "hexdump sd 0x1f0 16", start_time, timeout_sec)
+        expect(out, "0x000001f0: 00 00 00 00 00 00 00 00  00 00 00 00 00 00 55 aa "
+                    "|........ ......U.|")
+
         # A hold: the slot is powered and the card is left alone
         out = uart_cmd(qemu_proc, "sd hold 1", start_time, timeout_sec)
         expect(out, "ramdisk: held for 1 s")
@@ -283,6 +293,8 @@ def run_qemu_ci():
         expect(out, "host is not off")
         out = uart_cmd(qemu_proc, "hexdump sd 0", start_time, timeout_sec)
         expect(out, "hexdump sd failed: host is not off")
+        out = uart_cmd(qemu_proc, "hexdump write sd 0 1 00", start_time, timeout_sec)
+        expect(out, "hexdump write sd failed: host is not off")
 
         # Network is up, run telnet
         print(f"--- [Test Runner] Network up. Connecting telnet... ---")
