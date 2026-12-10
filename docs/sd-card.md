@@ -350,11 +350,13 @@ enabled.
 - The writer's buffer, 4 KiB, is in the DTCM on the STM32F7 boards,
   to spare their main RAM.
 - `CONFIG_APP_HEXDUMP` builds the `hexdump` shell command, and is on
-  with the writer. A line of `hexdump write` can be longer than the
-  shell's own limit, so the option makes the shell's line buffer and
-  the serial console's receive ring 320 characters: 128 bytes of RAM
-  more for each shell, 64 more for a shell over the web UI or telnet,
-  and 256 for the ring. That is 576 bytes on the Atlantis SLT.
+  with the writer, or with the
+  [boot flash writer](nor.md#the-hexdump-command). A line of `hexdump
+  write` can be longer than the shell's own limit, so the option makes
+  the shell's line buffer and the serial console's receive ring 320
+  characters: 128 bytes of RAM more for each shell, 64 more for a
+  shell over the web UI or telnet, and 256 for the ring. That is 576
+  bytes on the Atlantis SLT.
 
 ## Testing the card writer
 

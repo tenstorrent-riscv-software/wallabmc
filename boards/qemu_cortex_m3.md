@@ -75,12 +75,13 @@ CI does not make that build or run that test.
 The overlay also gives the machine a simulated flash of four sectors
 of 512 bytes as the host's boot flash, and puts the flash behind a
 board mux of three lines, `BootFlash`. The lines drive nothing. With
-them CI runs the writer's jobs that need no image, a probe and a hold.
-In each job the writer holds the mux on the BMC, as the `mux` command
-then shows, and host power on is refused. CI also checks that a job of
-one writer keeps the other writer's jobs out. The hold is a command of
-the board validation build ([docs/board-test.md](../docs/board-test.md)),
-which this build is configured as.
+them CI runs the writer's jobs that need no image, a probe, a hold, a
+write of four bytes and a dump. In each job the writer holds the mux on
+the BMC, as the `mux` command then shows, and host power on is refused.
+CI also checks that a job of one writer keeps the other writer's jobs
+out. The hold is a command of the board validation build
+([docs/board-test.md](../docs/board-test.md)), which this build is
+configured as.
 [The boot flash writer](../docs/nor.md) describes the writer, and its
 section [Testing the flash writer](../docs/nor.md#testing-the-flash-writer)
 lists the tests.
@@ -90,7 +91,8 @@ server. [scripts/run_qemu_nor.py](../scripts/run_qemu_nor.py) writes
 the simulated flash through the writer's HTTP endpoints, and reads the
 flash's bytes out of the machine's memory to check them. It needs a
 build of its own: that of `scripts/run_qemu_sd.py`, above, with the SD
-card writer left out in place of the boot flash writer:
+card writer left out in place of the boot flash writer, and with the
+`hexdump` command, which this test types:
 
 ```
 west build -p always -b qemu_cortex_m3 -- -DCONFIG_REDFISH=y \
@@ -116,8 +118,8 @@ CI does not make that build or run that test.
 
 ### hexdump command
 
-CI types a dump and a write of the RAM disk with the
-[hexdump command](../docs/sd-card.md#the-hexdump-command).
+CI types a dump and a write of the RAM disk and of the simulated flash
+with the [hexdump command](../docs/sd-card.md#the-hexdump-command).
 [scripts/run_qemu_hexdump.py](../scripts/run_qemu_hexdump.py) tests far
 more of the command. The RAM disk always answers, and at once. So that
 test needs a build with [sim/test-devices](../sim/test-devices), a

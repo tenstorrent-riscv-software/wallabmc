@@ -5,6 +5,7 @@
 #ifndef __SD_H__
 #define __SD_H__
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -113,6 +114,11 @@ int sd_peek(uint64_t offset, uint8_t *data, size_t len, const char **error);
 int sd_poke(uint64_t offset, const uint8_t *data, size_t len, const char **error);
 #else
 static inline int sd_slot_init(void) { return 0; }
+/* So that hexdump.c builds without the writer: it then has no "sd" */
+static inline int sd_peek(uint64_t offset, uint8_t *data, size_t len,
+			  const char **error) { *error = "not built"; return -ENODEV; }
+static inline int sd_poke(uint64_t offset, const uint8_t *data, size_t len,
+			  const char **error) { *error = "not built"; return -ENODEV; }
 #endif
 
 #endif

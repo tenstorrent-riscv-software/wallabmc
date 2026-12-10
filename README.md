@@ -417,6 +417,8 @@ certificates](docs/https-certificates.md).
   SD card in hex while the host is off, and ``hexdump write sd <offset>
   <count> <hex digits>`` writes up to 128 bytes there; see
   [The hexdump command](docs/sd-card.md#the-hexdump-command).
+  ``hexdump nor`` and ``hexdump write nor`` do the same with the host's
+  boot flash; see [docs/nor.md](docs/nor.md#the-hexdump-command).
 
 ### Writing an SD card
 
