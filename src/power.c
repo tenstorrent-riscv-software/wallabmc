@@ -11,7 +11,12 @@
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 
+/* The board validation checks read each step of a power on from the log */
+#ifdef CONFIG_APP_BOARD_TEST
+#define LOG_LEVEL LOG_LEVEL_DBG
+#else
 #define LOG_LEVEL CONFIG_LOG_DEFAULT_LEVEL
+#endif
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(wallabmc_power);
 
