@@ -837,8 +837,8 @@ config APP_NOR_STACK_SIZE
 endif
 
 config APP_HEXDUMP
-	bool "Shell command that shows and changes bytes of the SD card"
-	depends on APP_SD && SHELL
+	bool "Shell command that shows and changes bytes of the SD card and the boot flash"
+	depends on (APP_SD || APP_NOR) && SHELL
 	default y
 	help
 	  The hexdump shell command shows up to 256 bytes of the card in
@@ -846,6 +846,11 @@ config APP_HEXDUMP
 	  while the host is off: hexdump sd <offset> [<bytes>]. hexdump
 	  write sd <offset> <count> <hex digits> writes up to 128 bytes
 	  there. docs/sd-card.md describes both.
+
+	  hexdump nor and hexdump write nor do the same with the flash in
+	  the wallabmc,nor node, the host's boot flash, see docs/nor.md.
+	  The command has a device only where the writer of that device is
+	  built.
 
 	  The command needs no login of its own: whoever can type in the
 	  BMC shell can use it, and the serial console asks for none.

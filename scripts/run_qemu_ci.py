@@ -222,6 +222,15 @@ def run_qemu_ci():
         out = uart_cmd(qemu_proc, "nor probe", start_time, timeout_sec)
         expect(out, "flash: no ID, 4 sectors")
 
+        # A write across two of its sectors, which were blank, and a dump
+        out = uart_cmd(qemu_proc, "hexdump write nor 0x1fe 4 a1b2c3d4", start_time, timeout_sec)
+        expect(out, "nor: wrote 4 bytes at 0x1fe")
+        out = uart_cmd(qemu_proc, "hexdump nor 0x1f8 16", start_time, timeout_sec)
+        expect(out, "0x000001f8: ff ff ff ff ff ff a1 b2  c3 d4 ff ff ff ff ff ff "
+                    "|........ ........|")
+        out = uart_cmd(qemu_proc, "nor status", start_time, timeout_sec)
+        expect(out, "last job: hexdump ok")
+
         # A hold: the mux is at the BMC and the flash is left alone
         out = uart_cmd(qemu_proc, "nor hold 1", start_time, timeout_sec)
         expect(out, "simflash: held for 1 s")
@@ -261,6 +270,10 @@ def run_qemu_ci():
         out = uart_cmd(qemu_proc, "hexdump sd 0", start_time, timeout_sec)
         expect(out, "hexdump sd failed: host power operation in progress (err=-16)")
 
+        # And a dump of the flash: it has one job at a time
+        out = uart_cmd(qemu_proc, "hexdump nor 0", start_time, timeout_sec)
+        expect(out, "hexdump nor failed: a job is already running")
+
         # A power off is not refused: a job of the flash writer holds no
         # host rail. Host power on stays locked out behind it
         out = uart_cmd(qemu_proc, "power off", start_time, timeout_sec)
@@ -295,6 +308,8 @@ def run_qemu_ci():
         expect(out, "hexdump sd failed: host is not off")
         out = uart_cmd(qemu_proc, "hexdump write sd 0 1 00", start_time, timeout_sec)
         expect(out, "hexdump write sd failed: host is not off")
+        out = uart_cmd(qemu_proc, "hexdump nor 0", start_time, timeout_sec)
+        expect(out, "hexdump nor failed: host is not off")
 
         # Network is up, run telnet
         print(f"--- [Test Runner] Network up. Connecting telnet... ---")

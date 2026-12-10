@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * The hexdump shell command: show up to 256 bytes of a device that the
- * BMC borrows from the host, in hex. The writer of the device reads
+ * BMC takes with the host off, in hex. The writer of the device reads
  * them, on the thread that takes the device for a write: sd_peek() for
- * the SD card. "hexdump write" has up to 128 bytes written there the
- * same way, with sd_poke(), and shows them.
+ * the SD card, nor_peek() for the boot flash. "hexdump write" has up to
+ * 128 bytes written there the same way, with sd_poke() or nor_poke(),
+ * and shows them. A device whose writer is not built has no subcommand.
  */
 #include <zephyr/kernel.h>
 
@@ -17,6 +18,7 @@
 #include <string.h>
 
 #include "main.h"
+#include "nor.h"
 #include "sd.h"
 
 #define HEXDUMP_MAX	256	/* bytes in one dump */
@@ -25,13 +27,13 @@
 
 /* A full write at a 64-bit offset, typed like this, must fit the shell's line */
 BUILD_ASSERT(CONFIG_SHELL_CMD_BUFF_SIZE >=
-	     sizeof("hexdump write sd 18446744073709551615 128 ") + 2 * HEXDUMP_WRITE_MAX,
+	     sizeof("hexdump write nor 18446744073709551615 128 ") + 2 * HEXDUMP_WRITE_MAX,
 	     "SHELL_CMD_BUFF_SIZE too small for a hexdump write");
 
-/* How a device is read: sd_peek() */
+/* How a device is read: sd_peek(), nor_peek() */
 typedef int (*hexdump_peek_t)(uint64_t offset, uint8_t *data, size_t len,
 			      const char **error);
-/* How it is written: sd_poke() */
+/* How it is written: sd_poke(), nor_poke() */
 typedef int (*hexdump_poke_t)(uint64_t offset, const uint8_t *data, size_t len,
 			      const char **error);
 
@@ -202,23 +204,46 @@ static int cmd_hexdump_write_sd(const struct shell *sh, size_t argc, char **argv
 	return hexdump_write(sh, argc, argv, sd_poke);
 }
 
+static int cmd_hexdump_nor(const struct shell *sh, size_t argc, char **argv)
+{
+	return hexdump_show(sh, argc, argv, nor_peek);
+}
+
+static int cmd_hexdump_write_nor(const struct shell *sh, size_t argc, char **argv)
+{
+	return hexdump_write(sh, argc, argv, nor_poke);
+}
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_hexdump_write_cmds,
-	SHELL_CMD_ARG(sd, NULL,
+	SHELL_COND_CMD_ARG(CONFIG_APP_SD, sd, NULL,
 		      "Write up to " STRINGIFY(HEXDUMP_WRITE_MAX) " bytes to the SD card, "
 		      "read them back and show them.\n"
 		      "Usage: hexdump write sd <byte offset> <count> [<hex digits>]\n"
 		      "Offset and count are decimal or 0x hex.\n"
 		      "As many pairs of digits as <count> says: a1b2c3d4 or a1 b2 c3 d4",
 		      cmd_hexdump_write_sd, 3, SHELL_OPT_ARG_RAW),
+	SHELL_COND_CMD_ARG(CONFIG_APP_NOR, nor, NULL,
+		      "Write up to " STRINGIFY(HEXDUMP_WRITE_MAX) " bytes to the boot flash, "
+		      "read them back and show them.\n"
+		      "Usage: hexdump write nor <byte offset> <count> [<hex digits>]\n"
+		      "Offset and count are decimal or 0x hex.\n"
+		      "As many pairs of digits as <count> says: a1b2c3d4 or a1 b2 c3 d4\n"
+		      "A sector in which a bit must go back to 1 is erased and written again.",
+		      cmd_hexdump_write_nor, 3, SHELL_OPT_ARG_RAW),
 	SHELL_SUBCMD_SET_END
 );
 
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_hexdump_cmds,
-	SHELL_CMD_ARG(sd, NULL,
+	SHELL_COND_CMD_ARG(CONFIG_APP_SD, sd, NULL,
 		      "Show up to " STRINGIFY(HEXDUMP_MAX) " bytes of the SD card in hex, "
 		      STRINGIFY(HEXDUMP_MAX) " by default.\n"
 		      "Usage: hexdump sd <byte offset> [<bytes>], decimal or 0x hex",
 		      cmd_hexdump_sd, 2, 1),
+	SHELL_COND_CMD_ARG(CONFIG_APP_NOR, nor, NULL,
+		      "Show up to " STRINGIFY(HEXDUMP_MAX) " bytes of the boot flash in hex, "
+		      STRINGIFY(HEXDUMP_MAX) " by default.\n"
+		      "Usage: hexdump nor <byte offset> [<bytes>], decimal or 0x hex",
+		      cmd_hexdump_nor, 2, 1),
 	SHELL_CMD(write, &sub_hexdump_write_cmds,
 		  "Write up to " STRINGIFY(HEXDUMP_WRITE_MAX) " bytes to a host device",
 		  NULL),
