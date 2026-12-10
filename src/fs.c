@@ -112,6 +112,22 @@ again:
 	return 0;
 }
 
+ssize_t fs_key_size(uint16_t id)
+{
+	uint8_t dummy;
+	ssize_t rc;
+
+	if (!fs_enabled())
+		return -ENODEV;
+
+	/* A zero length read returns the item's length */
+	rc = nvs_read(&nvs_fs, id, &dummy, 0);
+	if (rc < 0 && rc != -ENOENT)
+		LOG_ERR("Could not read config id %u (err=%zd)", id, rc);
+
+	return rc;
+}
+
 ssize_t fs_key_read(uint16_t id, void *buf, size_t size)
 {
 	ssize_t rc;

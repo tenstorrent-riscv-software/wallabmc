@@ -13,6 +13,7 @@
 int fs_init(void);
 int fs_exit(void);
 bool fs_enabled(void);
+ssize_t fs_key_size(uint16_t id);
 ssize_t fs_key_read(uint16_t id, void *buf, size_t size);
 ssize_t fs_key_write(uint16_t id, const void *buf, size_t size);
 int fs_clear(void);
@@ -31,6 +32,11 @@ static inline int fs_exit(void)
 static inline bool fs_enabled(void)
 {
 	return false;
+}
+
+static inline ssize_t fs_key_size(uint16_t id)
+{
+	return -ENODEV;
 }
 
 static inline ssize_t fs_key_read(uint16_t id, void *buf, size_t size)
