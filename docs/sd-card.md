@@ -1,0 +1,265 @@
+# The SD card writer
+
+The BMC can write a raw image to the host's SD card while the host is
+off. This page describes how to write an image, what the BMC does
+meanwhile, the HTTP endpoints, the boards that have a slot and the
+tests.
+
+- To write a card you only need the command in the README:
+  [Writing an SD card](../README.md#writing-an-sd-card).
+- To validate the SD card slot of a new Atlantis SLT board at
+  bring-up, see [sd-slt.md](sd-slt.md).
+
+## Writing an image
+
+```
+scripts/sd-write.py -k BMC os.img
+```
+
+[sd-write.py](../scripts/sd-write.py) sends the image to the BMC, waits
+for the BMC to read the card back and compares the result with the
+image. The host must be off. Everything on the card is overwritten.
+
+| Part of the command | Meaning |
+| --- | --- |
+| `-k`, or `--insecure` | Accept the BMC's self-signed certificate |
+| `--cafile ca.pem` | Check the BMC's certificate against the CA certificate in `ca.pem` instead |
+| `-p PASSWORD` | The BMC's admin password. Without it the tool takes `$WALLABMC_PASSWORD`, and asks for the password if that is not set |
+| `--password-file FILE` | Read the password from `FILE` instead |
+| `BMC` | The BMC's address. A BMC that serves no HTTPS is given as `http://address` |
+| `os.img` | The raw image |
+| `--pieces BYTES` | Send the image in requests of at most `BYTES` each, as a browser has to. One request is faster |
+
+The tool prints the image's size and CRC-32, then, on a terminal, how
+far the upload and the read-back are. Its last line is `ok, crc32 <crc>`
+with the same CRC-32.
+
+The BMC shell has the commands that need no image:
+
+| Command | What it does |
+| --- | --- |
+| `sd status` | Shows progress and the last result |
+| `sd probe` | Checks that a card answers, without writing to it |
+| `sd hold [seconds]` | Powers the slot and leaves the card alone, so that the board can be measured. It holds the slot for 60 s, or for the number of seconds given (600 at most) |
+| `sd abort` | Stops a job |
+
+## What the BMC does during a write
+
+- **It keeps the host off.** A write starts only while the host is
+  off, and host power on is refused until the write is over.
+- **It powers the slot if the slot needs that.** A slot that has no
+  power while the host is off lists the host rails that feed it. The
+  BMC brings them up, with the host held in reset, for as long as it
+  has the slot. Host power off is refused meanwhile, because it would
+  cut the slot's power.
+- **It writes sector 0 last.** Sector 0 is the MBR, or the protective
+  MBR of a GPT image. The start of the image goes to the card with
+  sector 0 zeroed, and sector 0 gets its content last, after the
+  read-back. So a card that holds part of an image has zeros in
+  sector 0, also when the write failed or was aborted during the
+  read-back. A write that ends before the BMC has written anything,
+  such as an upload that is cut in its first bytes, leaves the card
+  as it was.
+- **It reads the card back.** After the last byte the BMC reads the
+  whole image back and compares its CRC-32 with that of the bytes it
+  received. Then it writes sector 0 and reads that back as well.
+- **It makes the sender wait for the card.** The web server has one
+  thread. That thread hands each part of the image to the writer and
+  waits while the card is busy, 5 s at most. It answers other requests
+  between two parts.
+- **It keeps buffers free for other connections.** The connection
+  that brings an image gets a smaller TCP receive window than the
+  BMC's other connections, so that an image that waits for the card
+  does not use up the network buffers.
+
+## When a write fails or stalls
+
+A job that failed has `"result":"failed"` in `GET /sd`, and the reason
+in `"error"`. `sd status` shows the same.
+
+| `"error"` | What went wrong |
+| --- | --- |
+| `slot power failed` | A rail that the slot needs did not come up |
+| `slot power not released` | At the end of the job the BMC could not take a host rail down, and a rail of the slot may still be up. Run `power off` in the BMC shell, or send the Redfish action `ComputerSystem.Reset` with the type `ForceOff`: either tries again to take the rails down. `power off` prints `power off failed` if it could not. Until a power off has worked the BMC refuses host power on and turns every job down as if the host were on. Then run the job again. This error takes the place of the job's own result, so the status does not show how the job itself ended: if a write had ended well, the card holds the whole image, sector 0 included |
+| `no card` | Card detect says that the slot is empty |
+| `card init failed` | No card answered |
+| `unsupported sector size` | The card does not have sectors of 512 bytes |
+| `image larger than card` | As it says |
+| `read failed`, `write failed` | A transfer to or from the card failed |
+| `verify mismatch` | The card read back differently from what was received |
+| `upload ended early` | The sender's connection closed before the image was complete. The web server also closes a connection that sends nothing for 30 s (10 s in a build without the web UI). The BMC gives the same error after it gave an upload up because the card took no data for 5 s (answer 500), and after a request whose body was shorter than its `Content-Length` (answer 400) |
+| `upload stalled` | No data for 60 s: the next piece of an image in pieces did not come |
+| `aborted` | `sd abort` |
+
+`sd status` and `GET /sd` say that a job has stalled when it has not
+moved for 15 s. The cause is a card that stopped answering. The SD
+controller gives up after some minutes and the job then fails. If the
+job is still stalled after that, only a reset of the BMC gives the
+slot back: `bmc reboot` in its shell, the Redfish action
+`Manager.Reset`, or the board's reset button.
+
+## HTTP endpoints
+
+Both endpoints need the admin login and are built with
+`CONFIG_APP_SD_HTTP`.
+
+**`GET /sd`** returns the state of the slot and of its last job:
+
+| Field | What it holds |
+| --- | --- |
+| `"slot"` | The slot's name |
+| `"state"` | `idle`, or what the job is doing: `starting`, `writing`, `verifying` (the read-back) or `holding` |
+| `"stalled"` | `true` when the job has not moved for 15 s |
+| `"host_off"` | `true` when the host is off |
+| `"size"`, `"done"` | The size of the image in bytes, and how many of these bytes the BMC has written. During the read-back `"done"` counts the bytes that it has read back |
+| `"card_size"` | The bytes of the card, once a job has initialised it |
+| `"result"` | How the last job ended: `ok` or `failed`. `none` while a job runs, and after a boot of the BMC |
+| `"error"` | The reason, when the result is `failed` |
+| `"crc32"` | The CRC-32 of the image as the BMC received it. It is `00000000` until the BMC has the whole image |
+| `"card_detect"` | `present` or `absent`, as the last job read it. Empty if the slot has no card-detect line or no job has read it |
+| `"boot_signature"` | `true` when the last job was an `sd probe` that found 55 AA at the end of sector 0 |
+
+**`POST /sd/write`** takes an image. The body is the raw image, or one
+piece of it when the request has a `Content-Range: bytes
+first-last/total` header. This is how the firmware upload takes its
+image too.
+
+- A request without the header, or with a range that starts at 0,
+  starts a write. Any other request continues the write that is under
+  way and must bring the bytes that come next.
+- The slot stays taken between two pieces. A write that gets no data
+  for 60 s fails.
+- 204 means that the BMC has the bytes of this request. It is not the
+  result of the write: after the last byte of the image the BMC
+  finishes the write and reads the card back. Poll `GET /sd` until
+  `"state"` is `idle`, then check that `"result"` is `ok` and that
+  `"crc32"` is the image's.
+- Any other answer means that the request failed. A 500, and a 400
+  for a body that ended short, can come after part of the body was
+  taken. Both end the write:
+
+| Answer | Why |
+| --- | --- |
+| 401 | No login |
+| 400, 411, 416 | A bad request, no `Content-Length`, a bad `Content-Range` |
+| 409 | Not now: the host is not off, a host power operation is in progress, a job has the slot, or the piece is not the next one. It is also the answer after a host power off that did not complete, and when the slot did not initialise. The web server gives the same answer while another client is inside a request to `/sd/write`: it lets one client at a time use the endpoint |
+| 500 | The write has failed and `GET /sd` says why. This is also the answer when the card took no data for 5 s and the BMC gave the upload up |
+
+Things a client should know:
+
+- **Over HTTPS, send small TLS records.** The BMC takes no TLS record
+  larger than 4 KiB (`CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN`).
+  `sd-write.py` sends records of 3 KiB. curl and browsers send records
+  of up to 16 KiB, so over HTTPS they must send the image in pieces
+  that fit.
+- **Stop sending when a refusal comes.** The BMC answers a request that
+  it turns down as soon as it has the headers. The web server sends the
+  end of that answer only when the request has ended. So when the
+  status line comes, stop sending and close the connection, as
+  `sd-write.py` does. curl does so with `-f`. Without `-f` curl waits
+  for the end of the answer until the BMC drops the silent connection,
+  30 s later (10 s in a build without the web UI).
+- **One upload at a time.** While one client is inside a request to
+  `/sd/write`, the web server answers every other client's request to
+  `/sd/write` with a 409 of its own and closes that client's
+  connection. A request that the BMC has turned down also counts, until
+  its sender ends it or closes the connection, or the BMC drops the
+  connection as silent. The BMC needs a moment to see a close: a client
+  that tries again at once on a new connection can meet this 409. Over
+  HTTP/2 a request whose stream the client resets counts as well, until
+  that connection closes or sends its next request to `/sd/write`: to
+  cancel an upload, close the connection. So another client's request
+  can delay the next piece of a write in pieces, and a write that gets
+  no data for 60 s fails. A write in one request can only be kept from
+  starting: once it has begun, its client is inside the request until
+  the last byte.
+- **A slow sender keeps the slot.** A write has no time limit as long
+  as its sender sends something. `sd abort` ends such a write.
+- **No upgrade from HTTP/1.1 to HTTP/2.** The BMC closes a connection
+  that sends an upload with `Upgrade: h2c`, which `curl --http2` does
+  over plain HTTP. HTTP/1.1 works, and so does HTTP/2 from the start of
+  a connection, which is what curl and browsers speak over HTTPS. An
+  upload that asks for a protocol that the web server does not have
+  gets the server's 426, and nothing of it is taken either.
+- **Check the CRC-32.** The BMC knows a piece only by its offset and by
+  the size of the image. It cannot tell a piece of another image of the
+  same size from the right one. `"crc32"` is the CRC-32 of the bytes
+  that the BMC received: compare it with the CRC-32 of the image.
+
+Over plain HTTP, when the BMC serves it, curl can send an image whole.
+`-T` makes curl read the file as it sends it:
+
+```
+curl -f -u admin:$PW -H 'Content-Type: application/octet-stream' \
+  -X POST -T os.img http://$BMC/sd/write        # prints nothing: 204
+curl -u admin:$PW http://$BMC/sd                # "result":"ok" once "state":"idle"
+```
+
+## Boards, devicetree and Kconfig
+
+A board describes its slot with a `wallabmc,sd-slot` devicetree node:
+the disk and, where the board has them, the mux lines, card detect and
+the host rails that feed the slot.
+[The binding](../dts/bindings/wallabmc,sd-slot.yaml) has the
+properties.
+
+| Board | Its slot |
+| --- | --- |
+| Atlantis SLT | Slot S2, behind a mux and on a host rail: [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md#sd-card-slot) |
+| Atlantis EVB | The same slot, described and kept disabled |
+| Nucleo F7 builds | A card breakout on jumper wires: [nucleo_f7.md](../boards/nucleo_f7.md#sd-card-breakout) |
+| `qemu_cortex_m3` | A RAM disk of four sectors: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#sd-card-writer) |
+
+`CONFIG_APP_SD` builds the writer, and is on wherever such a node is
+enabled.
+
+- It needs a board where the BMC drives the host's power level. With
+  a momentary power button (`CONFIG_APP_HOST_POWER_PULSE`) the BMC
+  cannot keep the host off, and the option is not offered.
+- `CONFIG_APP_SD_HTTP` builds the HTTP endpoints and needs the web
+  server (`CONFIG_APP_HTTP` or `CONFIG_APP_HTTPS`). Without it the
+  writer only has its shell command.
+- The writer's buffer, 4 KiB, is in the DTCM on the STM32F7 boards,
+  to spare their main RAM.
+
+## Testing the card writer
+
+| Test | What it needs | What it covers | Does CI run it |
+| --- | --- | --- | --- |
+| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build | The jobs that need no card image, on a RAM disk: a probe, a hold, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
+| [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` build with the Redfish server | The HTTP endpoints over plain HTTP: card images that are sent whole, in pieces, cut, aborted or turned down, HTTP/2, the shell's `sd` commands during an upload, and `sd-write.py` | no |
+| [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card, over HTTPS: the tests of the set `firmware`, which `test-sd.py --list` names | no |
+| [run_sd_selftest.py](../scripts/bringup/run_sd_selftest.py) | No board. pyserial, as the test itself | `test-sd.py` itself, against the simulated board [sd_sim.py](../scripts/bringup/sd_sim.py). It does not run `src/sd.c` | no |
+
+To test a change to `src/sd.c` or `src/sd_http.c` without a board:
+
+```
+west build -p always -b qemu_cortex_m3
+scripts/run_qemu_ci.py build/zephyr/zephyr.elf
+```
+
+That run needs `qemu-system-arm` and `telnet`, and this computer's
+port 5023 free. Then make the build for `run_qemu_sd.py` and run that
+test: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#sd-card-writer)
+has both lines. That build has no TLS, so neither QEMU test sends a
+card image over HTTPS.
+
+With a board, run `scripts/bringup/test-sd.py --tty TTY BMC firmware`.
+`BMC` is the BMC's address and `TTY` its serial console, where the
+test types the shell's `sd` commands. [sd-slt.md](sd-slt.md) says what
+the run needs and how to read its result, and
+[sd-nucleo.md](sd-nucleo.md) describes the bench the tests were
+written on: a NUCLEO-F756ZG with an SD card breakout that stands in
+for the Atlantis SLT.
+
+After a change to `scripts/bringup/test-sd.py` or to `sd_sim.py`, run
+`scripts/bringup/run_sd_selftest.py`. It runs the test against
+simulated boards, a healthy one and one or more for each fault, and
+checks the verdicts, the explanations and what the simulated board was
+left with. It takes about two minutes, and about four with `--slow`,
+which adds, among others, the only case for the fault `busy`; its
+`--help` says more. A pass says that the test reports what the
+simulated board does. The simulated board was written from the same
+reading of `src/sd.c` as the test and knows nothing of a real board's
+wiring or timing, and no self-test can say that an explanation is
+true.

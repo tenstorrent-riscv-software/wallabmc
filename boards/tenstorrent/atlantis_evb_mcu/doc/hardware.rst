@@ -255,7 +255,8 @@ Implemented in WallaBMC
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sdio_mux_*`` + gpio-hogs
-     - SD slot S2 given to the SoC (all low)
+     - SD slot S2 given to the SoC (all low); also the mux lines of the
+       disabled ``sd-slot`` node
 
 Defined in the DTS, not yet used
 --------------------------------
@@ -288,7 +289,8 @@ Defined in the DTS, not yet used
      - STM_SDIO_*
      - ``sdmmc1`` (disabled)
      -
-     - MCU access to SD slot S2 when the mux selects it
+     - MCU access to SD slot S2 when the mux selects it; the ``disk`` of
+       the disabled ``sd-slot`` node
    * - PA8 / PA9
      - SDIO0_DET / SDIO1_DET
      - ``sdio0_det`` / ``sdio1_det``
@@ -727,6 +729,25 @@ inputs have no pulls. Slot S1 is wired straight to SoC SDIO0; both slots
 gained ESD diodes. U21 and the flash are on P3V3, U20 and the slots on
 DVDD_3V3.
 
+The ``sd-slot`` node in
+``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` describes S2 for
+the BMC's SD card writer (``sd`` shell command, ``scripts/sd-write.py``).
+It names ``sdmmc1`` in 4-bit mode, the lines of U20 and card detect on
+PA9. For the length of a write, a probe or a hold the writer switches
+U20 to the MCU (IN1 = IN2 = 1), with EN released around each change.
+The node also lists the rails that S2 and U20 need
+(``power-on-sequence``): the board's own sequence as far as the
+MPM54304. The writer takes the slot only while the host is off, so for
+the length of a job it brings those rails up with the SoC held in
+reset.
+
+The node and ``sdmmc1`` are disabled until the writer has run on an
+SLT.
+The SLT enables them. To do so here, set ``status = "okay"`` for both
+in ``boards/atlantis_evb_mcu.overlay``, where the slot's sequence starts
+with the ATX supply, and run the SD card checks of the SLT's bring-up
+checklist.
+
 I2C buses
 =========
 
@@ -982,6 +1003,8 @@ Feature work
    use the board ID straps to tell EVB and SLT apart if one image serves
    both.
 #. PMBus telemetry over ``i2c4`` after the R930-R933 rework.
-#. QSPI flash programming and SD slot S2 access through the muxes.
+#. QSPI flash programming through its mux.
+#. Enable the ``sd-slot`` node once the path has been validated on an
+   SLT.
 #. RTC on the LSE crystal once Y13 is verified.
 #. Report the fault inputs and the last trip in the shell and Redfish.

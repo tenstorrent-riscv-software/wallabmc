@@ -1,0 +1,56 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	/* A RAM disk stands in for the SD card in the writer's tests */
+	ramdisk0: ramdisk0 {
+		compatible = "zephyr,ram-disk";
+		disk-name = "SD";
+		sector-size = <512>;
+		sector-count = <4>;
+	};
+
+	/*
+	 * Give the slot a host rail to be powered from and the host a reset
+	 * line, so that every job of the writer runs the power sequencer in
+	 * CI. Neither GPIO drives anything here.
+	 */
+	host-outputs {
+		compatible = "gpio-leds";
+
+		slot_en: slot_en {
+			gpios = <&gpio6 0 GPIO_ACTIVE_HIGH>;
+			label = "SLOT_EN";
+		};
+
+		host_rst: host_rst {
+			gpios = <&gpio6 1 GPIO_ACTIVE_HIGH>;
+			label = "HOST_RST";
+		};
+	};
+
+	aliases {
+		reset-gpio-1 = &host_rst;
+	};
+
+	slot_rail: slot-rail {
+		compatible = "wallabmc,power-rail";
+		enable = <&slot_en>;
+	};
+
+	power-sequencer {
+		compatible = "wallabmc,power-sequencer";
+		power-on-sequence = <&slot_rail>;
+	};
+
+	sd-slot {
+		compatible = "wallabmc,sd-slot";
+		label = "ramdisk";
+		disk = <&ramdisk0>;
+		power-on-sequence = <&slot_rail>;
+	};
+};

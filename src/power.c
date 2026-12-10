@@ -74,7 +74,7 @@ struct power_fault {
 
 #define GPIO_NAME(node) DT_PROP_OR(node, label, DT_NODE_FULL_NAME(node))
 
-#define RAIL(node) UTIL_CAT(power_rail_, DT_DEP_ORD(node))
+#define RAIL(node) POWER_RAIL(node)
 #define RAIL_GOOD(node) UTIL_CAT(power_good_, DT_DEP_ORD(node))
 
 #define POWER_GOOD(node, prop, idx)						\
@@ -102,7 +102,7 @@ struct power_fault {
 	RAIL_MS_ASSERT(node, settle_ms)						\
 	RAIL_MS_ASSERT(node, off_delay_ms)					\
 	RAIL_GOOD_ARRAY(node)							\
-	static const struct power_rail RAIL(node) = {				\
+	const struct power_rail RAIL(node) = {					\
 		.enable = GPIO_DT_SPEC_GET(DT_PHANDLE(node, enable), gpios),	\
 		.good = COND_CODE_1(DT_NODE_HAS_PROP(node, power_good),		\
 				    (RAIL_GOOD(node)), (NULL)),			\
@@ -190,8 +190,9 @@ static const struct gpio_dt_spec power_good_gpio = { 0 };
  * Taken by the public entry points. The static power_on(),
  * power_off(), force_off() and power_pulse() workers assume it is
  * held. host_power_state() is deliberately lock-free. The fault work
- * queue is the one caller that waits for the lock: a power off the
- * host demanded must not be refused because the shell is busy.
+ * queue waits for the lock: a power off the host demanded must not be
+ * refused because the shell is busy. power_hold_rails() waits for it
+ * too, on its borrower's thread.
  */
 static K_MUTEX_DEFINE(host_power_mutex);
 
@@ -220,6 +221,12 @@ static bool system_power_state = false;
  * off succeeds.
  */
 static bool power_off_failed;
+
+/*
+ * A borrower has locked out host power on, see host_power_lockout().
+ * Set under host_power_mutex, cleared without it.
+ */
+static bool power_locked_out;
 
 /* 1 if the power-good input reads on, 0 if off, -errno if the read failed */
 static int power_good_read(void)
@@ -460,10 +467,28 @@ static int power_press(void)
 {
 	return power_pulse(CONFIG_APP_HOST_POWER_PULSE_MS);
 }
+
+/*
+ * A momentary-button board has no rails, and host_power_lockout()
+ * always fails on it.
+ */
+static int hold_rails(const struct power_rail *const *rails, unsigned int count)
+{
+	ARG_UNUSED(rails);
+	ARG_UNUSED(count);
+
+	return -ENOTSUP;
+}
 #else /* !CONFIG_APP_HOST_POWER_PULSE */
 BUILD_ASSERT(ARRAY_SIZE(power_gpios) == 0,
 	     "power-gpio-N is a momentary button (CONFIG_APP_HOST_POWER_PULSE); "
 	     "describe a level-driven rail as a wallabmc,power-rail node");
+
+/*
+ * Host rails are held for a borrower, see power_hold_rails(). Written
+ * under host_power_mutex.
+ */
+static bool rails_held;
 
 static int power_led_set(int value)
 {
@@ -579,9 +604,113 @@ static int rail_on(const struct power_rail *rail)
 	return 0;
 }
 
+/*
+ * Bring up seq[0] to seq[count - 1] in that order, with the host held
+ * in reset. If a rail fails, take every rail down again.
+ */
+static int rails_on(const struct power_rail *const *seq, unsigned int count)
+{
+	unsigned int i;
+	int ret;
+
+	/* Hold the host in reset while its rails come up */
+	ret = reset_set(1);
+	if (ret < 0)
+		return ret;
+
+	for (i = 0; i < count; i++) {
+		const struct power_rail *rail = seq[i];
+
+		ret = rail_on(rail);
+		if (ret < 0) {
+			LOG_ERR("Power on failed at %s, powering off", rail->name);
+			/* An enable may be left on: count it as a failed power off */
+			if (rails_off() < 0)
+				power_off_failed = true;
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+/* True if rail is in power-on-sequence, so rails_off() takes it down */
+static bool rail_sequenced(const struct power_rail *rail)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(power_on_sequence); i++) {
+		if (power_on_sequence[i] == rail)
+			return true;
+	}
+
+	return false;
+}
+
+/* The work of power_hold_rails(). host_power_mutex held. */
+static int hold_rails(const struct power_rail *const *rails, unsigned int count)
+{
+	unsigned int i;
+	int ret;
+
+	if (count == 0) {
+		if (!rails_held)
+			return 0;
+
+		ret = rails_off();
+		rails_held = false;
+		/* An enable may be left on: count it as a failed power off */
+		if (ret < 0)
+			power_off_failed = true;
+		else
+			LOG_INF("Host rails released");
+
+		return ret;
+	}
+
+	if (!power_locked_out || rails_held || power_off_failed)
+		return -EPERM;
+
+	/* Nothing would hold the host in reset while these rails are up */
+	if (!DT_NODE_HAS_STATUS_OKAY(GPIO_RESET)) {
+		LOG_ERR("No host reset line; rails not held");
+		return -ENOTSUP;
+	}
+
+	for (i = 0; i < count; i++) {
+		if (!rail_sequenced(rails[i])) {
+			LOG_ERR("%s is not in power-on-sequence; not held",
+				rails[i]->name);
+			return -EINVAL;
+		}
+	}
+
+	/*
+	 * Set before the first enable and cleared after the last is off. A
+	 * fatal error in between then finds it set, and power_panic() takes
+	 * the rails down.
+	 */
+	rails_held = true;
+	ret = rails_on(rails, count);
+	if (ret < 0) {
+		rails_held = false;
+		return ret;
+	}
+
+	LOG_INF("Host rails held up to %s, host in reset",
+		rails[count - 1]->name);
+
+	return 0;
+}
+
 static int power_on(void)
 {
-	int i, ret;
+	int ret;
+
+	if (power_locked_out) {
+		LOG_WRN("Host power on locked out");
+		return -EBUSY;
+	}
 
 	/* Neither on nor off: nothing to skip, nothing safe to sequence */
 	if (power_off_failed) {
@@ -601,25 +730,15 @@ static int power_on(void)
 		return -ENODEV;
 	}
 
-	/* Hold the host in reset while its rails come up */
-	ret = reset_set(1);
+	ret = rails_on(power_on_sequence, ARRAY_SIZE(power_on_sequence));
 	if (ret < 0)
 		return ret;
 
-	for (i = 0; i < ARRAY_SIZE(power_on_sequence); i++) {
-		const struct power_rail *rail = power_on_sequence[i];
-
-		ret = rail_on(rail);
-		if (ret < 0) {
-			LOG_ERR("Power on failed at %s, powering off", rail->name);
-			rails_off();
-			return ret;
-		}
-	}
-
 	ret = reset_set(0);
 	if (ret < 0) {
-		rails_off();
+		/* An enable may be left on: count it as a failed power off */
+		if (rails_off() < 0)
+			power_off_failed = true;
 		return ret;
 	}
 
@@ -644,6 +763,12 @@ static int power_on(void)
 static int power_off(void)
 {
 	int ret, rc;
+
+	/* Power off would cut the borrower's power, and the host is off already */
+	if (rails_held) {
+		LOG_WRN("Host rails held for a borrower; power off refused");
+		return -EBUSY;
+	}
 
 	/*
 	 * Not skipped when the host is already off: a failed power off or
@@ -775,6 +900,76 @@ int power_set_state(bool on)
 		LOG_INF("Host power state: %s",
 			power_state_name(host_power_state()));
 	return 0;
+}
+
+int host_power_lockout(bool lockout)
+{
+	int ret;
+
+	if (!lockout) {
+		power_locked_out = false;
+		return 0;
+	}
+
+	/* A momentary button can be pressed behind the BMC's back */
+	if (IS_ENABLED(CONFIG_APP_HOST_POWER_PULSE))
+		return -ENOTSUP;
+
+	/* A power on in progress still reads as off, so check under the lock */
+	ret = host_power_lock();
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * A failed power off has left rails up, so the host is not off. Only
+	 * one borrower at a time: a second borrower's release would end the
+	 * first one's lockout.
+	 */
+	if (host_power_state() != 0 || power_off_failed)
+		ret = -EPERM;
+	else if (power_locked_out)
+		ret = -EBUSY;
+	else
+		power_locked_out = true;
+
+	k_mutex_unlock(&host_power_mutex);
+
+	return ret;
+}
+
+int power_hold_rails(const struct power_rail *const *rails, unsigned int count)
+{
+	int ret;
+
+	/* A borrower's thread can wait for another power operation to finish */
+	k_mutex_lock(&host_power_mutex, K_FOREVER);
+	ret = hold_rails(rails, count);
+	k_mutex_unlock(&host_power_mutex);
+
+	return ret;
+}
+
+void power_panic(void)
+{
+#ifndef CONFIG_APP_HOST_POWER_PULSE
+	int i;
+
+	/* Nothing to take down unless rails are held for a borrower */
+	if (!rails_held)
+		return;
+
+	for (i = (int)ARRAY_SIZE(power_on_sequence) - 1; i >= 0; i--) {
+		const struct power_rail *rail = power_on_sequence[i];
+		unsigned int ms;
+
+		/* k_busy_wait() counts cycles in 32 bits: wait 1 ms at a time */
+		for (ms = 0; ms < rail->off_delay_ms; ms++)
+			k_busy_wait(USEC_PER_MSEC);
+		(void)gpio_pin_set_dt(&rail->enable, 0);
+	}
+	/* Log last: the rails must come down even if the log never gets out */
+	LOG_ERR("Took down the rails held for a borrower");
+#endif
 }
 
 int power_init(void)

@@ -21,6 +21,23 @@ boot ROM and HILT console at 9600 baud (set ``current-speed`` on
 ``usart2`` to 115200 once the OTP option is fused): TCP port 23 and the
 RCPU Console. The TCP ports are raw; use ``nc``, not ``telnet``.
 
+### SD card slot
+
+With the host off the BMC can write a raw image to the card in slot S2:
+[Writing an SD card](../README.md#writing-an-sd-card) in the README,
+with `scripts/sd-write.py` as the client. The slot has no power then,
+so for the length of a write the BMC brings up P5V, VCORE_0V8 and the
+MPM54304 with the SoC held in reset. Host power on and power off are
+refused until it is done.
+
+On a new board, validate the slot before the first write:
+[docs/sd-slt.md](../docs/sd-slt.md) is the procedure, with
+`scripts/bringup/test-sd.py`, which overwrites the card. It starts
+with questions to ask, since nothing in this repository says how
+long the SoC may be held in that state. Its steps are also the SD card
+items of the bring-up checklist in the
+[hardware reference](tenstorrent/atlantis_slt_mcu/doc/hardware.rst).
+
 ### Building
 ```
 cd wallabmc
