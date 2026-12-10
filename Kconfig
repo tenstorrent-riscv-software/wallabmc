@@ -836,6 +836,19 @@ config APP_NOR_STACK_SIZE
 
 endif
 
+config APP_HEXDUMP
+	bool "Shell command that shows bytes of the SD card"
+	depends on APP_SD && SHELL
+	default y
+	help
+	  The hexdump shell command shows up to 256 bytes of the card in
+	  the wallabmc,sd-slot devicetree node in hex, from any byte offset,
+	  while the host is off: hexdump sd <offset> [<bytes>].
+	  docs/sd-card.md describes it.
+
+	  The command needs no login of its own: whoever can type in the
+	  BMC shell can use it, and the serial console asks for none.
+
 # use `kernel thread stack` shell command
 config APP_STACK_DEBUG
 	bool

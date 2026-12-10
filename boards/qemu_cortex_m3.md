@@ -19,7 +19,7 @@ west build -p always -b qemu_cortex_m3
 The overlay gives the machine a RAM disk of four sectors as its SD card
 slot. It also gives the slot a host rail and the host a reset line.
 Neither line drives anything. With them CI runs the writer's jobs that
-need no card image, a probe and a hold, which is a command of the
+need no card image, a probe, a dump and a hold, which is a command of the
 board validation build, `CONFIG_APP_BOARD_TEST`, set in this build's
 `boards/qemu_cortex_m3.conf`. In each job the rail is held up with the
 host in reset, and host power on is refused.

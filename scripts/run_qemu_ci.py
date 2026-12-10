@@ -147,6 +147,13 @@ def run_qemu_ci():
         out = uart_cmd(qemu_proc, "sd probe", start_time, timeout_sec)
         expect(out, "card: 4 sectors")
 
+        # A dump of the end of its first sector, which holds zeros
+        out = uart_cmd(qemu_proc, "hexdump sd 0x1f0 16", start_time, timeout_sec)
+        expect(out, "0x000001f0: 00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00 "
+                    "|........ ........|")
+        out = uart_cmd(qemu_proc, "sd status", start_time, timeout_sec)
+        expect(out, "last job: hexdump ok")
+
         # A hold: the slot is powered and the card is left alone
         out = uart_cmd(qemu_proc, "sd hold 1", start_time, timeout_sec)
         expect(out, "ramdisk: held for 1 s")
@@ -182,6 +189,10 @@ def run_qemu_ci():
         # borrower at a time
         out = uart_cmd(qemu_proc, "nor probe", start_time, timeout_sec)
         expect(out, "nor probe failed: host power operation in progress (err=-16)")
+
+        # And so is a dump: the slot has one job at a time
+        out = uart_cmd(qemu_proc, "hexdump sd 0", start_time, timeout_sec)
+        expect(out, "hexdump sd failed: a job is already running")
 
         uart_cmd(qemu_proc, "sd abort", start_time, timeout_sec)
         out = sd_status(qemu_proc, start_time, timeout_sec)
@@ -234,9 +245,11 @@ def run_qemu_ci():
         out = uart_cmd(qemu_proc, "power on", start_time, timeout_sec)
         expect(out, "power on failed (err=-16)")
 
-        # And so is a job of the SD card writer
+        # And so is a job of the SD card writer, a dump too
         out = uart_cmd(qemu_proc, "sd probe", start_time, timeout_sec)
         expect(out, "sd probe failed: host power operation in progress (err=-16)")
+        out = uart_cmd(qemu_proc, "hexdump sd 0", start_time, timeout_sec)
+        expect(out, "hexdump sd failed: host power operation in progress (err=-16)")
 
         # A power off is not refused: a job of the flash writer holds no
         # host rail. Host power on stays locked out behind it
@@ -268,6 +281,8 @@ def run_qemu_ci():
         expect(out, "host is not off")
         out = uart_cmd(qemu_proc, "nor probe", start_time, timeout_sec)
         expect(out, "host is not off")
+        out = uart_cmd(qemu_proc, "hexdump sd 0", start_time, timeout_sec)
+        expect(out, "hexdump sd failed: host is not off")
 
         # Network is up, run telnet
         print(f"--- [Test Runner] Network up. Connecting telnet... ---")
