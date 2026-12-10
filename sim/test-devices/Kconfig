@@ -8,3 +8,9 @@ config APP_TEST_FAKE_I2C
 	default y
 	depends on DT_HAS_WALLABMC_FAKE_I2C_ENABLED
 	select I2C
+
+config APP_TEST_DISK
+	bool "Test disk in front of another, with faults on command"
+	default y
+	depends on DT_HAS_WALLABMC_TEST_DISK_ENABLED
+	depends on DISK_ACCESS && SHELL
