@@ -139,6 +139,10 @@ target_sources_ifdef(CONFIG_APP_NOR_HTTP app PRIVATE
 	src/nor_http.c
 )
 
+target_sources_ifdef(CONFIG_APP_HEXDUMP app PRIVATE
+	src/hexdump.c
+)
+
 target_sources_ifdef(CONFIG_APP_CONSOLE_LOGGER app PRIVATE
 	src/console_logger.c
 )

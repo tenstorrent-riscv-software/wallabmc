@@ -71,6 +71,7 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
 #define SD_ROOM_MS	5000	/* sd_write_data() waits this long for room */
 #define SD_STALL_MS	15000	/* a job that has not moved for this long is stalled */
 #define SD_HOLD_MAX_S	600	/* the longest "sd hold" */
+#define SD_PEEK_S	30	/* sd_peek() waits this long for its bytes */
 #define SD_PRIO		K_LOWEST_APPLICATION_THREAD_PRIO
 /* The lowest cooperative priority, to start a read: see sd_card_read() */
 #define SD_READ_PRIO	K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1)
@@ -86,6 +87,16 @@ BUILD_ASSERT(!IS_ENABLED(CONFIG_KERNEL_COHERENCE), "the SD writer's pipe needs K
 /* The hardware handler returns 0 for an error, which reads as a CRC here */
 BUILD_ASSERT(!IS_ENABLED(CONFIG_CRC_HW_HANDLER),
 	     "the SD writer needs the software CRC-32: CONFIG_CRC_HW_HANDLER=n");
+
+/* What sd_peek() asks of a job, and where the job answers */
+struct sd_peek {
+	uint64_t off;		/* bytes of the card from here on */
+	size_t len;
+	uint8_t *data;		/* where they go */
+	struct k_sem done;	/* the job is over */
+	int ret;		/* how it ended: 0 or -errno */
+	const char *error;
+};
 
 /* One wallabmc,sd-slot node */
 struct sd_slot {
@@ -117,11 +128,14 @@ struct sd_slot {
 
 	/*
 	 * What the job is to do: a write if size is set, a hold if hold is,
-	 * a probe if neither. Written by sd_start() under lock.
+	 * a peek if peek is, a probe if none is. Written by sd_start() under
+	 * lock.
 	 */
 	struct {
-		uint64_t size;	/* image bytes; 0 for a probe or a hold */
+		uint64_t size;	/* image bytes; 0 for any other job */
 		uint16_t hold;	/* seconds to hold the slot, card left alone */
+		size_t peek;	/* bytes to read at off for sd_peek() */
+		uint64_t off;
 	} job;
 
 	/* What sd_get_status() reads. The sd thread writes each as it goes. */
@@ -145,6 +159,13 @@ struct sd_slot {
 	 */
 	struct k_pipe pipe;
 	uint64_t got;		/* image bytes that the caller has brought */
+
+	/*
+	 * The caller of sd_peek() that waits for the job, or NULL: the job
+	 * is no peek, or its caller has stopped waiting. What this points
+	 * to is on that caller's stack, so it is only used under lock.
+	 */
+	struct sd_peek *peek;
 };
 
 #define SD_GPIO_OR(node, prop)							\
@@ -674,6 +695,56 @@ static int sd_probe(struct sd_slot *slot, const char **error)
 	return ret;
 }
 
+/*
+ * Give the caller of sd_peek() the n bytes at buf, got bytes into its
+ * data. Under the lock: the caller may stop waiting at any time, and
+ * its data is then no longer there.
+ */
+static void sd_peek_give(struct sd_slot *slot, const uint8_t *buf, size_t got, size_t n)
+{
+	k_mutex_lock(&slot->lock, K_FOREVER);
+	if (slot->peek != NULL) {
+		memcpy(slot->peek->data + got, buf, n);
+	}
+	k_mutex_unlock(&slot->lock);
+}
+
+/*
+ * Read the job's bytes for sd_peek(), a sector at a time: they may
+ * start anywhere in a sector and end in the next.
+ */
+static int sd_peek_job(struct sd_slot *slot, const char **error)
+{
+	uint64_t end = (uint64_t)slot->card_sectors * SD_SECTOR;
+	uint64_t off = slot->job.off;
+	size_t len = slot->job.peek;
+	int ret;
+
+	/*
+	 * Not off + len: that wraps for an offset close to 2^64. What passes
+	 * is below end, so the number of its sector fits 32 bits.
+	 */
+	if (off >= end || len > end - off) {
+		*error = "beyond the end of the card";
+		return -ERANGE;
+	}
+
+	for (size_t got = 0; got < len;) {
+		uint32_t sector = (off + got) / SD_SECTOR;
+		size_t skip = (off + got) % SD_SECTOR;
+		size_t n = MIN(SD_SECTOR - skip, len - got);
+
+		ret = sd_job_read(slot, slot->buf, sector, 1, error);
+		if (ret < 0) {
+			return ret;
+		}
+		sd_peek_give(slot, slot->buf + skip, got, n);
+		got += n;
+	}
+
+	return 0;
+}
+
 #ifdef CONFIG_APP_BOARD_TEST
 /*
  * Keep the slot powered and its mux at the MCU for a while and leave
@@ -729,6 +800,7 @@ static void sd_thread_fn(void *a, void *b, void *c)
 		if (ret == 0) {
 			ret = slot->job.hold > 0 ? sd_hold(slot, &error) :
 			      slot->job.size > 0 ? sd_write(slot, &error) :
+			      slot->job.peek > 0 ? sd_peek_job(slot, &error) :
 			      sd_probe(slot, &error);
 		}
 		/*
@@ -759,6 +831,13 @@ static void sd_thread_fn(void *a, void *b, void *c)
 		k_mutex_lock(&slot->lock, K_FOREVER);
 		slot->error = error;
 		slot->result = ret;
+		if (slot->peek != NULL) {
+			/* The caller of sd_peek() still waits: wake it */
+			slot->peek->error = error;
+			slot->peek->ret = ret;
+			k_sem_give(&slot->peek->done);
+			slot->peek = NULL;
+		}
 		atomic_set(&slot->state, SD_IDLE);
 		k_pipe_close(&slot->pipe);
 		k_mutex_unlock(&slot->lock);
@@ -771,8 +850,10 @@ static void sd_thread_fn(void *a, void *b, void *c)
  * job is running, -EBUSY if a host power operation is in progress or
  * another borrower has locked out host power, -EPERM if the host is not
  * off, -ENODEV if sd_slot_init() failed.
+ * With peek set, the job is what peek asks for, not a probe.
  */
-static int sd_start(struct sd_slot *slot, uint64_t size, unsigned int hold)
+static int sd_start(struct sd_slot *slot, uint64_t size, unsigned int hold,
+		    struct sd_peek *peek)
 {
 	int ret = 0;
 
@@ -799,6 +880,9 @@ static int sd_start(struct sd_slot *slot, uint64_t size, unsigned int hold)
 
 	slot->job.size = size;
 	slot->job.hold = hold;
+	slot->job.peek = peek != NULL ? peek->len : 0;
+	slot->job.off = peek != NULL ? peek->off : 0;
+	slot->peek = peek;
 
 	slot->got = 0;
 	if (size > 0) {
@@ -829,7 +913,7 @@ int sd_write_begin(uint64_t size, uint64_t offset)
 		return -EINVAL;
 	}
 	if (offset == 0) {
-		return sd_start(slot, size, 0);
+		return sd_start(slot, size, 0, NULL);
 	}
 
 	/* More of the write that is under way, if these are its next bytes */
@@ -875,6 +959,7 @@ void sd_get_status(struct sd_status *st)
 	st->card_detect = slot->detected;
 	st->boot_sig = slot->boot_sig;
 	st->hold = slot->job.hold > 0;
+	st->peek = slot->job.peek > 0;
 	k_mutex_unlock(&slot->lock);
 }
 
@@ -952,15 +1037,59 @@ static const char *sd_start_error(int err)
 }
 
 /*
+ * Start the peek and sleep until its job is over. If that takes too
+ * long, take the caller's block away from the job, which then has
+ * nowhere to put what it reads.
+ */
+static int sd_peek_run(struct sd_slot *slot, struct sd_peek *peek, const char **error)
+{
+	int ret;
+
+	if (peek->len == 0) {
+		*error = "no bytes asked for";
+		return -EINVAL;
+	}
+
+	k_sem_init(&peek->done, 0, 1);
+	ret = sd_start(slot, 0, 0, peek);
+	if (ret < 0) {
+		*error = sd_start_error(ret);
+		return ret;
+	}
+
+	if (k_sem_take(&peek->done, K_SECONDS(SD_PEEK_S)) != 0) {
+		k_mutex_lock(&slot->lock, K_FOREVER);
+		/* Unless the job has ended meanwhile, with its result in the block */
+		if (slot->peek == peek) {
+			slot->peek = NULL;
+			peek->ret = -ETIMEDOUT;
+			peek->error = "still running, see sd status";
+		}
+		k_mutex_unlock(&slot->lock);
+	}
+
+	*error = peek->error;
+
+	return peek->ret;
+}
+
+int sd_peek(uint64_t offset, uint8_t *data, size_t len, const char **error)
+{
+	struct sd_peek peek = { .off = offset, .len = len, .data = data };
+
+	return sd_peek_run(&sd_slots[0], &peek, error);
+}
+
+/*
  * Poll until the job that the shell started is over, or until a hold
  * has started. Returns false if the status is another job's by then: a
- * write can start in the moment after a job has ended.
+ * write or a peek can start in the moment after a job has ended.
  */
 static bool sd_wait(struct sd_status *st, bool hold)
 {
 	for (int i = 0; i < 300; i++) {
 		sd_get_status(st);
-		if (st->size != 0 || st->hold != hold) {
+		if (st->size != 0 || st->hold != hold || st->peek) {
 			return false;
 		}
 		if (st->state == SD_IDLE || (hold && st->state == SD_HOLDING)) {
@@ -1012,7 +1141,8 @@ static int cmd_sd_status(const struct shell *sh, size_t argc, char **argv)
 	} else if (st.result > 0 && st.state == SD_IDLE) {
 		shell_print(sh, "last job: none");
 	} else if (st.size == 0) {
-		shell_print(sh, "last job: %s %s", st.hold ? "hold" : "probe",
+		shell_print(sh, "last job: %s %s",
+			    st.hold ? "hold" : st.peek ? "hexdump" : "probe",
 			    st.result == 0 ? "ok" : "running");
 	} else if (st.result == 0) {
 		shell_print(sh, "last job: ok, %llu bytes, crc32 %08x", st.size,
@@ -1038,7 +1168,7 @@ static int cmd_sd_probe(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	rc = sd_start(&sd_slots[0], 0, 0);
+	rc = sd_start(&sd_slots[0], 0, 0, NULL);
 	if (rc < 0) {
 		shell_error(sh, "sd probe failed: %s (err=%d)",
 			    sd_start_error(rc), rc);
@@ -1090,7 +1220,7 @@ static int cmd_sd_hold(const struct shell *sh, size_t argc, char **argv)
 		return -EINVAL;
 	}
 
-	rc = sd_start(&sd_slots[0], 0, seconds);
+	rc = sd_start(&sd_slots[0], 0, seconds, NULL);
 	if (rc < 0) {
 		shell_error(sh, "sd hold failed: %s (err=%d)",
 			    sd_start_error(rc), rc);

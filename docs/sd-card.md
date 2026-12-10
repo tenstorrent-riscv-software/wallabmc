@@ -2,8 +2,8 @@
 
 The BMC can write a raw image to the host's SD card while the host is
 off. This page describes how to write an image, what the BMC does
-meanwhile, the HTTP endpoints, the boards that have a slot and the
-tests.
+meanwhile, the hexdump shell command, the HTTP endpoints, the boards
+that have a slot and the tests.
 
 - To write a card you only need the command in the README:
   [Writing an SD card](../README.md#writing-an-sd-card).
@@ -42,6 +42,7 @@ The BMC shell has the commands that need no image:
 | `sd probe` | Checks that a card answers, without writing to it |
 | `sd hold [seconds]` | In the board validation build only ([board-test.md](board-test.md)): powers the slot and leaves the card alone, so that the board can be measured. It holds the slot for 60 s, or for the number of seconds given (600 at most) |
 | `sd abort` | Stops a job |
+| `hexdump sd OFFSET [BYTES]` | Shows bytes of the card in hex: see [The hexdump command](#the-hexdump-command) |
 
 ## What the BMC does during a write
 
@@ -94,6 +95,7 @@ in `"error"`. `sd status` shows the same.
 | `upload ended early` | The sender's connection closed before the image was complete. The web server also closes a connection that sends nothing for 30 s (10 s in a build without the web UI). The BMC gives the same error after it gave an upload up because the card took no data for 5 s (answer 500), and after a request whose body was shorter than its `Content-Length` (answer 400) |
 | `upload stalled` | No data for 60 s: the next piece of an image in pieces did not come |
 | `aborted` | `sd abort` |
+| `beyond the end of the card` | A `hexdump` command asked for bytes that the card does not have |
 
 `sd status` and `GET /sd` say that a job has stalled when it has not
 moved for 15 s. The cause is a card that stopped answering. The SD
@@ -101,6 +103,47 @@ controller gives up after some minutes and the job then fails. If the
 job is still stalled after that, only a reset of the BMC gives the
 slot back: `bmc reboot` in its shell, the Redfish action
 `Manager.Reset`, or the board's reset button.
+
+## The hexdump command
+
+`hexdump sd OFFSET [BYTES]` in the BMC shell shows bytes of the card in
+hex: `BYTES` of them from byte `OFFSET` on, 256 at most, and 256 if
+`BYTES` is not given. Both numbers are decimal, or hexadecimal with
+`0x`. A number with a leading 0 is refused, so that none is read as
+octal.
+
+```
+uart:~$ hexdump sd 0x1f0 16
+sd: 16 bytes at 0x1f0
+0x000001f0: 00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00 |........ ........|
+```
+
+Each line begins with the offset of its first byte.
+
+- **A dump is a job of the writer**, as a probe is. The host must be
+  off, host power on is refused meanwhile, and a slot that needs power
+  gets it for the job. The command is turned down while another job
+  has the slot, and with `host power operation in progress` while the
+  boot flash writer has a job. After a dump `sd status` shows
+  `last job: hexdump ok`, or why the job failed, and `sd abort` stops
+  a dump as it stops any job.
+- **A dump can start anywhere** and can run from one sector into the
+  next. A sector is 512 bytes. A dump of bytes that the card does not
+  have fails with `beyond the end of the card`: near the end of the
+  card, give `BYTES`.
+- **The command waits 30 s for the card.** If the card has not
+  answered by then, the command prints `still running, see sd status`
+  and returns. The job runs on, and `sd status` says whether it has
+  stalled:
+  [When a write fails or stalls](#when-a-write-fails-or-stalls) says
+  what becomes of it.
+- **Whoever can type in the BMC shell can read the host's card.** The
+  shell of the web UI needs the admin login, the serial console needs
+  none: see
+  [Where the shell is available](https-certificates.md#where-the-shell-is-available).
+  A build with `CONFIG_APP_HEXDUMP=n` has no `hexdump` command.
+- **No board has run the command.** It has run on `qemu_cortex_m3`
+  only, over a RAM disk.
 
 ## HTTP endpoints
 
@@ -233,15 +276,17 @@ enabled.
   cannot keep the host off, and the option is not offered.
 - `CONFIG_APP_SD_HTTP` builds the HTTP endpoints and needs the web
   server (`CONFIG_APP_HTTP` or `CONFIG_APP_HTTPS`). Without it the
-  writer only has its shell command.
+  writer only has its shell commands.
 - The writer's buffer, 4 KiB, is in the DTCM on the STM32F7 boards,
   to spare their main RAM.
+- `CONFIG_APP_HEXDUMP` builds the `hexdump` shell command, and is on
+  with the writer.
 
 ## Testing the card writer
 
 | Test | What it needs | What it covers | Does CI run it |
 | --- | --- | --- | --- |
-| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no card image, on a RAM disk: a probe, a hold, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
+| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no card image, on a RAM disk: a probe, a hold, a dump, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
 | [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` build with the Redfish server and without the boot flash writer | The HTTP endpoints over plain HTTP: card images that are sent whole, in pieces, cut, aborted or turned down, HTTP/2, the shell's `sd` commands during an upload, and `sd-write.py` | no |
 | [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card, over HTTPS: the tests of the set `firmware`, which `test-sd.py --list` names | no |
 | [run_sd_selftest.py](../scripts/bringup/run_sd_selftest.py) | No board. pyserial, as the test itself | `test-sd.py` itself, against the simulated board [sd_sim.py](../scripts/bringup/sd_sim.py). It does not run `src/sd.c` | no |
