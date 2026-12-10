@@ -483,10 +483,12 @@ The SoC also constrains the handshakes: OTP_PWRRDY, PWR1_GD and
 PWR2_GD must be driven low before DVDD_1V8 ramps and asserted only once
 VDD/VDDIO are good (200 ns setup for PWRRDY). No inter-rail delays, no
 other handshake or reset timing and no power-off order are specified.
-The VCORE enable reaches the regulators through jumper J17.
-As drawn, the printed default ("3-4 short") would tie CNTL to ground, so
-STM32 control needs the VCORE_0V8_EN pin (2 as drawn) linked to a CNTL
-pin; check the real header.
+The VCORE enable reaches the regulators through jumper J17, whose
+printed default is "2-5 short" since schematic rev 1.0: VCORE_0V8_EN
+(pin 2) to CNTL (pin 5). Revisions 0.996 to 0.999 renumbered the header
+column-wise but kept the older "3-4" note, which on that numbering ties
+CNTL to ground and holds VCORE off; a board jumpered from that note
+does not power VCORE. Check the real header.
 
 The rails are the ``wallabmc,power-rail`` nodes in
 ``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` (shared with the EVB) and
@@ -807,8 +809,8 @@ Jumpers and switches
        pull-ups to DVDD_1V8), 5-8 not connected; no MCU path (see Boot mode)
    * - J17
      - VCORE enable source
-     - VCORE_0V8_EN to CNTL (2-5 as drawn) for STM32 control; the printed
-       default "3-4" would hold VCORE off
+     - VCORE_0V8_EN to CNTL, 2-5, the printed default since rev 1.0; the
+       "3-4" of the 0.996-0.999 drawings holds VCORE off
    * - J67 / J68
      - PMIC I2C master
      - 1-2 STM32 I2C5, 2-3 SoC I2C4
