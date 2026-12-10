@@ -142,6 +142,10 @@ target_sources_ifdef(CONFIG_CONSOLE_BRIDGE app PRIVATE
 	src/console_bridge.c
 )
 
+target_sources_ifdef(CONFIG_APP_BOARD_TEST app PRIVATE
+	src/board_test.c
+)
+
 target_sources_ifdef(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL app PRIVATE
 	src/console_bridge_ws.c
 )

@@ -62,6 +62,17 @@ struct console *console_find(const char *name);
  * the UART does not take, -ENOTSUP when its driver cannot change rate.
  */
 int console_baud_set(struct console *c, uint32_t baud);
+/*
+ * Set the UART's rate alone, once a transmission has left it, as
+ * console_baud_set() does before it saves: the driver's error, if any.
+ */
+int console_uart_baud(struct console *c, uint32_t baud);
+/*
+ * Hold the rates: no console_baud_set() runs, and so none saves the rates,
+ * until the release. For a test that sets rates it does not keep.
+ */
+void console_bauds_hold(void);
+void console_bauds_release(void);
 /* Whether the UART reaches the BMC: true without a mux, else when the mux is on its route */
 bool console_connected(const struct console *c);
 ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos);

@@ -790,6 +790,15 @@ config APP_STACK_DEBUG
 	select THREAD_ANALYZER
 	select THREAD_ANALYZER_RUN_UNLOCKED
 
+config APP_BOARD_TEST
+	bool "Shell commands for the board validation build"
+	depends on SHELL
+	help
+	  jtag loop and console loop, which drive the links to the host
+	  through a jumper at their far end, for
+	  scripts/bringup/board-test.py. The board-test snippet sets it;
+	  not for a production image.
+
 config APP_CONSOLE_LOGGER
 	bool "Console logger (capture the wallabmc,console-uart UARTs)"
 	depends on DT_HAS_WALLABMC_CONSOLE_UART_ENABLED

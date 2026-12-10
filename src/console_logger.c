@@ -143,7 +143,7 @@ static void consoles_load(void)
  * console's baud follows the UART's, for console_write()'s timeout; the
  * rate is not saved.
  */
-static int console_uart_baud(struct console *c, uint32_t baud)
+int console_uart_baud(struct console *c, uint32_t baud)
 {
 	struct uart_config cfg;
 	int rc;
@@ -167,6 +167,16 @@ static int console_uart_baud(struct console *c, uint32_t baud)
 	k_mutex_unlock(&c->tx_mutex);
 
 	return rc;
+}
+
+void console_bauds_hold(void)
+{
+	k_mutex_lock(&bauds_lock, K_FOREVER);
+}
+
+void console_bauds_release(void)
+{
+	k_mutex_unlock(&bauds_lock);
 }
 
 int console_baud_set(struct console *c, uint32_t baud)
