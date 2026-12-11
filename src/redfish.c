@@ -28,6 +28,7 @@
 #endif
 #include <time.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -1410,6 +1411,7 @@ struct redfish_serial_oem_wallabmc {
 	const char *odata_type;
 	const char *web_socket_uri;
 	int32_t raw_tcp_port;
+	const char *default_bit_rate;
 };
 static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
@@ -1422,6 +1424,8 @@ static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
 				  "RawTcpPort", raw_tcp_port, JSON_TOK_NUMBER),
 #endif
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
+				  "DefaultBitRate", default_bit_rate, JSON_TOK_STRING),
 };
 struct redfish_serial_oem {
 	struct redfish_serial_oem_wallabmc wallabmc;
@@ -1440,7 +1444,6 @@ struct redfish_serial_interface {
 	struct redfish_serial_oem oem;
 	const char *bit_rate;
 };
-/* BitRate stays last: serial_interface_get() leaves it out for a rate the schema lacks */
 static const struct json_obj_descr serial_interface_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.id", odata_id, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.type", odata_type, JSON_TOK_STRING),
@@ -1459,44 +1462,34 @@ static const struct json_obj_descr serial_interface_descr[] = {
 static int serial_interface_get(struct http_resource_user_data *user_data,
 				const char *label, const char *odata_id)
 {
-	/* The rates the schema's BitRate enumeration has */
-	static const uint32_t bit_rates[] = {
-		1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400,
-	};
 	struct redfish_serial_interface serial_interface = {
 		.odata_id = odata_id,
 		.odata_type = "#SerialInterface.v1_3_0.SerialInterface",
 		.id = label,
 		.name = label,
 	};
-	size_t descr_len = ARRAY_SIZE(serial_interface_descr);
-	const struct console *c = NULL;
+	const struct console *c = console_find(label);
 	char bit_rate[11];
+	char default_bit_rate[11];
 	int ret;
 
-	for (int i = 0; i < NCONSOLE; i++) {
-		if (!strcmp(consoles[i].name, label))
-			c = &consoles[i];
-	}
 	if (!c)
 		return HTTP_404_NOT_FOUND;
 
 	serial_interface.interface_enabled = c->ready;
+
+	snprintf(bit_rate, sizeof(bit_rate), "%u", (unsigned int)c->baud);
+	serial_interface.bit_rate = bit_rate;
+	snprintf(default_bit_rate, sizeof(default_bit_rate), "%u", (unsigned int)c->default_baud);
+	serial_interface.oem.wallabmc.default_bit_rate = default_bit_rate;
+
 	serial_interface.oem.wallabmc.odata_type = "#WallaBMC.v1_0_0.SerialInterface";
 	if (IS_ENABLED(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL))
 		serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
 	if (IS_ENABLED(CONFIG_CONSOLE_BRIDGE))
 		serial_interface.oem.wallabmc.raw_tcp_port = console_bridge_port(c);
-	for (size_t i = 0; i < ARRAY_SIZE(bit_rates); i++) {
-		if (c->baud == bit_rates[i]) {
-			snprintf(bit_rate, sizeof(bit_rate), "%u", (unsigned int)c->baud);
-			serial_interface.bit_rate = bit_rate;
-		}
-	}
-	if (!serial_interface.bit_rate)
-		descr_len--;
-
-	ret = json_obj_encode(serial_interface_descr, descr_len, &serial_interface,
+	ret = json_obj_encode(serial_interface_descr, ARRAY_SIZE(serial_interface_descr),
+			      &serial_interface,
 			      user_data_json_append, user_data);
 	if (ret < 0) {
 		LOG_ERR("Failed to encode serial interface %s: %d", label, ret);
@@ -1512,8 +1505,73 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
  * names go through REDFISH_HANDLER, which expands them before
  * REDFISH_HANDLER_SIZED pastes.
  */
+/* PATCH parses with its own descriptor: BitRate is the only settable property */
+struct redfish_serial_patch {
+	const char *bit_rate;
+};
+
+static const struct json_obj_descr serial_patch_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_patch, "BitRate", bit_rate, JSON_TOK_STRING),
+};
+
+/*
+ * PATCH of member: BitRate, UART baud rate as a string, is kept persistent.
+ */
+static int serial_interface_patch(struct http_resource_user_data *user_data, const char *label)
+{
+	struct redfish_serial_patch payload;
+	struct console *c = console_find(label);
+	char message[96];
+	unsigned long baud;
+	char *end;
+	int ret;
+
+	if (!c)
+		return HTTP_404_NOT_FOUND;
+
+	memset(&payload, 0, sizeof(payload));
+	ret = json_obj_parse(user_data->data_buffer, user_data->data_len,
+			     serial_patch_descr, ARRAY_SIZE(serial_patch_descr), &payload);
+	if (ret < 0)
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST, "Base.1.8.MalformedJSON",
+				     "The request body is not valid JSON");
+	if (!payload.bit_rate)
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST, "Base.1.8.PropertyMissing",
+				     "BitRate is the property to PATCH");
+	baud = strtoul(payload.bit_rate, &end, 10);
+	if (*end || baud == 0 || baud > INT32_MAX) {
+		snprintf(message, sizeof(message), "BitRate \"%.20s\" is not a number of baud",
+			 payload.bit_rate);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyValueTypeError", message);
+	}
+
+	ret = console_baud_set(c, baud);
+	if (ret == -EINVAL) {
+		snprintf(message, sizeof(message), "The %s console's UART does not take %lu baud",
+			 label, baud);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyValueNotInList", message);
+	}
+	if (ret == -ENOTSUP) {
+		snprintf(message, sizeof(message), "The %s console's UART cannot change its rate",
+			 label);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyNotWritable", message);
+	}
+	if (ret) {
+		snprintf(message, sizeof(message), "The %s console: %lu baud failed (err=%d)", label,
+			 baud, ret);
+		return redfish_error(user_data, HTTP_500_INTERNAL_SERVER_ERROR,
+				     "Base.1.8.GeneralError", message);
+	}
+
+	return 0;
+}
+
 #define SERIAL_INTERFACE(node)		UTIL_CAT(serial_interface_, DT_DEP_ORD(node))
 #define SERIAL_INTERFACE_GET(node)	UTIL_CAT(serial_interface_get_, DT_DEP_ORD(node))
+#define SERIAL_INTERFACE_PATCH(node)	UTIL_CAT(serial_interface_patch_, DT_DEP_ORD(node))
 
 #define SERIAL_INTERFACE_DEFINE(node)						\
 static int SERIAL_INTERFACE_GET(node)(struct http_resource_user_data *user_data) \
@@ -1521,9 +1579,13 @@ static int SERIAL_INTERFACE_GET(node)(struct http_resource_user_data *user_data)
 	return serial_interface_get(user_data, DT_PROP(node, label),		\
 				    SERIAL_INTERFACE_URL(node));		\
 }										\
+static int SERIAL_INTERFACE_PATCH(node)(struct http_resource_user_data *user_data) \
+{										\
+	return serial_interface_patch(user_data, DT_PROP(node, label));		\
+}										\
 REDFISH_HANDLER(SERIAL_INTERFACE(node), SERIAL_INTERFACE_URL(node),		\
 		true, /* require auth */					\
-		SERIAL_INTERFACE_GET(node), NULL, NULL)
+		SERIAL_INTERFACE_GET(node), SERIAL_INTERFACE_PATCH(node), NULL)
 
 DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, SERIAL_INTERFACE_DEFINE)
 #endif /* CONFIG_APP_CONSOLE_LOGGER */

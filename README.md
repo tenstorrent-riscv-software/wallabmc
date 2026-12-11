@@ -236,8 +236,12 @@ Boards with one console have "Host", on port 22 and
 [the bindings](dts/bindings/).
 
 A console's UART runs at its node's ``current-speed`` until a rate is set
-for it, ``config bmc console RCPU 115200`` in the BMC shell. The BMC keeps
-the rate across reboots, and ``config show`` lists the consoles' rates.
+for it: ``config bmc console RCPU 115200`` in the BMC shell, or a PATCH of
+``BitRate`` on its SerialInterface. The BMC keeps the rate across reboots,
+and ``config show`` lists the consoles' rates. The SerialInterface
+reports the rate in ``BitRate``, as a number in a string, with the
+devicetree's in ``Oem.WallaBMC.DefaultBitRate``. The schema's ``BitRate``
+enumeration stops at 230400; a faster rate is reported all the same.
 
 ### Console history
 

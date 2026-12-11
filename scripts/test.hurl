@@ -213,6 +213,34 @@ jsonpath "$.InterfaceEnabled" == true
 jsonpath "$.Oem.WallaBMC['@odata.type']" == "#WallaBMC.v1_0_0.SerialInterface"
 jsonpath "$.Oem.WallaBMC.WebSocketUri" == "/console/host"
 
+# The console's baud rate: BitRate, with the devicetree's in
+# Oem.WallaBMC.DefaultBitRate, and a PATCH of BitRate sets it, here to the
+# rate it is at.
+GET {{base}}/redfish/v1/Managers/bmc/SerialInterfaces/Host
+HTTP 200
+[Captures]
+baud: jsonpath "$.BitRate"
+[Asserts]
+jsonpath "$.BitRate" matches "^[0-9]+$"
+jsonpath "$.Oem.WallaBMC.DefaultBitRate" matches "^[0-9]+$"
+
+PATCH {{base}}/redfish/v1/Managers/bmc/SerialInterfaces/Host
+Content-Type: application/json
+{
+  "BitRate": "{{baud}}"
+}
+HTTP 204
+
+# Not a number of baud
+PATCH {{base}}/redfish/v1/Managers/bmc/SerialInterfaces/Host
+Content-Type: application/json
+{
+  "BitRate": "fast"
+}
+HTTP 400
+[Asserts]
+jsonpath "$.error.message" contains "fast"
+
 # Requires the BMC shell's websocket (not built with
 # CONFIG_APP_WEB_TERMINAL_BMC_SHELL=n).
 GET {{base}}/redfish/v1/Managers/bmc
