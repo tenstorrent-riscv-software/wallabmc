@@ -366,8 +366,27 @@ function openTerm(sec) {
 		container.innerHTML = '<p class="err">Terminal library unavailable (offline).</p>';
 		return;
 	}
-	state.terms[sec] = new WSConsole(path, container, title, prompt);
-	state.terms[sec].keep = $('term-keep').checked;
+	const t = new WSConsole(path, container, title, prompt);
+	state.terms[sec] = t;
+	t.keep = $('term-keep').checked;
+	refreshConsole(sec, t).catch(() => {});
+}
+
+// The console's SerialInterface again when its terminal opens, while the
+// terminal is this one: the rate may have been set from the shell or
+// wallabmctl since the page loaded, and the selector shows the BMC's
+async function refreshConsole(sec, t) {
+	const c = CONSOLES[sec];
+	if (!c.res)
+		return;
+	const w = (await api(c.res))?.Oem?.WallaBMC;
+	if (state.terms[sec] !== t)
+		return;
+	if (typeof w?.BaudRate === 'number' && w.BaudRate !== c.baud) {
+		c.baud = w.BaudRate;
+		if (state.activeSec === sec)
+			showBaud(sec);
+	}
 }
 
 function removeConsoles() {
@@ -393,7 +412,8 @@ async function loadConsoles() {
 			continue;
 		const path = uri + '?history=1';
 		const sec = `console-${i}`;
-		CONSOLES[sec] = { path, title: `${s.Name} Serial Console`, prompt: '', host: true };
+		CONSOLES[sec] = { path, title: `${s.Name} Serial Console`, prompt: '', host: true,
+				  res: m['@odata.id'], baud: s.Oem?.WallaBMC?.BaudRate };
 		const btn = document.createElement('button');
 		btn.type = 'button';
 		btn.className = 'nav-item';
@@ -406,6 +426,33 @@ async function loadConsoles() {
 		$('term-bmc-console').before(body);
 	}
 }
+
+// The baud rate selector: a host console's UART rate, which the BMC keeps
+// across reboots; hidden on the BMC console. The usual rates, and the
+// current one when it is not among them.
+const BAUDS = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 3000000];
+function showBaud(sec) {
+	const c = CONSOLES[sec], sel = $('term-baud');
+	show('term-baud', Boolean(c.res));
+	if (!c.res)
+		return;
+	const rates = c.baud && !BAUDS.includes(c.baud) ? [...BAUDS, c.baud].sort((a, b) => a - b) : BAUDS;
+	sel.innerHTML = rates.map(r => `<option value="${r}">${r} baud</option>`).join('');
+	sel.value = c.baud || 115200;
+}
+$('term-baud').onchange = async (e) => {
+	const sec = state.activeSec, c = CONSOLES[sec];
+	const rate = Number(e.target.value);
+	try {
+		await api(c.res, 'PATCH', { BitRate: String(rate) });
+		c.baud = rate;
+		toast(`${c.title}: ${rate} baud`, 'ok');
+	} catch (err) {
+		toast(err.message, 'danger');
+		if (state.activeSec === sec && CONSOLES[sec])  // still shown, and not logged out meanwhile
+			showBaud(sec);
+	}
+};
 
 $('term-reconnect').onclick = () => openTerm(state.activeSec);
 $('term-keep').onchange = (e) => {
@@ -439,6 +486,7 @@ function showSection(sec) {
 	Object.keys(CONSOLES).forEach(c => show(`term-${c}`, c === sec));
 	$('term-title').textContent = CONSOLES[sec].title;
 	$('term-keep').checked = Boolean(state.terms[sec]?.keep);
+	showBaud(sec);
 	const t = state.terms[sec];
 	if (t) {
 		t.fit.fit();
