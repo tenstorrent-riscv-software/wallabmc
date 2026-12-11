@@ -37,6 +37,13 @@ config_id` in `src/config.c`. Numbers are stored in their binary form,
 strings without their NUL, and the HTTPS key and certificate as binary
 blobs.
 
+`config show -f` lists the items stored in flash, by name, and what's
+stored for each. It reads the flash, not the running values `config show`
+prints, so it shows what the next boot will load. The admin password, the
+Wi-Fi password and the HTTPS key are redacted, and the HTTPS certificate
+is shown by its SHA-256 fingerprint, as `bmc cert` shows it. The
+configuration version isn't shown.
+
 At boot `config_init()` in `src/config.c` reads each setting into RAM. A
 setting that isn't in flash, or can't be read, gets its default, which is
 written back to flash. So new firmware that adds an item starts with its
@@ -95,9 +102,24 @@ nucleo_f767zi and its atlantis variant the blue button, and on the Atlantis
 boards button B2. Everything goes back to its default, and a new HTTPS key
 is generated.
 
+`config clear <item>` marks one item deleted, eg. `config clear
+bmc_hostname`. The item names are the ones `config show -f` uses, and tab
+completion lists them. A numeric ID from `enum config_id` also works, eg.
+for an item that's no longer used. The configuration version can't be
+cleared. The running value isn't changed, the item gets its default at the
+next boot, unless it's set again before then. `config show -f` shows the
+item as not stored straight away.
+
+`config clear <item>` doesn't erase the item's data. Like any NVS delete,
+it appends a record saying the item is deleted, and the old data stays in
+flash until its sector is garbage collected, see above. Anyone who can
+read the flash can still read it. Use `config clear_and_reboot` to erase
+it, eg. to remove a password or key.
+
 If the configuration can't be used at boot, eg. the version can't be
 written, the BMC logs an error and runs with the defaults, without saving
-changes. `config clear_and_reboot` still works then, and clears it. If the
+changes. `config clear_and_reboot` and `config clear <item>` still work
+then, and clear it. If the
 partition can't be mounted at all, the BMC also runs with the defaults.
 
 Erasing the whole chip, or changing the flash layout so the partition

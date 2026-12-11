@@ -176,6 +176,20 @@ ssize_t config_blob_read(enum config_blob blob, void *buf, size_t size)
 	return __config_read(id, buf, size);
 }
 
+ssize_t config_blob_read_stored(enum config_blob blob, void *buf, size_t size)
+{
+	int id = config_blob_id(blob);
+
+	if (id < 0)
+		return id;
+
+	/*
+	 * Like config_clear(), test fs_enabled() rather than config_use_fs,
+	 * so it works even if the config failed to load.
+	 */
+	return fs_key_read(id, buf, size);
+}
+
 int config_blob_write(enum config_blob blob, const void *buf, size_t size)
 {
 	int id = config_blob_id(blob);
@@ -339,7 +353,7 @@ static const char *ip4_atos(uint32_t a)
 
 	if (inet_ntop(AF_INET, &addr, ip4_str, sizeof(ip4_str)) == NULL) {
 		LOG_ERR("Could not convert IPv4 address 0x%08x to str", a);
-		return NULL;
+		return "(invalid)";
 	}
 
 	return ip4_str;
@@ -528,18 +542,15 @@ int config_bmc_use_dhcp4_set(bool use)
 {
 	int rc;
 
-	if (use) {
-		if (config_data.bmc_use_dhcp4 == 1)
-			return 0;
-		config_data.bmc_use_dhcp4 = 1;
-		net_start_dhcp4();
-	} else {
-		if (config_data.bmc_use_dhcp4 == 0)
-			return 0;
-		config_data.bmc_use_dhcp4 = 0;
-		net_stop_dhcp4();
+	if (use != config_data.bmc_use_dhcp4) {
+		config_data.bmc_use_dhcp4 = use;
+		if (use)
+			net_start_dhcp4();
+		else
+			net_stop_dhcp4();
 	}
 
+	/* Save it even if it's unchanged, it may not be in flash */
 	rc = config_write(CFG_BMC_USE_DHCP4, config_data.bmc_use_dhcp4);
 	if (rc < 0) {
 		LOG_ERR("Configuration could not be saved (err=%d)", rc);
@@ -580,18 +591,15 @@ int config_bmc_use_ntp_set(bool use)
 {
 	int rc;
 
-	if (use) {
-		if (config_data.bmc_use_ntp == 1)
-			return 0;
-		config_data.bmc_use_ntp = 1;
-		start_ntp();
-	} else {
-		if (config_data.bmc_use_ntp == 0)
-			return 0;
-		config_data.bmc_use_ntp = 0;
-		stop_ntp();
+	if (use != config_data.bmc_use_ntp) {
+		config_data.bmc_use_ntp = use;
+		if (use)
+			start_ntp();
+		else
+			stop_ntp();
 	}
 
+	/* Save it even if it's unchanged, it may not be in flash */
 	rc = config_write(CFG_BMC_USE_NTP, config_data.bmc_use_ntp);
 	if (rc < 0) {
 		LOG_ERR("Configuration could not be saved (err=%d)", rc);
@@ -738,21 +746,19 @@ int config_bmc_wifi_enable_set(bool use)
 {
 	int rc;
 
-	if (use) {
-		if (config_data.bmc_wifi_enable == 1)
-			return 0;
-		config_data.bmc_wifi_enable = 1;
-		rc = wifi_connect(config_bmc_wifi_ssid(), config_bmc_wifi_password());
-		if (rc) {
-			/* Can't do much about it. */
+	if (use != config_data.bmc_wifi_enable) {
+		config_data.bmc_wifi_enable = use;
+		if (use) {
+			rc = wifi_connect(config_bmc_wifi_ssid(), config_bmc_wifi_password());
+			if (rc) {
+				/* Can't do much about it. */
+			}
+		} else {
+			wifi_disconnect();
 		}
-	} else {
-		if (config_data.bmc_wifi_enable == 0)
-			return 0;
-		config_data.bmc_wifi_enable = 0;
-		wifi_disconnect();
 	}
 
+	/* Save it even if it's unchanged, it may not be in flash */
 	rc = config_write(CFG_BMC_WIFI_ENABLE, config_data.bmc_wifi_enable);
 	if (rc < 0) {
 		LOG_ERR("Configuration could not be saved (err=%d)", rc);
@@ -947,16 +953,9 @@ int config_host_auto_poweron_set(bool on)
 {
 	int rc;
 
-	if (on) {
-		if (config_data.host_auto_poweron == 1)
-			return 0;
-		config_data.host_auto_poweron = 1;
-	} else {
-		if (config_data.host_auto_poweron == 0)
-			return 0;
-		config_data.host_auto_poweron = 0;
-	}
+	config_data.host_auto_poweron = on;
 
+	/* Save it even if it's unchanged, it may not be in flash */
 	rc = config_write(CFG_HOST_AUTO_POWERON, config_data.host_auto_poweron);
 	if (rc < 0) {
 		LOG_ERR("Configuration could not be saved (err=%d)", rc);
@@ -998,10 +997,143 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_host_cmds,
 	SHELL_SUBCMD_SET_END
 );
 
+/*
+ * Items in the configuration flash, by the names "config show -f" and
+ * "config clear" use. CFG_VERSION isn't listed, it's managed by
+ * config_init(). Wi-Fi items are listed even without CONFIG_APP_WIFI,
+ * they may still be in flash from another build.
+ */
+enum config_item_type {
+	CFG_TYPE_STR,		/* C string, stored without its NUL */
+	CFG_TYPE_U8,
+	CFG_TYPE_IP4,		/* uint32_t, network byte order */
+	CFG_TYPE_SECRET,	/* never shown */
+	CFG_TYPE_CERT,		/* HTTPS certificate, its fingerprint is shown */
+};
+
+static const struct {
+	const char *name;
+	uint16_t id;
+	enum config_item_type type;
+} config_items[] = {
+	{ "bmc_password",		CFG_BMC_ADMIN_PASSWORD,	CFG_TYPE_SECRET },
+	{ "bmc_hostname",		CFG_BMC_HOSTNAME,	CFG_TYPE_STR },
+	{ "bmc_ipv4_address",		CFG_BMC_DEFAULT_IP4,	CFG_TYPE_IP4 },
+	{ "bmc_ipv4_subnet_mask",	CFG_BMC_DEFAULT_IP4_NM,	CFG_TYPE_IP4 },
+	{ "bmc_ipv4_gateway",		CFG_BMC_DEFAULT_IP4_GW,	CFG_TYPE_IP4 },
+	{ "bmc_dhcpv4",			CFG_BMC_USE_DHCP4,	CFG_TYPE_U8 },
+	{ "bmc_ntp",			CFG_BMC_USE_NTP,	CFG_TYPE_U8 },
+	{ "bmc_ntp_server",		CFG_BMC_NTP_SERVER,	CFG_TYPE_STR },
+	{ "host_auto_poweron",		CFG_HOST_AUTO_POWERON,	CFG_TYPE_U8 },
+	{ "bmc_wifi_enable",		CFG_BMC_WIFI_ENABLE,	CFG_TYPE_U8 },
+	{ "bmc_wifi_ssid",		CFG_BMC_WIFI_SSID,	CFG_TYPE_STR },
+	{ "bmc_wifi_password",		CFG_BMC_WIFI_PASSWORD,	CFG_TYPE_SECRET },
+	{ "https_key",			CFG_HTTPS_KEY,		CFG_TYPE_SECRET },
+	{ "https_cert",			CFG_HTTPS_CERT,		CFG_TYPE_CERT },
+	{ "https_extra_names",		CFG_HTTPS_EXTRA_NAMES,	CFG_TYPE_STR },
+};
+
+/* The longest CFG_TYPE_STR item */
+#define CONFIG_ITEM_STR_MAX	HTTPS_CERT_EXTRA_NAMES_MAX
+BUILD_ASSERT(MAX_HOSTNAME_LEN <= CONFIG_ITEM_STR_MAX);
+BUILD_ASSERT(MAX_NTP_SERVER_LEN <= CONFIG_ITEM_STR_MAX);
+BUILD_ASSERT(MAX_WIFI_SSID_LEN <= CONFIG_ITEM_STR_MAX);
+
+static void config_item_show(const struct shell *sh, const char *name, uint16_t id,
+			     enum config_item_type type)
+{
+	char str[CONFIG_ITEM_STR_MAX + 1];
+	uint32_t ip4;
+	uint8_t u8;
+	ssize_t size, rc;
+
+	size = fs_key_size(id);
+	if (size == -ENOENT) {
+		shell_print(sh, "%s: (not stored)", name);
+		return;
+	} else if (size < 0) {
+		shell_print(sh, "%s: (could not read, err=%zd)", name, size);
+		return;
+	}
+
+	switch (type) {
+	case CFG_TYPE_SECRET:
+		shell_print(sh, "%s: (redacted)", name);
+		return;
+	case CFG_TYPE_CERT:
+		rc = https_cert_stored_fingerprint(str, sizeof(str));
+		if (rc < 0)
+			shell_print(sh, "%s: (%zd bytes)", name, size);
+		else
+			shell_print(sh, "%s: %s, SHA-256 fingerprint %s", name,
+				    rc == HTTPS_CERT_INSTALLED ? "installed" : "self-signed", str);
+		return;
+	case CFG_TYPE_STR:
+		if (size > CONFIG_ITEM_STR_MAX)
+			break;
+		rc = fs_key_read(id, str, CONFIG_ITEM_STR_MAX);
+		if (rc < 0)
+			goto err;
+		str[rc] = '\0';
+		shell_print(sh, "%s: %s", name, str);
+		return;
+	case CFG_TYPE_U8:
+		if (size != sizeof(u8))
+			break;
+		rc = fs_key_read(id, &u8, sizeof(u8));
+		if (rc < 0)
+			goto err;
+		shell_print(sh, "%s: %u", name, u8);
+		return;
+	case CFG_TYPE_IP4:
+		if (size != sizeof(ip4))
+			break;
+		rc = fs_key_read(id, &ip4, sizeof(ip4));
+		if (rc < 0)
+			goto err;
+		shell_print(sh, "%s: %s", name, ip4_atos(ip4));
+		return;
+	}
+
+	shell_print(sh, "%s: (unexpected size, %zd bytes)", name, size);
+	return;
+
+err:
+	shell_print(sh, "%s: (could not read, err=%zd)", name, rc);
+}
+
+static int config_show_flash(const struct shell *sh)
+{
+	/* Like config_clear(), show the flash even if the config failed to load */
+	if (!fs_enabled()) {
+		shell_error(sh, "no persistent config storage");
+		return -ENODEV;
+	}
+
+	shell_print(sh, "--- Configuration flash ---");
+	for (size_t i = 0; i < ARRAY_SIZE(config_items); i++)
+		config_item_show(sh, config_items[i].name, config_items[i].id,
+				 config_items[i].type);
+	shell_print(sh, "---------------------------");
+
+	return 0;
+}
+
+#define CMD_HELP_SHOW							\
+	"Show configuration\n"						\
+	"Usage: config show [-f]\n"					\
+	"  -f  Show the items stored in the configuration flash, by name.\n"	\
+	"      Secrets are redacted."
+
 static int cmd_config_show(const struct shell *sh, size_t argc, char **argv)
 {
-	ARG_UNUSED(argc);
-	ARG_UNUSED(argv);
+	if (argc > 1) {
+		if (strcmp(argv[1], "-f")) {
+			shell_error(sh, "config show: unknown argument %s", argv[1]);
+			return -EINVAL;
+		}
+		return config_show_flash(sh);
+	}
 
 	shell_print(sh, "--- Configuration ---");
 	shell_print(sh, "BMC hostname: %s",	config_data.bmc_hostname);
@@ -1013,6 +1145,102 @@ static int cmd_config_show(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "BMC NTP server: %s",	config_data.bmc_ntp_server);
 	shell_print(sh, "Host auto poweron: %d", config_data.host_auto_poweron);
 	shell_print(sh, "---------------------");
+
+	return 0;
+}
+
+static void config_item_name_get(size_t idx, struct shell_static_entry *entry)
+{
+	entry->syntax = idx < ARRAY_SIZE(config_items) ? config_items[idx].name : NULL;
+	entry->handler = NULL;
+	entry->help = NULL;
+	entry->subcmd = NULL;
+}
+
+SHELL_DYNAMIC_CMD_CREATE(dsub_config_item_name, config_item_name_get);
+
+static const char *config_item_name(uint16_t id)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(config_items); i++) {
+		if (config_items[i].id == id)
+			return config_items[i].name;
+	}
+
+	return "unknown";
+}
+
+static int config_item_lookup(const char *name)
+{
+	char *end;
+	unsigned long id;
+
+	for (size_t i = 0; i < ARRAY_SIZE(config_items); i++) {
+		if (!strcmp(name, config_items[i].name))
+			return config_items[i].id;
+	}
+
+	/* Allow a raw ID, eg. for an item that's no longer used */
+	id = strtoul(name, &end, 0);
+	if (end == name || *end != '\0' || id == 0 || id > UINT16_MAX)
+		return -EINVAL;
+
+	return id;
+}
+
+#define CMD_HELP_CLEAR_ITEM						\
+	"Mark one item deleted in the configuration flash. The data is not\n"	\
+	"erased, it stays in flash until NVS garbage collects its sector,\n"	\
+	"use clear_and_reboot to erase it. The running value is unchanged,\n"	\
+	"the item gets its default at the next boot.\n"			\
+	"\"config show -f\" shows the items in flash.\n"			\
+	"Usage: config clear <item|id>"
+
+static int cmd_config_clear_item(const struct shell *sh, size_t argc, char **argv)
+{
+	ssize_t rc;
+	int id;
+
+	ARG_UNUSED(argc);
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	id = config_item_lookup(argv[1]);
+	if (id < 0) {
+		shell_error(sh, "unknown config item %s", argv[1]);
+		return id;
+	}
+
+	if (id == CFG_VERSION) {
+		shell_error(sh, "the config version can't be cleared");
+		return -EINVAL;
+	}
+
+	/*
+	 * Like config_clear(), test fs_enabled() rather than config_use_fs,
+	 * so items can be cleared from a config that failed to load.
+	 */
+	if (!fs_enabled()) {
+		shell_error(sh, "no persistent config storage");
+		return -ENODEV;
+	}
+
+	/*
+	 * A zero length NVS write appends a record marking the item
+	 * deleted. The old data isn't erased, it stays in flash until NVS
+	 * garbage collects its sector.
+	 */
+	rc = fs_key_write(id, NULL, 0);
+	if (rc < 0) {
+		shell_error(sh, "could not clear config item %s (err=%zd)", argv[1], rc);
+		return rc;
+	}
+
+	shell_info(sh, "Config item %s (id %d) marked deleted, reboot to use its default",
+		   config_item_name(id), id);
+	shell_info(sh, "The old data is still in flash, \"config clear_and_reboot\" erases it");
 
 	return 0;
 }
@@ -1041,9 +1269,10 @@ static int cmd_config_clear(const struct shell *sh, size_t argc, char **argv)
 }
 
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_cmds,
-	SHELL_CMD(show,	NULL, "Show configuration.", &cmd_config_show),
+	SHELL_CMD_ARG(show, NULL, CMD_HELP_SHOW, cmd_config_show, 1, 1),
 	SHELL_CMD(bmc,	&sub_config_bmc_cmds, "BMC configuration commands.", NULL),
 	SHELL_CMD(host,	&sub_config_host_cmds, "Host configuration commands.", NULL),
+	SHELL_CMD_ARG(clear, &dsub_config_item_name, CMD_HELP_CLEAR_ITEM, cmd_config_clear_item, 2, 0),
 	SHELL_CMD(clear_and_reboot, NULL, "Clear configuration and reboot system.", &cmd_config_clear),
 	SHELL_SUBCMD_SET_END
 );

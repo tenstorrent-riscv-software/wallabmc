@@ -51,6 +51,11 @@ enum config_blob {
  * storage.
  */
 ssize_t config_blob_read(enum config_blob blob, void *buf, size_t size);
+/*
+ * Read what's stored in flash, even if the configuration failed to load at
+ * boot and config_blob_read() returns -ENODEV, eg. to show it.
+ */
+ssize_t config_blob_read_stored(enum config_blob blob, void *buf, size_t size);
 int config_blob_write(enum config_blob blob, const void *buf, size_t size);
 int config_blob_delete(enum config_blob blob);
 #endif

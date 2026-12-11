@@ -115,6 +115,14 @@ struct https_cert_details {
  */
 int https_cert_get(struct https_cert_details *details, char *pem, size_t size);
 
+/*
+ * The SHA-256 fingerprint (AA:BB:..., of the leaf if there's a chain) of
+ * the certificate stored in config, which isn't necessarily the current
+ * one. size must be at least 96. Returns the stored enum
+ * https_cert_source, or a negative error.
+ */
+int https_cert_stored_fingerprint(char *fingerprint, size_t size);
+
 struct https_cert_csr_params {
 	const char *cn;			/* Required */
 	const char *o;
@@ -174,6 +182,11 @@ static inline int https_cert_register(int sec_tag)
 
 static inline void https_cert_names_changed(void)
 {
+}
+
+static inline int https_cert_stored_fingerprint(char *fingerprint, size_t size)
+{
+	return -ENOTSUP;
 }
 #endif
 
