@@ -92,7 +92,7 @@ const NET_CFG = [
 	['cfg-ntp', d => String(Boolean(d.netProto?.NTP?.ProtocolEnabled)), (p, v) => { p.ntp.ProtocolEnabled = v === 'true'; }],
 	['cfg-ntp-server', d => d.netProto?.NTP?.NTPServers?.[0] || '', (p, v) => { p.ntp.NTPServers = [v]; }], // the BMC takes NTPServers[0]; "" clears it
 ];
-const SECTIONS = ['general', 'network', 'https', 'firmware', 'host-control', 'sensors', 'password', 'terminal'];
+const SECTIONS = ['general', 'network', 'https', 'firmware', 'system', 'sensors', 'password', 'terminal'];
 
 function buildReadGrid(containerId, defs) {
 	$(containerId).innerHTML = defs.map(([id, label]) =>
@@ -524,6 +524,8 @@ async function refreshSection(sec) {
 		refreshConfig();
 	} else if (sec === 'https') {
 		await refreshCert();
+	} else if (sec === 'system') {
+		await refreshMuxes();
 	}
 }
 $('sidebar').onclick = (e) => {
@@ -721,6 +723,8 @@ async function refreshSystem(isPoll = false) {
 
 	if (eth)
 		updateReadGrid(NET_FIELDS, eth.IPv4Addresses?.[0]);
+	if (state.activeSec === 'system')
+		await refreshMuxes(isPoll).catch(() => {});
 	schedule('sys', refreshSystem, 10000);
 }
 
@@ -730,7 +734,7 @@ function refreshConfig() {
 	state.netForm = NET_CFG.map(([id]) => $(id).value);
 }
 
-// --- Host Control (Power Actions & Restore Policy) ---
+// --- System (Power Actions & Restore Policy) ---
 bindAction('power-actions', 'click', async (e) => {
 	const resetType = e.target.closest('button')?.dataset.pwr;
 	if (!resetType)
@@ -769,6 +773,76 @@ bindAction('save-policy-btn', 'click', async () => {
 	}
 	toast('Power restore policy updated.', 'ok');
 });
+
+// --- Board Muxes ---
+// The board's muxes, the manager's Oem.WallaBMC.Muxes collection: a row
+// each, with its routes in a selector, the chosen one selected and the
+// board's default marked. A choice is PATCHed at once and the BMC keeps
+// it. A mux a subsystem holds, for a JTAG session say, shows the holder
+// and is not moved. Read when the section is opened and on the system
+// poll while it shows, as a hold comes and goes with its session and
+// another client may route a mux, though not while a selector is being
+// used, and again after a change, when the selector that made it keeps
+// its focus, for the keyboard. Hidden on a BMC with no muxes.
+async function refreshMuxes(isPoll = false) {
+	const link = state.data.bmc?.Oem?.WallaBMC?.Muxes?.['@odata.id'];
+	const list = link ? await api(link, 'GET', null, isPoll) : null;
+	const rows = [];
+	for (const m of list?.Members || []) {
+		const mux = await api(m['@odata.id'], 'GET', null, isPoll).catch(() => null);
+		if (typeof mux?.Id === 'string' && Array.isArray(mux.Routes))
+			rows.push(muxRow(mux, m['@odata.id']));
+	}
+	const focused = $('mux-rows').contains(document.activeElement) ? document.activeElement : null;
+	if (focused && isPoll)
+		return;
+	show('muxes', rows.length > 0);
+	$('mux-rows').replaceChildren(...rows);
+	if (focused) {
+		const label = focused.getAttribute('aria-label');
+		for (const sel of $('mux-rows').querySelectorAll('select'))
+			if (sel.getAttribute('aria-label') === label)
+				sel.focus();
+	}
+}
+
+function muxRow(mux, res) {
+	const sel = document.createElement('select');
+	for (const r of mux.Routes)
+		sel.add(new Option(r === mux.DefaultRoute ? `${r} (board default)` : r, r));
+	if (!mux.Routes.includes(mux.Route))
+		sel.add(new Option('', ''), 0);
+	sel.value = mux.Route ?? '';
+	const held = typeof mux.Owner === 'string';
+	sel.disabled = held;
+	sel.title = held ? `Held by ${mux.Owner} for now` : 'Routes the mux now; the BMC keeps the route across reboots';
+	sel.setAttribute('aria-label', `${mux.Id} route`);  // the name is in another cell
+	sel.onchange = () => routeMux(mux.Id, res, sel.value);
+	// Where the lines are, when that is not the chosen route
+	const note = document.createElement('small');
+	if (held)
+		note.textContent = `on ${mux.ActiveRoute} for ${mux.Owner}`;
+	else if (mux.ActiveRoute && mux.ActiveRoute !== mux.Route)
+		note.textContent = `lines on ${mux.ActiveRoute}`;
+	const tr = document.createElement('tr');
+	for (const cell of [mux.Id, sel, note]) {
+		const td = document.createElement('td');
+		td.append(cell);
+		tr.append(td);
+	}
+	return tr;
+}
+
+async function routeMux(id, res, route) {
+	try {
+		await api(res, 'PATCH', { Route: route });
+		toast(`${id}: ${route}`, 'ok');
+	} catch (err) {
+		// A 409 names the holder: the mux was taken since the table was read
+		toast(err.message, 'danger');
+	}
+	await refreshMuxes();
+}
 
 // --- BMC Reboot & Time Sync ---
 // The BMC reboots without answering, and the request may not fail for
