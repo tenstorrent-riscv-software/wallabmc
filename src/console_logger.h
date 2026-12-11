@@ -19,7 +19,8 @@
 struct console {
 	const char *name;
 	const struct device *uart;
-	uint32_t baud;
+	uint32_t baud;			/* the rate it runs at: saved, or the devicetree's */
+	uint32_t default_baud;		/* the devicetree's */
 	struct gpio_dt_spec mux;	/* .port NULL without mux-select */
 	bool ready;
 	uint64_t received;
@@ -48,7 +49,21 @@ struct console {
 
 extern struct console consoles[NCONSOLE];
 
+/* The saved baud rates, "<console>=<baud>\n" lines, at most this long */
+#define CONSOLE_BAUDS_SAVED_MAX	(NCONSOLE * 32)
+
 int console_logger_init(void);
+/* The console with the label, or NULL */
+struct console *console_find(const char *name);
+/*
+ * Set the UART's baud rate and keep it across reboots: -EINVAL for a rate
+ * the UART does not take, -ENOTSUP when its driver cannot change rate,
+ * -ENODEV before the console has started. When the rate cannot be saved
+ * the UART is put back at its old rate and the save's error is returned;
+ * a BMC without persistent storage (-ENODEV from the save) keeps the
+ * rate until it reboots.
+ */
+int console_baud_set(struct console *c, uint32_t baud);
 ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos);
 int console_seek_end(struct console *c, uint64_t *ppos);
 ssize_t console_write(struct console *c, const uint8_t *buf, size_t size);

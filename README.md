@@ -235,6 +235,10 @@ Boards with one console have "Host", on port 22 and
 /console/rcpu. See
 [the bindings](dts/bindings/).
 
+A console's UART runs at its node's ``current-speed`` until a rate is set
+for it, ``config bmc console RCPU 115200`` in the BMC shell. The BMC keeps
+the rate across reboots, and ``config show`` lists the consoles' rates.
+
 ### Console history
 
 Add ``?history=1`` to the websocket URL to first get the console output the BMC

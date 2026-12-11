@@ -12,8 +12,11 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 #include <zephyr/drivers/uart.h>
 #include <zephyr/drivers/gpio.h>
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "config.h"
 #include "console_logger.h"
 
 #define CONSOLE_MUX(node)							\
@@ -25,12 +28,158 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 	.name = DT_PROP(node, label),						\
 	.uart = DEVICE_DT_GET(DT_PHANDLE(node, uart)),				\
 	.baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200),	\
+	.default_baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200), \
 	.mux = CONSOLE_MUX(node),						\
 },
 
 struct console consoles[NCONSOLE] = {
 	DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, CONSOLE_DEFINE)
 };
+
+struct console *console_find(const char *name)
+{
+	for (int i = 0; i < NCONSOLE; i++) {
+		if (!strcmp(consoles[i].name, name))
+			return &consoles[i];
+	}
+
+	return NULL;
+}
+
+/* What a UART can be asked for; the driver refuses what it cannot make */
+static bool console_baud_ok(unsigned long baud)
+{
+	return baud >= 1200 && baud <= 15000000;
+}
+
+/*
+ * The rates set, kept as "<console>=<baud>\n" lines for the consoles off
+ * their devicetree rate, so a console left alone follows a change of it.
+ */
+static int config_consoles_save(void)
+{
+	char buf[CONSOLE_BAUDS_SAVED_MAX];
+	size_t len = 0;
+
+	for (int i = 0; i < NCONSOLE; i++) {
+		const struct console *c = &consoles[i];
+		int n;
+
+		if (c->baud == c->default_baud)
+			continue;
+		n = snprintf(buf + len, sizeof(buf) - len, "%s=%u\n", c->name,
+			     (unsigned int)c->baud);
+		if (n < 0 || len + n >= sizeof(buf))
+			return -ENOSPC;
+		len += n;
+	}
+	if (len == 0)
+		return config_blob_delete(CONFIG_BLOB_BMC_UART_BAUDS);
+
+	return config_blob_write(CONFIG_BLOB_BMC_UART_BAUDS, buf, len);
+}
+
+/* The saved rates into the consoles' baud, before their UARTs are configured */
+static void config_consoles_load(void)
+{
+	char buf[CONSOLE_BAUDS_SAVED_MAX + 1];
+	char *line, *next;
+	ssize_t len;
+
+	len = config_blob_read(CONFIG_BLOB_BMC_UART_BAUDS, buf, CONSOLE_BAUDS_SAVED_MAX);
+	if (len < 0) {
+		if (len != -ENOENT && len != -ENODEV)
+			LOG_WRN("Saved baud rates not read: %zd", len);
+		return;
+	}
+	buf[len] = '\0';
+
+	for (line = buf; line && *line; line = next) {
+		struct console *c;
+		char *rate, *end;
+		unsigned long baud;
+
+		next = strchr(line, '\n');
+		if (next)
+			*next++ = '\0';
+		rate = strchr(line, '=');
+		if (!rate)
+			continue;
+		*rate++ = '\0';
+		c = console_find(line);
+		baud = strtoul(rate, &end, 10);
+		if (!c || *end || !console_baud_ok(baud)) {
+			LOG_WRN("Saved baud rate %s for console %s ignored", rate, line);
+			continue;
+		}
+		c->baud = baud;
+	}
+}
+
+/*
+ * Set UART baud. This is unsynchronised vs RX and TX, by design. If a
+ * sync is required it would have to serialise with RX/TX stream at a
+ * different level.
+ */
+static int uart_baud_set(const struct device *uart, uint32_t baud)
+{
+	struct uart_config cfg;
+	int rc;
+
+	rc = uart_config_get(uart, &cfg);
+	if (rc)
+		return rc;
+
+	cfg.baudrate = baud;
+	return uart_configure(uart, &cfg);
+}
+
+int console_baud_set(struct console *c, uint32_t baud)
+{
+	static K_MUTEX_DEFINE(lock);
+	uint32_t was;
+	int rc, saved;
+
+	if (!console_baud_ok(baud))
+		return -EINVAL;
+	if (!c->ready)
+		return -ENODEV;
+
+	k_mutex_lock(&lock, K_FOREVER);
+	was = c->baud;
+	rc = uart_baud_set(c->uart, baud);
+	if (rc == -ENOSYS) {
+		LOG_ERR("%s console: the UART's driver cannot change its rate", c->name);
+		rc = -ENOTSUP;
+	} else if (rc) {
+		/* -ENOTSUP among them: the STM32 driver's answer to a rate it cannot make */
+		LOG_ERR("%s console: %u baud refused: %d", c->name, (unsigned int)baud, rc);
+		rc = -EINVAL;
+	} else {
+		c->baud = baud;
+		saved = config_consoles_save();
+		if (saved && saved != -ENODEV) {
+			/*
+			 * Not kept, so not set: back to the rate that is kept.
+			 * A driver that refuses keeps the rate it had, the new
+			 * one, so the console's follows the put back.
+			 */
+			LOG_ERR("%s console: %u baud not saved: %d", c->name,
+				(unsigned int)baud, saved);
+			if (uart_baud_set(c->uart, was))
+				LOG_ERR("%s console: not put back at %u baud", c->name,
+					(unsigned int)was);
+			else
+				c->baud = was;
+			rc = saved;
+		} else if (baud != was) {
+			LOG_INF("%s console: %u baud", c->name, (unsigned int)baud);
+		}
+	}
+	k_mutex_unlock(&lock);
+
+	return rc;
+}
 
 static uint8_t log_buffers[NCONSOLE][CONFIG_APP_CONSOLE_LOG_SIZE];
 
@@ -201,9 +350,11 @@ int console_logger_init(void)
 {
 	int i;
 
+	config_consoles_load();
+
 	for (i = 0; i < NCONSOLE; i++) {
 		struct console *c = &consoles[i];
-		const struct uart_config cfg = {
+		struct uart_config cfg = {
 			.baudrate = c->baud,
 			.parity = UART_CFG_PARITY_NONE,
 			.stop_bits = UART_CFG_STOP_BITS_1,
@@ -250,9 +401,27 @@ int console_logger_init(void)
 
 		/* A driver without runtime configuration already runs at the devicetree's speed */
 		ret = uart_configure(c->uart, &cfg);
+		if (ret < 0 && ret != -ENOSYS && c->baud != c->default_baud) {
+			/*
+			 * A saved rate the driver took when it was set, and refuses
+			 * now, -ENOTSUP from the STM32 driver for a rate it cannot
+			 * make: the devicetree's instead, so that the console
+			 * starts and the shell or Redfish can set a rate again.
+			 */
+			LOG_WRN("%s console: saved %u baud refused: %d, the devicetree's %u instead",
+				c->name, c->baud, ret, c->default_baud);
+			c->baud = c->default_baud;
+			cfg.baudrate = c->baud;
+			ret = uart_configure(c->uart, &cfg);
+		}
 		if (ret < 0 && ret != -ENOSYS && ret != -ENOTSUP) {
 			LOG_ERR("%s console: UART configure failed: %d", c->name, ret);
 			continue;
+		}
+		if (ret < 0 && c->baud != c->default_baud) {
+			LOG_WRN("%s console: the UART's driver cannot change its rate, saved %u baud ignored",
+				c->name, c->baud);
+			c->baud = c->default_baud;
 		}
 
 		ret = uart_irq_callback_user_data_set(c->uart, uart_isr_cb, c);
@@ -265,7 +434,11 @@ int console_logger_init(void)
 
 		c->ready = true;
 
-		LOG_INF("%s console on %s at %u baud", c->name, c->uart->name, c->baud);
+		if (c->baud != c->default_baud)
+			LOG_INF("%s console on %s at %u baud, saved; the devicetree's is %u",
+				c->name, c->uart->name, c->baud, c->default_baud);
+		else
+			LOG_INF("%s console on %s at %u baud", c->name, c->uart->name, c->baud);
 	}
 
 	return 0;
