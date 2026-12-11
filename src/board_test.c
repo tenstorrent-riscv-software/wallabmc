@@ -9,12 +9,14 @@
  * the host that nothing on the board answers while the socket is empty,
  * or two consoles wired to each other, each taking the link as a client
  * would, the chain and its mux or the console's mux, and giving it
- * back. Not for a production image.
+ * back; and a read of a SPI NOR at a clock rate of the caller's
+ * choosing. Not for a production image.
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/spi.h>
 #include <zephyr/drivers/uart.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -281,3 +283,123 @@ SHELL_SUBCMD_ADD((console), loop, NULL,
 		 cmd_console_loop, 3, 3);
 
 #endif /* CONFIG_APP_CONSOLE_LOGGER */
+
+#if DT_HAS_COMPAT_STATUS_OKAY(jedec_spi_nor) && defined(CONFIG_SPI_NOR) && defined(CONFIG_DEVICE_DT_METADATA)
+
+/*
+ * nor read <device> <hz> <offset> <bytes> [passes]: read a jedec,spi-nor
+ * chip, given by its node label, with the fast-read command at the clock
+ * rate asked for, as many times as passes says, and print a CRC-32 of
+ * what came back, to compare with a read at a rate the bus is known to
+ * hold; a pass that differs from the first is said. The chip's driver reads at
+ * its devicetree rate alone; this is the bus at the rates it never
+ * tries. Fast read, 0Bh with a dummy byte, is the command the chips
+ * rate for their fastest clock, where plain read, 03h, is often good
+ * to 50 MHz alone.
+ */
+#define NOR_READ_MAX 4096
+
+struct nor {
+	const struct device *dev;	/* the flash device, which the shell names */
+	struct spi_dt_spec spi;		/* its bus, chip select and the driver's rate */
+};
+
+#define NOR_DEFINE(node) {							\
+	.dev = DEVICE_DT_GET(node),						\
+	.spi = SPI_DT_SPEC_GET(node, SPI_WORD_SET(8) | SPI_TRANSFER_MSB),	\
+},
+
+static const struct nor nors[] = {
+	DT_FOREACH_STATUS_OKAY(jedec_spi_nor, NOR_DEFINE)
+};
+
+/* CRC-32 as zlib and Python's binascii have it: reflected, 0xEDB88320 */
+static uint32_t crc32(const uint8_t *buf, size_t len)
+{
+	uint32_t crc = 0xffffffff;
+
+	for (size_t i = 0; i < len; i++) {
+		crc ^= buf[i];
+		for (int b = 0; b < 8; b++)
+			crc = (crc >> 1) ^ (0xedb88320 & -(crc & 1));
+	}
+
+	return ~crc;
+}
+
+static int cmd_nor_read(const struct shell *sh, size_t argc, char **argv)
+{
+	static uint8_t buf[NOR_READ_MAX];
+	const struct device *dev = device_get_by_dt_nodelabel(argv[1]);
+	unsigned long hz = strtoul(argv[2], NULL, 10);
+	unsigned long off = strtoul(argv[3], NULL, 0);
+	unsigned long len = strtoul(argv[4], NULL, 0);
+	unsigned long passes = argc > 5 ? strtoul(argv[5], NULL, 10) : 1;
+	uint32_t crc = 0;
+	const struct nor *nor = NULL;
+	uint8_t cmd[5] = { 0x0b, off >> 16, off >> 8, off, 0 };
+	const struct spi_buf tx[] = { { .buf = cmd, .len = sizeof(cmd) } };
+	const struct spi_buf rx[] = { { .buf = NULL, .len = sizeof(cmd) }, { .buf = buf, .len = len } };
+	const struct spi_buf_set tx_set = { .buffers = tx, .count = ARRAY_SIZE(tx) };
+	const struct spi_buf_set rx_set = { .buffers = rx, .count = ARRAY_SIZE(rx) };
+	/*
+	 * The STM32 driver takes the configuration it was given last time as
+	 * unchanged, by its address alone: two are used in turn, so that a new
+	 * rate is seen whatever the last call asked for.
+	 */
+	static struct spi_config cfgs[2];
+	static unsigned int turn;
+	struct spi_config *cfg = &cfgs[turn++ % ARRAY_SIZE(cfgs)];
+	int rc;
+
+	for (size_t i = 0; i < ARRAY_SIZE(nors); i++) {
+		if (dev && nors[i].dev == dev)
+			nor = &nors[i];
+	}
+	if (!nor) {
+		shell_error(sh, "No SPI NOR %s", argv[1]);
+		return -ENOENT;
+	}
+	if (hz == 0 || len == 0 || len > sizeof(buf) || off > 0xffffff || passes == 0 || passes > 1000) {
+		shell_error(sh, "1 to %u bytes, below 16 MiB, at a rate in Hz, up to 1000 passes",
+			    (unsigned int)sizeof(buf));
+		return -EINVAL;
+	}
+	if (!spi_is_ready_dt(&nor->spi)) {
+		shell_error(sh, "%s: its bus is not ready", argv[1]);
+		return -ENODEV;
+	}
+
+	*cfg = nor->spi.config;
+	cfg->frequency = hz;
+	for (unsigned long pass = 1; pass <= passes; pass++) {
+		uint32_t now;
+
+		rc = spi_transceive(nor->spi.bus, cfg, &tx_set, &rx_set);
+		if (rc) {
+			shell_error(sh, "%s: read failed at %lu Hz (err=%d)", argv[1], hz, rc);
+			return rc;
+		}
+		now = crc32(buf, len);
+		if (pass == 1) {
+			crc = now;
+		} else if (now != crc) {
+			shell_print(sh, "%s: %lu bytes at 0x%lx at %lu Hz, pass %lu of %lu differs: crc32 %08x, was %08x",
+				    argv[1], len, off, hz, pass, passes, (unsigned int)now, (unsigned int)crc);
+			return -EIO;
+		}
+	}
+	shell_print(sh, "%s: %lu bytes at 0x%lx at %lu Hz, %lu passes: crc32 %08x", argv[1], len, off,
+		    hz, passes, (unsigned int)crc);
+
+	return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(sub_nor_cmds,
+	SHELL_CMD_ARG(read, NULL,
+		      "<device> <hz> <offset> <bytes> [passes]: a fast read at the clock rate, "
+		      "passes over, and the CRC-32 of what came", cmd_nor_read, 5, 1),
+	SHELL_SUBCMD_SET_END);
+SHELL_CMD_REGISTER(nor, &sub_nor_cmds, "SPI NOR tests", NULL);
+
+#endif /* jedec,spi-nor */
