@@ -120,8 +120,8 @@ def dlog(msg):
 SOH, STX, EOT, ACK, NAK, CAN = 1, 2, 4, 6, 0x15, 0x18
 CANCEL = bytes([CAN] * 8 + [8] * 8)  # as lrzsz cancels: the backspaces tidy a terminal
 ASKS = (ord("C"), NAK, ord("G"))  # how a receiver asks for a file: with CRC blocks, checksum ones or streaming
-YMODEM_ASKS = 3  # how many times a receiver asks, over at least YMODEM_ASKING seconds, before it is served
-YMODEM_ASKING = 2
+YMODEM_ASKS = 2  # how many times a receiver asks, over at least YMODEM_ASKING seconds, before it is served
+YMODEM_ASKING = 5
 # The receiver keeps the time: it NAKs a block that didn't come, or didn't check, or asks again,
 # when its own wait runs out, rb after ten seconds and loady after two, and only then is a block
 # sent again. Seconds of nothing at all from the receiver, once a block has gone out of the UART,
