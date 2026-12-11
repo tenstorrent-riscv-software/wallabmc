@@ -28,6 +28,7 @@
 #endif
 #include <time.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -1410,6 +1411,8 @@ struct redfish_serial_oem_wallabmc {
 	const char *odata_type;
 	const char *web_socket_uri;
 	int32_t raw_tcp_port;
+	int32_t baud_rate;		/* any rate, where BitRate has the schema's few */
+	int32_t default_baud_rate;
 };
 static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
@@ -1422,6 +1425,10 @@ static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
 				  "RawTcpPort", raw_tcp_port, JSON_TOK_NUMBER),
 #endif
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
+				  "BaudRate", baud_rate, JSON_TOK_NUMBER),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
+				  "DefaultBaudRate", default_baud_rate, JSON_TOK_NUMBER),
 };
 struct redfish_serial_oem {
 	struct redfish_serial_oem_wallabmc wallabmc;
@@ -1470,19 +1477,17 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
 		.name = label,
 	};
 	size_t descr_len = ARRAY_SIZE(serial_interface_descr);
-	const struct console *c = NULL;
+	const struct console *c = console_find(label);
 	char bit_rate[11];
 	int ret;
 
-	for (int i = 0; i < NCONSOLE; i++) {
-		if (!strcmp(consoles[i].name, label))
-			c = &consoles[i];
-	}
 	if (!c)
 		return HTTP_404_NOT_FOUND;
 
 	serial_interface.interface_enabled = c->ready;
 	serial_interface.oem.wallabmc.odata_type = "#WallaBMC.v1_0_0.SerialInterface";
+	serial_interface.oem.wallabmc.baud_rate = c->baud;
+	serial_interface.oem.wallabmc.default_baud_rate = c->default_baud;
 	if (IS_ENABLED(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL))
 		serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
 	if (IS_ENABLED(CONFIG_CONSOLE_BRIDGE))
@@ -1512,8 +1517,75 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
  * names go through REDFISH_HANDLER, which expands them before
  * REDFISH_HANDLER_SIZED pastes.
  */
+/* PATCH parses with its own descriptor: BitRate is the only settable property */
+struct redfish_serial_patch {
+	const char *bit_rate;
+};
+
+static const struct json_obj_descr serial_patch_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_patch, "BitRate", bit_rate, JSON_TOK_STRING),
+};
+
+/*
+ * PATCH of any member: BitRate, any number of baud as a string, is set on
+ * the UART and kept across reboots; the schema's enumeration stops at
+ * 230400, so Oem.WallaBMC.BaudRate is where to read a rate beyond it.
+ */
+static int serial_interface_patch(struct http_resource_user_data *user_data, const char *label)
+{
+	struct redfish_serial_patch payload;
+	struct console *c = console_find(label);
+	char message[96];
+	unsigned long baud;
+	char *end;
+	int ret;
+
+	if (!c)
+		return HTTP_404_NOT_FOUND;
+
+	memset(&payload, 0, sizeof(payload));
+	ret = json_obj_parse(user_data->data_buffer, user_data->data_len,
+			     serial_patch_descr, ARRAY_SIZE(serial_patch_descr), &payload);
+	if (ret < 0)
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST, "Base.1.8.MalformedJSON",
+				     "The request body is not valid JSON");
+	if (!payload.bit_rate)
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST, "Base.1.8.PropertyMissing",
+				     "BitRate is the property to PATCH");
+	baud = strtoul(payload.bit_rate, &end, 10);
+	if (*end || baud == 0 || baud > INT32_MAX) {
+		snprintf(message, sizeof(message), "BitRate \"%.20s\" is not a number of baud",
+			 payload.bit_rate);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyValueTypeError", message);
+	}
+
+	ret = console_baud_set(c, baud);
+	if (ret == -EINVAL) {
+		snprintf(message, sizeof(message), "The %s console's UART does not take %lu baud",
+			 label, baud);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyValueNotInList", message);
+	}
+	if (ret == -ENOTSUP) {
+		snprintf(message, sizeof(message), "The %s console's UART cannot change its rate",
+			 label);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyNotWritable", message);
+	}
+	if (ret) {
+		snprintf(message, sizeof(message), "The %s console: %lu baud failed (err=%d)", label,
+			 baud, ret);
+		return redfish_error(user_data, HTTP_500_INTERNAL_SERVER_ERROR,
+				     "Base.1.8.GeneralError", message);
+	}
+
+	return 0;
+}
+
 #define SERIAL_INTERFACE(node)		UTIL_CAT(serial_interface_, DT_DEP_ORD(node))
 #define SERIAL_INTERFACE_GET(node)	UTIL_CAT(serial_interface_get_, DT_DEP_ORD(node))
+#define SERIAL_INTERFACE_PATCH(node)	UTIL_CAT(serial_interface_patch_, DT_DEP_ORD(node))
 
 #define SERIAL_INTERFACE_DEFINE(node)						\
 static int SERIAL_INTERFACE_GET(node)(struct http_resource_user_data *user_data) \
@@ -1521,9 +1593,13 @@ static int SERIAL_INTERFACE_GET(node)(struct http_resource_user_data *user_data)
 	return serial_interface_get(user_data, DT_PROP(node, label),		\
 				    SERIAL_INTERFACE_URL(node));		\
 }										\
+static int SERIAL_INTERFACE_PATCH(node)(struct http_resource_user_data *user_data) \
+{										\
+	return serial_interface_patch(user_data, DT_PROP(node, label));		\
+}										\
 REDFISH_HANDLER(SERIAL_INTERFACE(node), SERIAL_INTERFACE_URL(node),		\
 		true, /* require auth */					\
-		SERIAL_INTERFACE_GET(node), NULL, NULL)
+		SERIAL_INTERFACE_GET(node), SERIAL_INTERFACE_PATCH(node), NULL)
 
 DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, SERIAL_INTERFACE_DEFINE)
 #endif /* CONFIG_APP_CONSOLE_LOGGER */
