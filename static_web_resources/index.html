@@ -146,6 +146,12 @@
 		small { color: var(--muted); font-size: 0.8rem; }
 		.err { color: var(--err); font-size: 0.85rem; font-weight: 500; }
 
+		table { border-collapse: collapse; width: 100%; }
+		th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--border); }
+		th { font-weight: 600; color: var(--muted); font-size: 0.75rem; text-transform: uppercase; }
+		td select { width: auto; min-width: 160px; }
+		td small { white-space: nowrap; }
+
 		/* Controls */
 		input, select, button, textarea {
 			font: inherit; font-size: 0.9rem; border-radius: var(--radius);
@@ -285,7 +291,7 @@
 					<button type="button" class="nav-item" data-sec="network">Network</button>
 					<button type="button" class="nav-item hidden" id="nav-https" data-sec="https">HTTPS Certificate</button>
 					<button type="button" class="nav-item hidden" id="nav-firmware" data-sec="firmware">Firmware Update</button>
-					<button type="button" class="nav-item" data-sec="host-control">Host Control</button>
+					<button type="button" class="nav-item" data-sec="system">System</button>
 					<button type="button" class="nav-item hidden" id="nav-sensors" data-sec="sensors">Sensors</button>
 					<button type="button" class="nav-item" data-sec="password">Change Password</button>
 					<button type="button" class="nav-item" id="nav-bmc-console" data-sec="bmc-console">BMC Console</button>
@@ -395,9 +401,9 @@
 						</div>
 					</section>
 
-					<!-- Host Control (Power Actions + Power Policy) -->
-					<section id="sec-host-control" class="card hidden">
-						<h2>Host Control</h2>
+					<!-- System (Power Actions, Power Policy, Board Muxes) -->
+					<section id="sec-system" class="card hidden">
+						<h2>System</h2>
 						<h3>Power Control</h3>
 						<p><span class="label">Current State:</span> <span id="power-badge" class="badge">Unknown</span></p>
 						<div class="actions" id="power-actions">
@@ -418,6 +424,14 @@
 							<div class="field">
 								<button type="button" id="save-policy-btn">Apply Policy</button>
 							</div>
+						</div>
+
+						<div id="muxes" class="hidden">
+							<h3>Board Muxes</h3>
+							<table>
+								<thead><tr><th>Mux</th><th>Route</th><th></th></tr></thead>
+								<tbody id="mux-rows"></tbody>
+							</table>
 						</div>
 					</section>
 

@@ -341,7 +341,8 @@ is put back on its route first. On the BMC shell,
 routes it. Redfish lists them under
 ``/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes``, linked from the
 manager's ``Oem.WallaBMC.Muxes``, each with its ``Routes``, ``Route``
-and ``DefaultRoute``, and a PATCH of ``Route`` moves it:
+and ``DefaultRoute``, and a PATCH of ``Route`` moves it; the web UI's
+System page has the same as a table, a selector a mux:
 
 ```
 curl -k -u admin:admin -X PATCH -H 'Content-Type: application/json' \
