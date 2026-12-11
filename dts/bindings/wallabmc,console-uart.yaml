@@ -37,8 +37,10 @@ properties:
     type: phandle
     required: true
     description: |
-      The UART node. Its current-speed is the baud rate (115200 if it
-      has none); the format is 8N1 without flow control.
+      The UART node. Its current-speed is the baud rate the console
+      starts at (115200 if it has none), until a rate is set for the
+      console by the console baud shell command, which the BMC keeps
+      across reboots; the format is 8N1 without flow control.
 
   mux-select:
     type: phandle

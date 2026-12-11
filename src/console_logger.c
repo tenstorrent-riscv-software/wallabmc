@@ -11,9 +11,12 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 #include <zephyr/zvfs/eventfd.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/shell/shell.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "config.h"
 #include "console_logger.h"
 
 #define CONSOLE_MUX(node)							\
@@ -25,12 +28,166 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 	.name = DT_PROP(node, label),						\
 	.uart = DEVICE_DT_GET(DT_PHANDLE(node, uart)),				\
 	.baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200),	\
+	.default_baud = DT_PROP_OR(DT_PHANDLE(node, uart), current_speed, 115200), \
 	.mux = CONSOLE_MUX(node),						\
 },
 
 struct console consoles[NCONSOLE] = {
 	DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, CONSOLE_DEFINE)
 };
+
+struct console *console_find(const char *name)
+{
+	for (int i = 0; i < NCONSOLE; i++) {
+		if (!strcmp(consoles[i].name, name))
+			return &consoles[i];
+	}
+
+	return NULL;
+}
+
+/* What a UART can be asked for; the driver refuses what it cannot make */
+static bool console_baud_ok(unsigned long baud)
+{
+	return baud >= 1200 && baud <= 15000000;
+}
+
+/*
+ * The rates set, kept as "<console>=<baud>\n" lines for the consoles off
+ * their devicetree rate, so a console left alone follows a change of it.
+ */
+#define BAUDS_SAVED_MAX (NCONSOLE * 32)
+
+/* Over a change of rate and its saving: two at once must not save a stale snapshot */
+static K_MUTEX_DEFINE(bauds_lock);
+
+static int consoles_save(void)
+{
+	char buf[BAUDS_SAVED_MAX];
+	size_t len = 0;
+
+	for (int i = 0; i < NCONSOLE; i++) {
+		const struct console *c = &consoles[i];
+		int n;
+
+		if (c->baud == c->default_baud)
+			continue;
+		n = snprintf(buf + len, sizeof(buf) - len, "%s=%u\n", c->name,
+			     (unsigned int)c->baud);
+		if (n < 0 || len + n >= sizeof(buf))
+			return -ENOSPC;
+		len += n;
+	}
+	if (len == 0)
+		return config_blob_delete(CONFIG_BLOB_CONSOLE_BAUDS);
+
+	return config_blob_write(CONFIG_BLOB_CONSOLE_BAUDS, buf, len);
+}
+
+/* The saved rates into the consoles' baud, before their UARTs are configured */
+static void consoles_load(void)
+{
+	char buf[BAUDS_SAVED_MAX + 1];
+	char *line, *next;
+	ssize_t len;
+
+	len = config_blob_read(CONFIG_BLOB_CONSOLE_BAUDS, buf, BAUDS_SAVED_MAX);
+	if (len < 0) {
+		if (len != -ENOENT && len != -ENODEV)
+			LOG_WRN("Saved baud rates not read: %zd", len);
+		return;
+	}
+	buf[len] = '\0';
+
+	for (line = buf; line && *line; line = next) {
+		struct console *c;
+		char *rate, *end;
+		unsigned long baud;
+
+		next = strchr(line, '\n');
+		if (next)
+			*next++ = '\0';
+		rate = strchr(line, '=');
+		if (!rate)
+			continue;
+		*rate++ = '\0';
+		c = console_find(line);
+		baud = strtoul(rate, &end, 10);
+		if (!c || *end || !console_baud_ok(baud)) {
+			LOG_WRN("Saved baud rate %s for console %s ignored", rate, line);
+			continue;
+		}
+		c->baud = baud;
+	}
+}
+
+/*
+ * Put the UART at a rate, under tx_mutex, and not before the last byte of
+ * a transmission has left it: console_write() returns once the ISR has
+ * filled the FIFO, and a driver turns the UART off to reconfigure it,
+ * which would clip the byte still in the shift register. The wait is
+ * the ISR's, where a driver's TX-complete query is defined, and bounded,
+ * for a driver without one: two bytes at the slowest rate, and some. The
+ * console's baud follows the UART's, for console_write()'s timeout; the
+ * rate is not saved.
+ */
+static int console_uart_baud(struct console *c, uint32_t baud)
+{
+	struct uart_config cfg;
+	int rc;
+
+	k_mutex_lock(&c->tx_mutex, K_FOREVER);
+
+	c->tx_drain = true;
+	k_sem_reset(&c->tx_done);
+	uart_irq_tx_enable(c->uart);
+	if (k_sem_take(&c->tx_done, K_MSEC(50)) < 0)
+		uart_irq_tx_disable(c->uart);
+	c->tx_drain = false;
+
+	rc = uart_config_get(c->uart, &cfg);
+	if (rc == 0) {
+		cfg.baudrate = baud;
+		rc = uart_configure(c->uart, &cfg);
+	}
+	if (rc == 0)
+		c->baud = baud;
+	k_mutex_unlock(&c->tx_mutex);
+
+	return rc;
+}
+
+int console_baud_set(struct console *c, uint32_t baud)
+{
+	uint32_t was;
+	int rc, saved;
+
+	if (!console_baud_ok(baud))
+		return -EINVAL;
+	if (!c->ready)
+		return -ENODEV;
+
+	k_mutex_lock(&bauds_lock, K_FOREVER);
+	was = c->baud;
+	rc = console_uart_baud(c, baud);
+	if (rc == -ENOSYS || rc == -ENOTSUP) {
+		LOG_ERR("%s console: the UART's driver cannot change its rate", c->name);
+		rc = -ENOTSUP;
+	} else if (rc) {
+		LOG_ERR("%s console: %u baud refused: %d", c->name, (unsigned int)baud, rc);
+		rc = -EINVAL;
+	} else {
+		if (baud != was)
+			LOG_INF("%s console: %u baud", c->name, (unsigned int)baud);
+		saved = consoles_save();
+		if (saved && saved != -ENODEV)
+			LOG_WRN("%s console: %u baud set but not saved: %d", c->name,
+				(unsigned int)baud, saved);
+	}
+	k_mutex_unlock(&bauds_lock);
+
+	return rc;
+}
 
 static uint8_t log_buffers[NCONSOLE][CONFIG_APP_CONSOLE_LOG_SIZE];
 
@@ -94,6 +251,22 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 					c->tx_pos += nr;
 			}
 			if (c->tx_pos >= c->tx_len) {
+				/*
+				 * A drain is done once the last byte has left,
+				 * not just the FIFO: the interrupt stays on
+				 * until then
+				 */
+				if (c->tx_drain) {
+					int done = uart_irq_tx_complete(dev);
+
+					if (done == 0)
+						return;
+					if (done < 0) {
+						/* No such query: the bounded wait stands in */
+						uart_irq_tx_disable(dev);
+						return;
+					}
+				}
 				uart_irq_tx_disable(dev);
 				k_sem_give(&c->tx_done);
 			}
@@ -201,6 +374,8 @@ int console_logger_init(void)
 {
 	int i;
 
+	consoles_load();
+
 	for (i = 0; i < NCONSOLE; i++) {
 		struct console *c = &consoles[i];
 		const struct uart_config cfg = {
@@ -254,6 +429,11 @@ int console_logger_init(void)
 			LOG_ERR("%s console: UART configure failed: %d", c->name, ret);
 			continue;
 		}
+		if (ret < 0 && c->baud != c->default_baud) {
+			LOG_WRN("%s console: the UART's driver cannot change its rate, saved %u baud ignored",
+				c->name, c->baud);
+			c->baud = c->default_baud;
+		}
 
 		ret = uart_irq_callback_user_data_set(c->uart, uart_isr_cb, c);
 		if (ret < 0) {
@@ -265,8 +445,77 @@ int console_logger_init(void)
 
 		c->ready = true;
 
-		LOG_INF("%s console on %s at %u baud", c->name, c->uart->name, c->baud);
+		if (c->baud != c->default_baud)
+			LOG_INF("%s console on %s at %u baud, saved; the devicetree's is %u",
+				c->name, c->uart->name, c->baud, c->default_baud);
+		else
+			LOG_INF("%s console on %s at %u baud", c->name, c->uart->name, c->baud);
 	}
 
 	return 0;
 }
+
+/* The shell: console lists the consoles, console baud <console> [rate] shows or sets a rate */
+
+static void console_show(const struct shell *sh, const struct console *c)
+{
+	shell_fprintf(sh, SHELL_NORMAL, "%-8s %s, %u baud", c->name, c->uart->name, c->baud);
+	if (c->baud != c->default_baud)
+		shell_fprintf(sh, SHELL_NORMAL, " (the devicetree's is %u)", c->default_baud);
+	if (!c->ready)
+		shell_fprintf(sh, SHELL_NORMAL, ", not started");
+	shell_fprintf(sh, SHELL_NORMAL, "\n");
+}
+
+static int cmd_console(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	for (int i = 0; i < NCONSOLE; i++)
+		console_show(sh, &consoles[i]);
+
+	return 0;
+}
+
+static int cmd_console_baud(const struct shell *sh, size_t argc, char **argv)
+{
+	struct console *c = console_find(argv[1]);
+	unsigned long baud;
+	char *end;
+	int rc;
+
+	if (!c) {
+		shell_error(sh, "No console %s", argv[1]);
+		return -ENOENT;
+	}
+	if (argc == 2) {
+		console_show(sh, c);
+		return 0;
+	}
+	baud = strtoul(argv[2], &end, 10);
+	if (*end || !console_baud_ok(baud)) {
+		shell_error(sh, "A baud rate is 1200 to 15000000");
+		return -EINVAL;
+	}
+	rc = console_baud_set(c, baud);
+	if (rc == -ENOTSUP)
+		shell_error(sh, "%s: the UART's driver cannot change its rate", c->name);
+	else if (rc == -ENODEV)
+		shell_error(sh, "%s: not started", c->name);
+	else if (rc)
+		shell_error(sh, "%s: %lu baud refused", c->name, baud);
+	else
+		shell_print(sh, "%s: %lu baud", c->name, baud);
+
+	return rc;
+}
+
+/* A set other files can add to */
+SHELL_SUBCMD_SET_CREATE(sub_console_cmds, (console));
+SHELL_SUBCMD_ADD((console), baud, NULL,
+		 "<console> [rate]: show, or set and keep, the UART's baud rate",
+		 cmd_console_baud, 2, 1);
+SHELL_CMD_REGISTER(console, &sub_console_cmds,
+		   "Host consoles: console lists them, console baud <console> <rate> sets a rate",
+		   cmd_console);

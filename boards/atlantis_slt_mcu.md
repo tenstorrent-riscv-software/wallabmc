@@ -17,9 +17,10 @@ port and header J70.
 Two consoles come through the board's UART muxes, which the MCU points
 at itself. USART3 carries SoC UART1, the OpenSBI/Linux console: TCP port
 22 and the web UI's Host Console. USART2 carries SoC UART0, the RCPU
-boot ROM and HILT console at 9600 baud (set ``current-speed`` on
-``usart2`` to 115200 once the OTP option is fused): TCP port 23 and the
-RCPU Console. The TCP ports are raw; use ``nc``, not ``telnet``.
+boot ROM and HILT console at 9600 baud (``console baud RCPU 115200`` in
+the BMC shell once the OTP option is fused, kept across reboots): TCP
+port 23 and the RCPU Console. The TCP ports are raw; use ``nc``, not
+``telnet``.
 
 ### SD card slot
 

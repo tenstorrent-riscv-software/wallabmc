@@ -354,8 +354,9 @@ terminal. UART1 is the Ascalon OpenSBI/Linux console (ttyS0, 115200 8N1
 in the Linux ``atlantis-evb.dts``): ``console_host``, TCP port
 22 and ``/console/host``. UART0 is the console and Ymodem image loader
 of the RCPU boot ROM and of HILT, the first-stage boot loader (FSBL),
-at 9600 baud until the OTP "UART full speed" option is fused:
-``console_rcpu``, TCP port 23 and
+at 9600 baud until the OTP "UART full speed" option is fused, after
+which ``console baud RCPU 115200`` in the BMC shell moves the console
+to that rate and keeps it: ``console_rcpu``, TCP port 23 and
 ``/console/rcpu``. The MCU pushes about 7 mA into a closed SW4 section;
 set SW4 OFF when the BMC owns the selects.
 
@@ -943,7 +944,7 @@ Bring-up checklist
    banners on the RCPU console (TCP port 23, ``nc <bmc> 23``, or the web
    terminal) at 9600 baud, then the OpenSBI/Linux banner on the host
    console (TCP port 22). Garbage on the RCPU console means the part is
-   fused for 115200: change ``current-speed`` on ``usart2``.
+   fused for 115200: ``console baud RCPU 115200`` in the BMC shell.
 #. With the host running, read PG0 (TJ_MAX_3V3): it must be low and
    ``power on`` must not have logged ``TJ_MAX_3V3 asserted at reset
    release``; if it did, see Known issues. If the SoC can be made to

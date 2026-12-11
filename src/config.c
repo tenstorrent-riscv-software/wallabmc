@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(wallabmc_config, LOG_LEVEL_INF);
 #include <zephyr/posix/arpa/inet.h> /* inet_ntop */
 
 #include "config.h"
+#include "console_logger.h"
 #include "main.h"
 #include "net.h"
 #include "wifi.h"
@@ -53,6 +54,7 @@ enum config_id {
 	CFG_HTTPS_KEY = 14,			/* blob: private key, SEC1 DER */
 	CFG_HTTPS_CERT = 15,			/* blob: enum https_cert_source byte, then leaf certificate as DER, or leaf and chain as NUL terminated PEM */
 	CFG_HTTPS_EXTRA_NAMES = 16,		/* blob: C string, no NUL */
+	CFG_CONSOLE_BAUDS = 17,			/* blob: C string, no NUL: "<console>=<baud>\n" for each console off its devicetree rate */
 	/*
 	 * Add field IDs in increasing order and do not reuse deprecated
 	 * ones. Do not change meaning but add new and deprecate old.
@@ -162,6 +164,7 @@ static int config_blob_id(enum config_blob blob)
 	case CONFIG_BLOB_HTTPS_KEY:		return CFG_HTTPS_KEY;
 	case CONFIG_BLOB_HTTPS_CERT:		return CFG_HTTPS_CERT;
 	case CONFIG_BLOB_HTTPS_EXTRA_NAMES:	return CFG_HTTPS_EXTRA_NAMES;
+	case CONFIG_BLOB_CONSOLE_BAUDS:		return CFG_CONSOLE_BAUDS;
 	}
 	return -EINVAL;
 }
@@ -1144,6 +1147,11 @@ static int cmd_config_show(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "BMC use NTP: %d",	config_data.bmc_use_ntp);
 	shell_print(sh, "BMC NTP server: %s",	config_data.bmc_ntp_server);
 	shell_print(sh, "Host auto poweron: %d", config_data.host_auto_poweron);
+#ifdef CONFIG_APP_CONSOLE_LOGGER
+	for (int i = 0; i < NCONSOLE; i++)
+		shell_print(sh, "Console %s baud: %u%s", consoles[i].name, consoles[i].baud,
+			    consoles[i].baud == consoles[i].default_baud ? " (devicetree)" : "");
+#endif
 	shell_print(sh, "---------------------");
 
 	return 0;

@@ -19,7 +19,8 @@
 struct console {
 	const char *name;
 	const struct device *uart;
-	uint32_t baud;
+	uint32_t baud;			/* the rate it runs at: saved, or the devicetree's */
+	uint32_t default_baud;		/* the devicetree's */
 	struct gpio_dt_spec mux;	/* .port NULL without mux-select */
 	bool ready;
 	uint64_t received;
@@ -27,13 +28,15 @@ struct console {
 	struct k_spinlock rx_lock;
 
 	/* TX is serialized by tx_mutex; tx_done is given by the IRQ when
-	 * the pending buffer has been fully pushed to the FIFO.
+	 * the pending buffer has been fully pushed to the FIFO, or, under
+	 * a drain, once the UART has sent it all.
 	 */
 	struct k_mutex tx_mutex;
 	struct k_sem tx_done;
 	const uint8_t *tx_buf;
 	size_t tx_len;
 	size_t tx_pos;
+	bool tx_drain;
 
 	uint8_t *buf;
 
@@ -49,6 +52,13 @@ struct console {
 extern struct console consoles[NCONSOLE];
 
 int console_logger_init(void);
+/* The console with the label, or NULL */
+struct console *console_find(const char *name);
+/*
+ * Set the UART's baud rate and keep it across reboots: -EINVAL for a rate
+ * the UART does not take, -ENOTSUP when its driver cannot change rate.
+ */
+int console_baud_set(struct console *c, uint32_t baud);
 ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos);
 int console_seek_end(struct console *c, uint64_t *ppos);
 ssize_t console_write(struct console *c, const uint8_t *buf, size_t size);
