@@ -19,7 +19,8 @@ Up and Down select an endpoint or an action, through all the menus, and
 Enter opens the endpoint's menu, or runs the action after a confirmation.
 An endpoint's menu attaches the terminal to the console, Enter ~ . brings
 it back, logs the console to a file, arms the YMODEM sender with a file,
-or disconnects the endpoint's local client. Input to the host console is
+sets the console's baud rate, which the BMC keeps across reboots, or
+disconnects the endpoint's local client. Input to the host console is
 paced by pings, so that it is never far ahead of the BMC's UART: see
 ws-pipe.py, which connects a console to a pipeline.
 
@@ -91,6 +92,7 @@ HOST_CONSOLE = "/console/host"  # the one console of a BMC that doesn't list the
 LOCAL = "127.0.0.1"
 BMC_SHELL_PORT = 5000
 CONSOLE_PORT = 5001  # the first host console; the next ones follow, in Redfish's order
+BAUDS = (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 3000000)  # offered for a console
 JTAG_PORT = 7777  # the first JTAG chain, likewise: the numbers of the BMC's own TCP ports
 
 # The host menu is the ComputerSystem.Reset types; the BMC menu is the
@@ -1415,6 +1417,8 @@ class Wallabmctl(App):
         self.ymodem = {}  # console name: the file its YMODEM sender is armed with
         self.sent = ""  # the file last armed, offered for the next
         self.logged = ""  # the log file last named, offered for the next
+        self.console_res = {}  # console name: its SerialInterface, where the baud rate is PATCHed
+        self.bauds = {}  # console name: its UART's baud rate, as last read
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -1499,6 +1503,8 @@ class Wallabmctl(App):
                 link = None
             if link and link != "connected":
                 state += f", {link}"
+            if name in self.bauds:
+                state += f", {self.bauds[name]} baud"
         self.states[name] = state
         self.cell(name, "state", state)
 
@@ -1620,6 +1626,9 @@ class Wallabmctl(App):
                     name = f"{console.get('Name') or console.get('Id')} console"
                     endpoints.append((name, path if isinstance(path, str) else None, "console", CONSOLE_PORT + i,
                                       bool(console.get("InterfaceEnabled")), raw if isinstance(raw, int) and raw > 0 else None))
+                    self.console_res[name] = member["@odata.id"]
+                    if isinstance(oem.get("BaudRate"), int):
+                        self.bauds[name] = oem["BaudRate"]
                 i += 1  # the slot goes with the BMC's list, as the BMC's own port numbers do
         status, protocol = await self.bmc.request("GET", NETWORK_PROTOCOL)
         if status != 200 or not isinstance(protocol, dict):
@@ -1766,6 +1775,8 @@ class Wallabmctl(App):
                 options.append(("disarm", f"Disarm the YMODEM sender, {os.path.basename(self.ymodem[name])}"))
             else:
                 options.append(("arm", "Arm the YMODEM sender with a file"))
+            if name in self.console_res:
+                options.append(("baud", f"Set the baud rate, {self.bauds.get(name, 'unknown')} now"))
         if name in self.clients:
             options.append(("disconnect", f"Disconnect the client, {self.clients[name]}"))
         if link.task is None and link.wanted():
@@ -1790,6 +1801,8 @@ class Wallabmctl(App):
             del self.ymodem[name]
             self.set_ymodem(name)
             link.unwant()
+        elif choice == "baud":
+            await self.do_baud(name)
         elif choice == "disconnect" and name in self.writers:
             # Aborted, not closed: a close waits to write out what the client has
             # not read, and a client that has stopped reading would hold the
@@ -1797,6 +1810,28 @@ class Wallabmctl(App):
             self.writers[name].transport.abort()
         elif choice == "reconnect":
             link.want()
+
+    async def do_baud(self, name):
+        """The console's baud rate: one of the usual ones, or the current, PATCHed as the SerialInterface's
+        BitRate; the BMC keeps it across reboots."""
+        current = self.bauds.get(name)
+        options = [(str(r), f"{r}" + (" (now)" if r == current else "")) for r in sorted({*BAUDS, *([current] if current else [])})]
+        choice = await self.push_screen(Choose(f"{name}: baud rate", options), wait_for_dismiss=True)
+        if choice is None:
+            return
+        try:
+            status, answer = await self.bmc.patch(self.console_res[name], {"BitRate": choice})
+        except Exception as e:
+            self.notify(f"{name}: {e}", severity="error")
+            return
+        detail = answer["error"].get("message", "") if isinstance(answer, dict) and "error" in answer else ""
+        if status // 100 != 2:
+            self.notify(f"{name}: {detail or f'HTTP {status}'}", severity="error")
+        else:
+            self.bauds[name] = int(choice)
+            self.notify(f"{name}: {choice} baud")
+            self.set_state(name)
+        self.run_worker(self.poll())
 
     async def do_log(self, name):
         """Log the endpoint's link to a file, which wants the link, so that it is held with nobody attached."""
