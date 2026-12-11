@@ -122,12 +122,23 @@ CANCEL = bytes([CAN] * 8 + [8] * 8)  # as lrzsz cancels: the backspaces tidy a t
 ASKS = (ord("C"), NAK, ord("G"))  # how a receiver asks for a file: with CRC blocks, checksum ones or streaming
 YMODEM_ASKS = 3  # how many times a receiver asks, over at least YMODEM_ASKING seconds, before it is served
 YMODEM_ASKING = 2
-YMODEM_TIMEOUT = 1  # second for the receiver to answer a block, once the block has gone out of the UART, before it is sent again
-YMODEM_RAW_TIMEOUT = 3  # seconds for the same on a raw TCP port, where no pong says the block has gone: 1 KiB takes 1.1 s at 9600 baud
-YMODEM_RETRIES = 10  # times a block is sent with no ACK before giving up; an ACK resets the count, so it is per block
+# The receiver keeps the time: it NAKs a block that didn't come, or didn't check, or asks again,
+# when its own wait runs out, rb after ten seconds and loady after two, and only then is a block
+# sent again. Seconds of nothing at all from the receiver, once a block has gone out of the UART,
+# before it is given up as dead
+YMODEM_TIMEOUT = 30
+# Seconds a NAK, or an asking, is held before the block goes again, for the ACK that follows an
+# asking that crossed the block on its way: a receiver asks on its own clock while it waits, and
+# an asking sent before the block had arrived isn't a request for it again. On a raw TCP port no
+# pong says when the block has gone out of the UART, and the ACK can be a block's time behind
+# the asking: 1 KiB takes 1.1 s at 9600 baud
+YMODEM_SETTLE = 1
+YMODEM_RAW_SETTLE = 3
+YMODEM_RETRIES = 10  # copies of a block the receiver NAKs before giving up; an ACK resets the count, so it is per block
 # seconds for the receiver to ask for the data once it has ACKed the header: U-Boot's loady asks
 # only when its own 2 s wait for a block has run out, and after 2 s more of silence
 YMODEM_ASK_TIMEOUT = 10
+YMODEM_NEXT_TIMEOUT = 3  # seconds for the receiver to ask for the next file once it has ACKed the EOT; rb asks within one
 # A streaming (G) send puts out this much between the pongs that keep it near the UART. The pong
 # comes once the UART has taken what went before it, so this is less than a PONG_TIMEOUT's worth of
 # the slowest UART: at 9600 baud, the RCPU console's rate until the OTP full-speed option is fused,
@@ -227,9 +238,9 @@ class Ymodem:
             self.pending += message.encode("utf-8") if isinstance(message, str) else message
         return self.pending.pop(0)
 
-    async def asked(self, ws, timeout=None):
+    async def asked(self, ws, timeout):
         """The receiver's next asking byte, None when it doesn't come in time."""
-        deadline = time.monotonic() + (timeout or (YMODEM_TIMEOUT if self.paced else YMODEM_RAW_TIMEOUT))
+        deadline = time.monotonic() + timeout
         while (b := await self.answer(ws, deadline)) is not None:
             if b in ASKS:
                 return b
@@ -238,23 +249,29 @@ class Ymodem:
     async def exchange(self, ws, block, wait=True, first=False):
         """Send a block until the receiver ACKs it. None, or why it failed.
 
-        The receiver NAKs a damaged block, or asks again, for it to be
-        sent again. Not for the first block: a receiver asks over and over
-        until it has that, and an asking that crossed the block isn't a
-        request for it again. A block unanswered or NAKed YMODEM_RETRIES
-        times over gives up; an ACK ends it, so a stall is caught in about
-        ten seconds rather than letting a dead link hang the transfer. Each
-        wait is YMODEM_TIMEOUT from when the block has gone out of the UART,
-        which a console's pong tells, or YMODEM_RAW_TIMEOUT on a raw TCP
-        port, where nothing does. The time is per attempt, whatever bytes
-        come in it, so a receiver asking over and over, or line noise,
-        can't hold an attempt open; nor an abort, which any byte lets out.
+        The receiver keeps the time: it NAKs a block that didn't come, or
+        didn't check, or asks again, when its own wait for one runs out,
+        rb after ten seconds and loady after two, each once it has drained
+        what was still coming, so a copy sent for a NAK goes to a receiver
+        listening on a quiet line, and nothing is sent before it is asked
+        for. A NAK, or an asking, is held YMODEM_SETTLE, YMODEM_RAW_SETTLE
+        on a raw TCP port, for the ACK that follows an asking that crossed
+        the block on its way, and more of them in that time get the one
+        copy. YMODEM_RETRIES copies NAKed over gives up, as does nothing at
+        all from the receiver in YMODEM_TIMEOUT, a dead one; a CAN ends
+        it; an abort is seen within half a second. The wait starts once the
+        block has gone out of the UART, which a console's pong tells.
         """
-        for _ in range(YMODEM_RETRIES):
+        hold = YMODEM_SETTLE if self.paced else YMODEM_RAW_SETTLE
+        copies = 0
+        while True:
             if self.aborted:
                 await ws.send(CANCEL)
                 return "aborted"
+            if copies == YMODEM_RETRIES:
+                return f"{YMODEM_RETRIES} copies sent, none taken"
             await ws.send(block)
+            copies += 1
             if not wait:
                 if first and self.paced and not await pong(ws, PONG_TIMEOUT):
                     # A streaming receiver ACKs no header, but asks for the data once
@@ -266,17 +283,25 @@ class Ymodem:
                 # the receiver can't answer before it has: the pong says it has
                 if not await pong(ws, PONG_TIMEOUT):
                     return "no pong from the BMC"
-            deadline = time.monotonic() + (YMODEM_TIMEOUT if self.paced else YMODEM_RAW_TIMEOUT)
-            while (b := await self.answer(ws, deadline)) is not None:
+            deadline = time.monotonic() + YMODEM_TIMEOUT
+            again = None  # when the receiver's NAK, or asking, gets the next copy
+            while True:
+                b = await self.answer(ws, min(again or deadline, time.monotonic() + 0.5))
                 if self.aborted:
-                    break  # the next attempt sends the cancel
+                    break  # the next copy is the cancel
                 if b == ACK:
                     return None
                 if b == CAN:
                     return "the receiver cancelled"
-                if b in (NAK, *ASKS) and not first:
-                    break  # sent again
-        return "no answer from the receiver"
+                if b in ASKS:
+                    if again is None:
+                        again = time.monotonic() + hold
+                elif b is None:
+                    if again is not None and time.monotonic() >= again:
+                        break  # the copy asked for
+                    if time.monotonic() >= deadline:
+                        return f"nothing from the receiver in {YMODEM_TIMEOUT} s"
+                # anything else is the receiver's own report, or noise
 
     async def give_up(self, ws, failed, outcome):
         """The transfer has failed: cancel it for the receiver, which may still be waiting for blocks and
@@ -343,13 +368,13 @@ class Ymodem:
             # EOT, which the receiver may NAK once, then its asking for the next
             # file, which the empty header ends: lrzsz doesn't answer that. On a
             # raw TCP port a streaming send has run ahead of the UART by what the
-            # socket buffers hold, which at 9600 baud can outlast the attempts here
+            # socket buffers hold, which at 9600 baud can outlast the wait here
             # while the transfer still goes through: raw ports and G mode matter
             # too little for now to pace them by the socket's own queue
             failed = await self.exchange(ws, bytes([EOT]))
             if failed:
                 return await self.give_up(ws, failed, f"{name}: {failed} after the last block")
-            if await self.asked(ws) is not None:
+            if await self.asked(ws, YMODEM_NEXT_TIMEOUT) is not None:
                 await ws.send(self.block(0, bytes(128), crc))
             return f"sent {name}, {len(data)} bytes in {time.monotonic() - start:.0f} s"
         finally:
