@@ -795,8 +795,10 @@ config APP_BOARD_TEST
 	depends on SHELL
 	help
 	  jtag loop and console loop, which drive the links to the host
-	  through a jumper at their far end, and nor read, which reads a
-	  SPI NOR at a clock rate of its own, for
+	  through a jumper at their far end; nor id, nor fill and nor
+	  verify, a NOR flash's JEDEC ID and the whole of it erased,
+	  written with a pattern and read back; and nor read, which reads
+	  a SPI NOR at a clock rate of its own, for
 	  scripts/bringup/board-test.py. The board-test snippet sets it;
 	  not for a production image.
 

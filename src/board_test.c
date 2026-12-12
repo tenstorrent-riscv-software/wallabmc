@@ -9,8 +9,9 @@
  * the host that nothing on the board answers while the socket is empty,
  * or two consoles wired to each other, each taking the link as a client
  * would, the chain and its mux or the console's mux, and giving it
- * back; and a read of a SPI NOR at a clock rate of the caller's
- * choosing. Not for a production image.
+ * back; a NOR flash's identity, a read of it at a clock rate of the
+ * caller's choosing, and the whole of it erased, written and read back.
+ * Not for a production image.
  */
 
 #include <zephyr/kernel.h>
@@ -284,7 +285,260 @@ SHELL_SUBCMD_ADD((console), loop, NULL,
 
 #endif /* CONFIG_APP_CONSOLE_LOGGER */
 
+#if defined(CONFIG_FLASH) && defined(CONFIG_FLASH_PAGE_LAYOUT) && defined(CONFIG_DEVICE_DT_METADATA)
+#define NOR_FLASH_API 1
+#include <zephyr/drivers/flash.h>
+
+/*
+ * nor id <device>: the JEDEC ID of a flash chip, given by its node label,
+ * with its size and its sector, the erase unit its driver's page layout
+ * gives. nor fill <device> <offset> <bytes> <seed>: erase that much of
+ * it, a block at a time, then write a pattern made of each word's
+ * address and the seed, and list the sectors an erase or a write failed
+ * in. nor verify <device> <offset> <bytes> <seed>: read it back against
+ * the same pattern and list the sectors that differ, with the first
+ * wrong byte. The two are apart so that a power cycle, or time, can come
+ * between them. A line of progress a MiB keeps the shell's link alive.
+ */
+#define NOR_CHUNK 4096			/* read and written this much at a time */
+#define NOR_ERASE_BLOCK (64 * 1024)	/* erased this much at a time: a block erase, within its driver's wait */
+#define NOR_BAD_MAX 16			/* sectors listed; the rest are counted */
+
+struct nor_bad {
+	unsigned int count;
+	uint32_t at[NOR_BAD_MAX];	/* the first sectors' offsets */
+};
+
+struct nor_geom {
+	uint64_t size;
+	uint32_t sector;
+};
+
+static uint32_t nor_word(uint32_t addr, uint32_t seed)
+{
+	return (addr * 0x9e3779b1u) ^ seed;
+}
+
+static void nor_pattern(uint8_t *buf, uint32_t addr, size_t len, uint32_t seed)
+{
+	for (size_t i = 0; i < len; i += 4) {
+		uint32_t w = nor_word(addr + i, seed);
+
+		buf[i] = w;
+		buf[i + 1] = w >> 8;
+		buf[i + 2] = w >> 16;
+		buf[i + 3] = w >> 24;
+	}
+}
+
+static void nor_bad_sectors(struct nor_bad *bad, uint32_t from, uint32_t len, uint32_t sector)
+{
+	for (uint32_t s = from - from % sector; s < from + len; s += sector) {
+		if (bad->count < NOR_BAD_MAX)
+			bad->at[bad->count] = s;
+		bad->count++;
+	}
+}
+
+static const char *nor_bad_list(const struct nor_bad *bad)
+{
+	static char list[NOR_BAD_MAX * 11 + 24];
+	size_t n = 0;
+
+	for (unsigned int i = 0; i < bad->count && i < NOR_BAD_MAX; i++)
+		n += snprintf(list + n, sizeof(list) - n, "%s0x%x", i ? " " : "", bad->at[i]);
+	if (bad->count > NOR_BAD_MAX)
+		snprintf(list + n, sizeof(list) - n, " and %u more", bad->count - NOR_BAD_MAX);
+
+	return list;
+}
+
+static int nor_geom(const struct shell *sh, const char *name, const struct device **devp,
+		    struct nor_geom *g)
+{
+	const struct device *dev = device_get_by_dt_nodelabel(name);
+	struct flash_pages_info page;
+	int rc;
+
+	if (!dev || !device_is_ready(dev) || !DEVICE_API_IS(flash, dev)) {
+		shell_error(sh, "No flash %s", name);
+		return -ENODEV;
+	}
+	rc = flash_get_size(dev, &g->size);
+	if (rc) {
+		shell_error(sh, "%s: its size is not known (err=%d)", name, rc);
+		return rc;
+	}
+	rc = flash_get_page_info_by_offs(dev, 0, &page);
+	if (rc) {
+		shell_error(sh, "%s: its sectors are not known (err=%d)", name, rc);
+		return rc;
+	}
+	g->sector = page.size;
+	*devp = dev;
+
+	return 0;
+}
+
+static int nor_span(const struct shell *sh, char **argv, const struct device **dev,
+		    struct nor_geom *g, uint32_t *off, uint32_t *len, uint32_t *seed)
+{
+	int rc = nor_geom(sh, argv[1], dev, g);
+
+	if (rc)
+		return rc;
+	*off = strtoul(argv[2], NULL, 0);
+	*len = strtoul(argv[3], NULL, 0);
+	*seed = strtoul(argv[4], NULL, 0);
+	if (*len == 0 || *off % g->sector || *len % g->sector || (uint64_t)*off + *len > g->size) {
+		shell_error(sh, "%s: offset and bytes must be whole sectors of %u within its %lu bytes",
+			    argv[1], g->sector, (unsigned long)g->size);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int cmd_nor_id(const struct shell *sh, size_t argc, char **argv)
+{
+	const struct device *dev;
+	struct nor_geom g;
+	int rc = nor_geom(sh, argv[1], &dev, &g);
+
+	ARG_UNUSED(argc);
+	if (rc)
+		return rc;
+#ifdef CONFIG_FLASH_JESD216_API
+	uint8_t id[3];
+
+	rc = flash_read_jedec_id(dev, id);
+	if (rc) {
+		shell_error(sh, "%s: no JEDEC ID (err=%d)", argv[1], rc);
+		return rc;
+	}
+	shell_print(sh, "%s: JEDEC ID %02x %02x %02x, %lu bytes in sectors of %u", argv[1], id[0], id[1],
+		    id[2], (unsigned long)g.size, g.sector);
+#else
+	shell_print(sh, "%s: JEDEC ID not read in this build, %lu bytes in sectors of %u", argv[1],
+		    (unsigned long)g.size, g.sector);
+#endif
+
+	return 0;
+}
+
+static void nor_progress(const struct shell *sh, const char *name, uint32_t done, uint32_t len,
+			 const char *what, uint32_t *next)
+{
+	if (done < *next && done < len)
+		return;
+	shell_print(sh, "%s: %u of %u KiB %s", name, done / 1024, len / 1024, what);
+	*next += 1024 * 1024;
+}
+
+static int cmd_nor_fill(const struct shell *sh, size_t argc, char **argv)
+{
+	static uint8_t buf[NOR_CHUNK];
+	const struct device *dev;
+	struct nor_geom g;
+	struct nor_bad erased = { 0 }, written = { 0 };
+	uint32_t off, len, seed, next;
+	int64_t t0 = k_uptime_get();
+	int rc = nor_span(sh, argv, &dev, &g, &off, &len, &seed);
+
+	ARG_UNUSED(argc);
+	if (rc)
+		return rc;
+	/* Blocks of the chip's own: the driver takes the largest erase that fits each */
+	next = 0;
+	for (uint32_t a = off; a < off + len;) {
+		uint32_t n = MIN(NOR_ERASE_BLOCK - a % NOR_ERASE_BLOCK, off + len - a);
+
+		rc = flash_erase(dev, a, n);
+		if (rc)
+			nor_bad_sectors(&erased, a, n, g.sector);
+		a += n;
+		nor_progress(sh, argv[1], a - off, len, "erased", &next);
+	}
+	next = 0;
+	for (uint32_t a = off; a < off + len;) {
+		uint32_t n = MIN(NOR_CHUNK, off + len - a);
+
+		nor_pattern(buf, a, n, seed);
+		rc = flash_write(dev, a, buf, n);
+		if (rc)
+			nor_bad_sectors(&written, a, n, g.sector);
+		a += n;
+		nor_progress(sh, argv[1], a - off, len, "written", &next);
+	}
+	shell_print(sh, "%s: %u bytes at 0x%x erased and written with seed 0x%x in %ld ms: %u sectors failed "
+		    "to erase, %u to write", argv[1], len, off, seed, (long)(k_uptime_get() - t0),
+		    erased.count, written.count);
+	if (erased.count)
+		shell_print(sh, "%s: erase failed in sectors %s", argv[1], nor_bad_list(&erased));
+	if (written.count)
+		shell_print(sh, "%s: write failed in sectors %s", argv[1], nor_bad_list(&written));
+
+	return erased.count || written.count ? -EIO : 0;
+}
+
+static int cmd_nor_verify(const struct shell *sh, size_t argc, char **argv)
+{
+	static uint8_t buf[NOR_CHUNK], want[NOR_CHUNK];
+	const struct device *dev;
+	struct nor_geom g;
+	struct nor_bad wrong = { 0 };
+	uint32_t off, len, seed, next = 0, first = 0;
+	uint8_t first_read = 0, first_want = 0;
+	int64_t t0 = k_uptime_get();
+	int rc = nor_span(sh, argv, &dev, &g, &off, &len, &seed);
+
+	ARG_UNUSED(argc);
+	if (rc)
+		return rc;
+	for (uint32_t a = off; a < off + len;) {
+		uint32_t n = MIN(NOR_CHUNK, off + len - a);
+
+		rc = flash_read(dev, a, buf, n);
+		if (rc) {
+			nor_bad_sectors(&wrong, a, n, g.sector);
+		} else {
+			nor_pattern(want, a, n, seed);
+			/* A sector at a time, whichever of it and the chunk is the smaller */
+			for (uint32_t s = 0; s < n; s += MIN(g.sector, n)) {
+				uint32_t m = MIN(g.sector, n - s);
+
+				if (memcmp(buf + s, want + s, m) == 0)
+					continue;
+				nor_bad_sectors(&wrong, a + s, 1, g.sector);
+				if (wrong.count == 1) {
+					uint32_t i = 0;
+
+					while (buf[s + i] == want[s + i])
+						i++;
+					first = a + s + i;
+					first_read = buf[s + i];
+					first_want = want[s + i];
+				}
+			}
+		}
+		a += n;
+		nor_progress(sh, argv[1], a - off, len, "read", &next);
+	}
+	shell_print(sh, "%s: %u bytes at 0x%x read back against seed 0x%x in %ld ms: %u sectors wrong",
+		    argv[1], len, off, seed, (long)(k_uptime_get() - t0), wrong.count);
+	if (wrong.count) {
+		shell_print(sh, "%s: wrong sectors %s", argv[1], nor_bad_list(&wrong));
+		shell_print(sh, "%s: first wrong byte at 0x%x reads %02x, not %02x", argv[1], first,
+			    first_read, first_want);
+	}
+
+	return wrong.count ? -EIO : 0;
+}
+
+#endif /* the flash API */
+
 #if DT_HAS_COMPAT_STATUS_OKAY(jedec_spi_nor) && defined(CONFIG_SPI_NOR) && defined(CONFIG_DEVICE_DT_METADATA)
+#define NOR_READ 1
 
 /*
  * nor read <device> <hz> <offset> <bytes> [passes]: read a jedec,spi-nor
@@ -395,11 +649,24 @@ static int cmd_nor_read(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+#endif /* jedec,spi-nor */
+
+#if defined(NOR_FLASH_API) || defined(NOR_READ)
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_nor_cmds,
+#ifdef NOR_FLASH_API
+	SHELL_CMD_ARG(id, NULL, "<device>: its JEDEC ID, size and sector", cmd_nor_id, 2, 0),
+	SHELL_CMD_ARG(fill, NULL,
+		      "<device> <offset> <bytes> <seed>: erase, and write a pattern of the seed; "
+		      "the sectors that failed", cmd_nor_fill, 5, 0),
+	SHELL_CMD_ARG(verify, NULL,
+		      "<device> <offset> <bytes> <seed>: read back against the pattern; "
+		      "the sectors that differ", cmd_nor_verify, 5, 0),
+#endif
+#ifdef NOR_READ
 	SHELL_CMD_ARG(read, NULL,
 		      "<device> <hz> <offset> <bytes> [passes]: a fast read at the clock rate, "
 		      "passes over, and the CRC-32 of what came", cmd_nor_read, 5, 1),
+#endif
 	SHELL_SUBCMD_SET_END);
-SHELL_CMD_REGISTER(nor, &sub_nor_cmds, "SPI NOR tests", NULL);
-
-#endif /* jedec,spi-nor */
+SHELL_CMD_REGISTER(nor, &sub_nor_cmds, "NOR flash tests", NULL);
+#endif
