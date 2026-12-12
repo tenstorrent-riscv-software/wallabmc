@@ -1,4 +1,6 @@
 // hifive premier p550 mcu
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
 / {
     chosen {
         zephyr,entropy = &rng;
@@ -23,7 +25,30 @@
         compatible = "wallabmc,console-uart";
         label = "Host";
         uart = <&usart6>;
-        mux-select = <&uartmuxsel>;
+        mux = <&host_uart>;
+        mux-route = "bmc";
+    };
+
+    /*
+     * SoC UART0 through the TS5A23157 mux U64, UART_MUX_SEL on PB15: high
+     * gives it to the MCU's USART6, low to channel C of the FT4232 USB
+     * bridge (doc/hardware.rst, "UART mux architecture"). Active low, so
+     * that the inactive state the driver parks the line in at boot is
+     * the BMC.
+     */
+    host_uart_mux: host-uart-mux-controller {
+        compatible = "gpio-mux";
+        #mux-control-cells = <0>;
+        #mux-state-cells = <1>;
+        mux-gpios = <&gpiob 15 GPIO_ACTIVE_LOW>;
+    };
+
+    host_uart: host-uart-mux {
+        compatible = "wallabmc,mux";
+        label = "Uart";
+        mux-states = <&host_uart_mux 0>, <&host_uart_mux 1>;
+        mux-state-names = "bmc", "usb";
+        default-route = "bmc";
     };
 
     aliases {

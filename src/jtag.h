@@ -7,9 +7,9 @@
 
 #include <zephyr/drivers/gpio.h>
 
-#define JTAG_MAX_SELECT 4
-
 #define NJTAG DT_NUM_INST_STATUS_OKAY(wallabmc_jtag_gpio)
+
+struct mux;
 
 struct jtag {
 	const char *name;
@@ -18,10 +18,9 @@ struct jtag {
 	struct gpio_dt_spec tdi;
 	struct gpio_dt_spec tdo;
 	struct gpio_dt_spec trst;	/* port NULL without a trst line */
-	struct gpio_dt_spec select[JTAG_MAX_SELECT];
-	uint8_t nselect;
-	uint8_t select_mcu;
-	int8_t select_idle;		/* -1 leaves the lines as inputs */
+	const char *mux_label;		/* the board mux the chain is behind, NULL without one */
+	const char *mux_route;		/* its route to the MCU */
+	struct mux *mux;		/* the mux, found at init */
 
 	int tck_prev;
 	bool srst_warned;
@@ -41,7 +40,8 @@ struct jtag *jtag_get_node(unsigned n);
 unsigned jtag_node_nr(const struct jtag *jtag);
 bool jtag_port_claim(struct jtag *jtag);
 void jtag_port_release(struct jtag *jtag);
-void jtag_select(struct jtag *jtag, int value);
+bool jtag_mux_claim(struct jtag *jtag);
+void jtag_mux_release(struct jtag *jtag);
 void jtag_pins_disable(struct jtag *jtag);
 void jtag_pins_enable(struct jtag *jtag);
 bool jtag_remote_bitbang(struct jtag *jtag, char cmd, bool *has_reply, char *reply);

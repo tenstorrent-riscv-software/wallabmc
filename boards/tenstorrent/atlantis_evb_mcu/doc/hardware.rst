@@ -119,12 +119,12 @@ Implemented in WallaBMC
        (TCP port 22, ``/console/host``)
    * - PD15
      - SYS_UART_SEL0
-     - ``sys_uart_sel0``, ``mux-select`` of both consoles
-     - UART mux S0, driven high while WallaBMC runs
+     - ``host_uart_mux``, the ``Uart`` mux
+     - UART mux S0, high on the ``bmc`` route (see Host console UART mux)
    * - PD14
      - SYS_UART_SEL1
-     - ``sys_uart_sel1`` + gpio-hog
-     - UART mux S1, held low
+     - ``host_uart_mux`` + gpio-hog
+     - UART mux S1, low on the ``bmc`` and ``usb`` routes and through MCUboot
    * - PG15
      - LED DS4
      - ``green_led`` / ``status-led``
@@ -221,17 +221,18 @@ Implemented in WallaBMC
      - Ascalon JTAG bit-bang, TCP port 7777, the default chain (see JTAG)
    * - PA11 / PA12
      - SYS_JTAG1_SEL0 / SEL1
-     - ``sys_jtag1_sel*`` + gpio-hogs, ``select`` of ``jtag_ascalon``
-     - Ascalon JTAG mux select: hogged to 00 (FT4232 U73), 01 (MCU) while
-       a client is connected
+     - ``ascalon_jtag`` mux + gpio-hogs
+     - Ascalon JTAG mux select, the ``JtagAscalon`` mux: hogged to 00
+       (FT4232 U73) through MCUboot, then on its route, ``usb`` by
+       default, and on ``bmc`` (01) while a client is connected
    * - PF12/PF11/PF13/PF14/PF15
      - STM32_JTAG0_TCK/TMS/TDI/TDO/TRST
      - ``jtag_rcpu``
      - RCPU JTAG bit-bang, TCP port 7778
    * - PA5 / PA6
      - SYS_JTAG0_SEL0 / SEL1
-     - ``sys_jtag0_sel*`` + gpio-hogs, ``select`` of ``jtag_rcpu``
-     - RCPU JTAG mux select, same scheme
+     - ``rcpu_jtag`` mux + gpio-hogs
+     - RCPU JTAG mux select, the ``JtagRcpu`` mux, same scheme
    * - PA1,PA2,PA7,PB0,PB1,PB11-PB13,PC1-PC5,PE2
      - ETH_MII_* / ETH_MDC / ETH_MII_MDIO
      - ``mac``, ``mdio``
@@ -250,8 +251,8 @@ Implemented in WallaBMC
      - Level-shifted link to SoC I2C0 (enabled, unused)
    * - PE5, PE6, PE7
      - QSPI_MUX_EN, IN1, IN2
-     - ``qspi_mux_*`` + gpio-hogs
-     - Boot flash given to the SoC (all low)
+     - ``boot_flash_mux``, the ``BootFlash`` mux, + gpio-hogs
+     - Boot flash to the SoC by default (all low), see Boot flash and SD muxes
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sdio_mux_*`` + gpio-hogs
@@ -373,16 +374,22 @@ SN74CB3Q3253 muxes U82/U83 with the SLT encoding:
 
 The selects have 4.7K pull-ups to P3V3 (R726/R727); the 499R grounding
 resistors are not fitted and there is no DIP switch, so the muxes idle at
-11 until the MCU drives them. WallaBMC hogs SEL1 low and drives SEL0 high
-as the ``mux-select`` of both console nodes at init, so while the BMC
-runs both SoC UARTs are on the MCU and the USB channels see nothing.
-Each is a ``wallabmc,console-uart`` node with its own log, raw TCP port
-and web terminal. UART1 is the Ascalon OpenSBI/Linux console (ttyS0, 115200
+11 until the MCU drives them. WallaBMC routes them as its ``Uart`` mux,
+a ``wallabmc,mux`` node (see ``dts/bindings``) with the routes ``bmc``
+(01), ``usb`` (00) and ``header`` (10), on ``bmc`` by default: while the
+BMC runs both SoC UARTs are on the MCU and the USB channels see nothing.
+``mux Uart usb`` on the BMC shell, or a Redfish PATCH of the mux, gives
+them to the FT4232 instead, and the choice is kept across reboots. SEL1
+is hogged low so that through MCUboot, which runs no mux driver, the
+pull-up on SEL0 alone picks the MCU. Each UART is a
+``wallabmc,console-uart`` node with its own log, raw TCP port and web
+terminal. UART1 is the Ascalon OpenSBI/Linux console (ttyS0, 115200
 8N1 in the Linux ``atlantis-evb.dts``): ``console_host``, TCP
 port 22 and ``/console/host``. UART0 is the console and Ymodem image
 loader of the RCPU boot ROM and of HILT, the first-stage boot loader (FSBL),
-at 9600 baud until the OTP "UART full speed" option is fused:
-``console_rcpu``, TCP port 23 and
+at 9600 baud until the OTP "UART full speed" option is fused, after
+which ``console baud RCPU 115200`` in the BMC shell moves the console
+to that rate and keeps it: ``console_rcpu``, TCP port 23 and
 ``/console/rcpu``. The muxes are on P3V3 and only exist after PS_ON.
 
 SoC reset
@@ -703,14 +710,19 @@ TCP port each, counted from 7777 in the order of the
 The Ascalon CPU is the default chain and keeps the port the daemon has
 always used. The selects have 4.7K pull-ups to P3V3 and no switch (the
 499R R626/R627 and R636/R637 are not fitted), so gpio-hogs hold all
-four low from MCUboot onward and the daemons park them there between
-sessions (``select-idle`` in the overlay): the USB path through U73
-works whenever no BMC JTAG session is open, and unlike 11 that leaves
-the SoC's JTAG inputs defined, since at 11 the mux outputs float into
-the level shifters U64/U77. Each daemon leaves its
+four low through MCUboot, which runs no mux driver. From then on
+WallaBMC routes each chain's selects as a mux, ``JtagAscalon`` and
+``JtagRcpu``, ``wallabmc,mux`` nodes with the routes ``usb`` (00),
+``bmc`` (01) and ``header`` (10), on ``usb`` by default: the USB path
+through U73 works whenever no BMC JTAG session is open, and unlike 11
+that leaves the SoC's JTAG inputs defined, since at 11 the mux outputs
+float into the level shifters U64/U77. ``mux JtagAscalon header`` on
+the BMC shell, or a Redfish PATCH of the mux, gives the chain to J73
+between sessions instead, kept across reboots. Each daemon leaves its
 TCK/TMS/TDI/TDO/TRST pins as inputs until a client connects; it then
-drives TCK and TDI low and TMS high, releases TRST, drives the selects
-to 01, and undoes both when the client goes away. The ``remote_bitbang``
+holds the mux on ``bmc``, drives TCK and TDI low and TMS high and
+releases TRST, and undoes both when the client goes away, the mux
+returning to its route. The ``remote_bitbang``
 reset commands drive TRST; SRST is not wired to the daemon, the host
 reset belongs to the sequencer (see SoC reset). The bridge has no TRST
 on the Ascalon chain (U80 1B1 carries only pull-up R694), so the USB
@@ -720,10 +732,13 @@ path cannot assert it; the BMC (01) and header J73 (10) can.
 Boot flash and SD muxes
 =======================
 
-The same TS3A27518E muxes and control scheme as the SLT: U21 for the
-MX25L12833F boot flash (PE5 EN, PE6/PE7 IN1/IN2) and U20 for SD
-slot S2 (PE8 EN, PG3/PG4). WallaBMC hogs all six lines low so
-the SoC owns both. The SLT's strap headers are gone: QSPI_MUX_IN1/IN2 have
+TS3A27518E muxes: U21 for the MX25L12833F boot flash (PE5 EN, PE6/PE7
+IN1/IN2) and U20 for SD slot S2 (PE8 EN, PG3/PG4 IN1/IN2), as on the
+SLT. WallaBMC hogs all six lines low so the SoC owns both, and routes
+the flash as its ``BootFlash`` mux, with the routes ``soc`` and ``bmc``
+and the state ``off``, as the SLT's Boot flash mux describes; the SD
+lines are the ``sd-slot`` node's. The SLT's strap headers are gone:
+QSPI_MUX_IN1/IN2 have
 4.7K pull-ups to P3V3 (R511/R513) that the hogs override, and the SD mux
 inputs have no pulls. Slot S1 is wired straight to SoC SDIO0; both slots
 gained ESD diodes. U21 and the flash are on P3V3, U20 and the slots on
@@ -967,7 +982,7 @@ Bring-up checklist
    banners on the RCPU console (TCP port 23, ``nc <bmc> 23``, or the web
    terminal) at 9600 baud, then the OpenSBI/Linux banner on the host
    console (TCP port 22). Garbage on the RCPU console means the part is
-   fused for 115200: change ``current-speed`` on ``usart2``.
+   fused for 115200: ``console baud RCPU 115200`` in the BMC shell.
 #. With the host running, read PG0 (TJ_MAX_3V3): it must be low and
    ``power on`` must not have logged ``TJ_MAX_3V3 asserted at reset
    release``; if it did, see Known issues. If the SoC can be made to

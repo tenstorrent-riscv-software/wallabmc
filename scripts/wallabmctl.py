@@ -5,8 +5,8 @@
 A terminal UI for a WallaBMC: the host consoles, BMC shell and JTAG
 websockets, or raw TCP ports where the BMC serves no websocket, brought
 out to local TCP ports, for a terminal program or
-OpenOCD's remote_bitbang, the host's power state and controls, and the BMC's
-firmware version, reboot and update.
+OpenOCD's remote_bitbang, the host's power state and controls, the board's
+muxes, and the BMC's firmware version, reboot and update.
 
     wallabmctl.py -k wallabmc.local.net
         then  openocd -c 'set BMC 127.0.0.1' -f ascalon-bmc.cfg
@@ -19,7 +19,8 @@ Up and Down select an endpoint or an action, through all the menus, and
 Enter opens the endpoint's menu, or runs the action after a confirmation.
 An endpoint's menu attaches the terminal to the console, Enter ~ . brings
 it back, logs the console to a file, arms the YMODEM sender with a file,
-or disconnects the endpoint's local client. Input to the host console is
+sets the console's baud rate, which the BMC keeps across reboots, or
+disconnects the endpoint's local client. Input to the host console is
 paced by pings, so that it is never far ahead of the BMC's UART: see
 ws-pipe.py, which connects a console to a pipeline.
 
@@ -39,6 +40,14 @@ Armed, the YMODEM sender watches a host console for a receiver asking for
 a file, U-Boot's loady or lrzsz's rb on the host, announces it, sends the
 file, and gives the console back; Ctrl-C aborts a transfer. The sender
 stays armed for the next receiver, until disarmed.
+
+The board's muxes, the signal routers the BMC drives, the host UART's say,
+are listed with the route chosen for each, and Enter on one offers its
+routes; the BMC keeps the choice across reboots. A mux a subsystem holds
+for a while, as the JTAG daemon holds a chain's for a session, shows who
+has it on what, and is not moved until it is let go. A console whose UART
+is routed away from the BMC says so in its state, and sees nothing until
+it is routed back.
 
 The firmware update asks for the image, offering the last one, typed with
 Tab completion or picked from a tree of the directory typed so far, and
@@ -91,6 +100,7 @@ HOST_CONSOLE = "/console/host"  # the one console of a BMC that doesn't list the
 LOCAL = "127.0.0.1"
 BMC_SHELL_PORT = 5000
 CONSOLE_PORT = 5001  # the first host console; the next ones follow, in Redfish's order
+BAUDS = (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 3000000)  # offered for a console
 JTAG_PORT = 7777  # the first JTAG chain, likewise: the numbers of the BMC's own TCP ports
 
 # The host menu is the ComputerSystem.Reset types; the BMC menu is the
@@ -120,14 +130,25 @@ def dlog(msg):
 SOH, STX, EOT, ACK, NAK, CAN = 1, 2, 4, 6, 0x15, 0x18
 CANCEL = bytes([CAN] * 8 + [8] * 8)  # as lrzsz cancels: the backspaces tidy a terminal
 ASKS = (ord("C"), NAK, ord("G"))  # how a receiver asks for a file: with CRC blocks, checksum ones or streaming
-YMODEM_ASKS = 3  # how many times a receiver asks, over at least YMODEM_ASKING seconds, before it is served
-YMODEM_ASKING = 2
-YMODEM_TIMEOUT = 1  # second for the receiver to answer a block, once the block has gone out of the UART, before it is sent again
-YMODEM_RAW_TIMEOUT = 3  # seconds for the same on a raw TCP port, where no pong says the block has gone: 1 KiB takes 1.1 s at 9600 baud
-YMODEM_RETRIES = 10  # times a block is sent with no ACK before giving up; an ACK resets the count, so it is per block
+YMODEM_ASKS = 2  # how many times a receiver asks, over at least YMODEM_ASKING seconds, before it is served
+YMODEM_ASKING = 5
+# The receiver keeps the time: it NAKs a block that didn't come, or didn't check, or asks again,
+# when its own wait runs out, rb after ten seconds and loady after two, and only then is a block
+# sent again. Seconds of nothing at all from the receiver, once a block has gone out of the UART,
+# before it is given up as dead
+YMODEM_TIMEOUT = 30
+# Seconds a NAK, or an asking, is held before the block goes again, for the ACK that follows an
+# asking that crossed the block on its way: a receiver asks on its own clock while it waits, and
+# an asking sent before the block had arrived isn't a request for it again. On a raw TCP port no
+# pong says when the block has gone out of the UART, and the ACK can be a block's time behind
+# the asking: 1 KiB takes 1.1 s at 9600 baud
+YMODEM_SETTLE = 1
+YMODEM_RAW_SETTLE = 3
+YMODEM_RETRIES = 10  # copies of a block the receiver NAKs before giving up; an ACK resets the count, so it is per block
 # seconds for the receiver to ask for the data once it has ACKed the header: U-Boot's loady asks
 # only when its own 2 s wait for a block has run out, and after 2 s more of silence
 YMODEM_ASK_TIMEOUT = 10
+YMODEM_NEXT_TIMEOUT = 3  # seconds for the receiver to ask for the next file once it has ACKed the EOT; rb asks within one
 # A streaming (G) send puts out this much between the pongs that keep it near the UART. The pong
 # comes once the UART has taken what went before it, so this is less than a PONG_TIMEOUT's worth of
 # the slowest UART: at 9600 baud, the RCPU console's rate until the OTP full-speed option is fused,
@@ -227,9 +248,9 @@ class Ymodem:
             self.pending += message.encode("utf-8") if isinstance(message, str) else message
         return self.pending.pop(0)
 
-    async def asked(self, ws, timeout=None):
+    async def asked(self, ws, timeout):
         """The receiver's next asking byte, None when it doesn't come in time."""
-        deadline = time.monotonic() + (timeout or (YMODEM_TIMEOUT if self.paced else YMODEM_RAW_TIMEOUT))
+        deadline = time.monotonic() + timeout
         while (b := await self.answer(ws, deadline)) is not None:
             if b in ASKS:
                 return b
@@ -238,23 +259,29 @@ class Ymodem:
     async def exchange(self, ws, block, wait=True, first=False):
         """Send a block until the receiver ACKs it. None, or why it failed.
 
-        The receiver NAKs a damaged block, or asks again, for it to be
-        sent again. Not for the first block: a receiver asks over and over
-        until it has that, and an asking that crossed the block isn't a
-        request for it again. A block unanswered or NAKed YMODEM_RETRIES
-        times over gives up; an ACK ends it, so a stall is caught in about
-        ten seconds rather than letting a dead link hang the transfer. Each
-        wait is YMODEM_TIMEOUT from when the block has gone out of the UART,
-        which a console's pong tells, or YMODEM_RAW_TIMEOUT on a raw TCP
-        port, where nothing does. The time is per attempt, whatever bytes
-        come in it, so a receiver asking over and over, or line noise,
-        can't hold an attempt open; nor an abort, which any byte lets out.
+        The receiver keeps the time: it NAKs a block that didn't come, or
+        didn't check, or asks again, when its own wait for one runs out,
+        rb after ten seconds and loady after two, each once it has drained
+        what was still coming, so a copy sent for a NAK goes to a receiver
+        listening on a quiet line, and nothing is sent before it is asked
+        for. A NAK, or an asking, is held YMODEM_SETTLE, YMODEM_RAW_SETTLE
+        on a raw TCP port, for the ACK that follows an asking that crossed
+        the block on its way, and more of them in that time get the one
+        copy. YMODEM_RETRIES copies NAKed over gives up, as does nothing at
+        all from the receiver in YMODEM_TIMEOUT, a dead one; a CAN ends
+        it; an abort is seen within half a second. The wait starts once the
+        block has gone out of the UART, which a console's pong tells.
         """
-        for _ in range(YMODEM_RETRIES):
+        hold = YMODEM_SETTLE if self.paced else YMODEM_RAW_SETTLE
+        copies = 0
+        while True:
             if self.aborted:
                 await ws.send(CANCEL)
                 return "aborted"
+            if copies == YMODEM_RETRIES:
+                return f"{YMODEM_RETRIES} copies sent, none taken"
             await ws.send(block)
+            copies += 1
             if not wait:
                 if first and self.paced and not await pong(ws, PONG_TIMEOUT):
                     # A streaming receiver ACKs no header, but asks for the data once
@@ -266,17 +293,25 @@ class Ymodem:
                 # the receiver can't answer before it has: the pong says it has
                 if not await pong(ws, PONG_TIMEOUT):
                     return "no pong from the BMC"
-            deadline = time.monotonic() + (YMODEM_TIMEOUT if self.paced else YMODEM_RAW_TIMEOUT)
-            while (b := await self.answer(ws, deadline)) is not None:
+            deadline = time.monotonic() + YMODEM_TIMEOUT
+            again = None  # when the receiver's NAK, or asking, gets the next copy
+            while True:
+                b = await self.answer(ws, min(again or deadline, time.monotonic() + 0.5))
                 if self.aborted:
-                    break  # the next attempt sends the cancel
+                    break  # the next copy is the cancel
                 if b == ACK:
                     return None
                 if b == CAN:
                     return "the receiver cancelled"
-                if b in (NAK, *ASKS) and not first:
-                    break  # sent again
-        return "no answer from the receiver"
+                if b in ASKS:
+                    if again is None:
+                        again = time.monotonic() + hold
+                elif b is None:
+                    if again is not None and time.monotonic() >= again:
+                        break  # the copy asked for
+                    if time.monotonic() >= deadline:
+                        return f"nothing from the receiver in {YMODEM_TIMEOUT} s"
+                # anything else is the receiver's own report, or noise
 
     async def give_up(self, ws, failed, outcome):
         """The transfer has failed: cancel it for the receiver, which may still be waiting for blocks and
@@ -343,13 +378,13 @@ class Ymodem:
             # EOT, which the receiver may NAK once, then its asking for the next
             # file, which the empty header ends: lrzsz doesn't answer that. On a
             # raw TCP port a streaming send has run ahead of the UART by what the
-            # socket buffers hold, which at 9600 baud can outlast the attempts here
+            # socket buffers hold, which at 9600 baud can outlast the wait here
             # while the transfer still goes through: raw ports and G mode matter
             # too little for now to pace them by the socket's own queue
             failed = await self.exchange(ws, bytes([EOT]))
             if failed:
                 return await self.give_up(ws, failed, f"{name}: {failed} after the last block")
-            if await self.asked(ws) is not None:
+            if await self.asked(ws, YMODEM_NEXT_TIMEOUT) is not None:
                 await ws.send(self.block(0, bytes(128), crc))
             return f"sent {name}, {len(data)} bytes in {time.monotonic() - start:.0f} s"
         finally:
@@ -489,6 +524,10 @@ class BMC:
                 detail = f": {data['error'].get('message', data['error'])}"
             raise RuntimeError(f"POST {path}: HTTP {status}{detail}")
         return data
+
+    async def patch(self, path, body):
+        """A PATCH, returning (status, decoded answer): the caller reads the status, a 409 say."""
+        return await self.request("PATCH", path, body)
 
     def websocket(self, path):
         """The websocket connection to path, as an async context manager."""
@@ -1390,18 +1429,23 @@ class Wallabmctl(App):
         self.ymodem = {}  # console name: the file its YMODEM sender is armed with
         self.sent = ""  # the file last armed, offered for the next
         self.logged = ""  # the log file last named, offered for the next
+        self.muxes = {}  # mux Id: its resource, as last read, for the board's muxes
+        self.unrouted = set()  # the consoles whose UART the BMC has routed away from itself
+        self.console_res = {}  # console name: its SerialInterface, where the baud rate is PATCHed
+        self.bauds = {}  # console name: its UART's baud rate, as last read
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static("Connecting...", id="status")
         yield Menu(id="endpoints")
+        yield Menu(id="muxes")
         with Vertical(id="host", classes="control"):
             yield Static("", id="host_state")
             yield Menu(id="host_actions", show_header=False)
         with Vertical(id="bmc", classes="control"):
             yield Static("", id="bmc_state")
             yield Menu(id="bmc_actions", show_header=False)
-        yield Static("Up and Down select, Enter opens the endpoint's menu or does the action", id="hint")
+        yield Static("Up and Down select, Enter opens the endpoint's menu, routes the mux or does the action", id="hint")
         yield Footer()
 
     def on_mount(self):
@@ -1413,6 +1457,11 @@ class Wallabmctl(App):
         endpoints.add_column("Log", key="log")
         endpoints.add_column("YMODEM", key="ymodem")
         endpoints.add_column("Latency", key="latency")
+        muxes = self.query_one("#muxes")
+        muxes.border_title = "Board muxes"
+        for label in ("Mux", "Route"):
+            muxes.add_column(label, key=label.lower())
+        muxes.display = False  # until the BMC lists some
         self.query_one("#host").border_title = "Host control"
         self.query_one("#bmc").border_title = "BMC control"
         for menu, actions in (("#host_actions", POWER), ("#bmc_actions", BMC_ACTIONS)):
@@ -1474,6 +1523,10 @@ class Wallabmctl(App):
                 link = None
             if link and link != "connected":
                 state += f", {link}"
+            if name in self.unrouted:
+                state += ", UART routed away from the BMC"
+            if name in self.bauds:
+                state += f", {self.bauds[name]} baud"
         self.states[name] = state
         self.cell(name, "state", state)
 
@@ -1526,6 +1579,7 @@ class Wallabmctl(App):
             system = await self.bmc.get(SYSTEM)
             manager = await self.bmc.get(MANAGER)
             catalog = await self.catalog(manager)
+            muxes = await self.read_muxes(manager)
         except Exception as e:
             status = self.query_one("#status")
             status.update(Text.assemble(("BMC unreachable: ", "bold red"), str(e)))
@@ -1537,6 +1591,7 @@ class Wallabmctl(App):
         else:
             try:
                 self.show(system, manager, catalog)
+                self.show_muxes(muxes)
             except Exception as e:
                 # A worker's exception ends the app: an answer not in the shape
                 # expected, or a slip in here, is a line to show instead
@@ -1595,6 +1650,14 @@ class Wallabmctl(App):
                     name = f"{console.get('Name') or console.get('Id')} console"
                     endpoints.append((name, path if isinstance(path, str) else None, "console", CONSOLE_PORT + i,
                                       bool(console.get("InterfaceEnabled")), raw if isinstance(raw, int) and raw > 0 else None))
+                    self.console_res[name] = member["@odata.id"]
+                    if isinstance(oem.get("BaudRate"), int):
+                        self.bauds[name] = oem["BaudRate"]
+                    # A console behind a board mux says whether the mux is on its route to the BMC
+                    if oem.get("Connected") is False:
+                        self.unrouted.add(name)
+                    else:
+                        self.unrouted.discard(name)
                 i += 1  # the slot goes with the BMC's list, as the BMC's own port numbers do
         status, protocol = await self.bmc.request("GET", NETWORK_PROTOCOL)
         if status != 200 or not isinstance(protocol, dict):
@@ -1607,6 +1670,77 @@ class Wallabmctl(App):
                                   bool(chain.get("ProtocolEnabled")), raw if isinstance(raw, int) and raw > 0 else None))
             i += 1  # likewise: a chain that is not served keeps its number for the one after it
         return endpoints
+
+    async def read_muxes(self, manager):
+        """The board's muxes from Redfish, each member of the manager's Oem.WallaBMC.Muxes collection,
+        by Id: {} for a BMC with none, None when a read fails, for the caller to keep what it has."""
+        link = manager.get("Oem", {}).get("WallaBMC", {}).get("Muxes", {}).get("@odata.id")
+        if not isinstance(link, str):
+            return {}
+        status, collection = await self.bmc.request("GET", link)
+        if status != 200 or not isinstance(collection, dict):
+            return None
+        muxes = {}
+        for member in collection.get("Members", []):
+            status, mux = await self.bmc.request("GET", member["@odata.id"])
+            if status != 200 or not isinstance(mux, dict) or not isinstance(mux.get("Id"), str):
+                return None
+            mux["@odata.id"] = member["@odata.id"]
+            muxes[mux["Id"]] = mux
+        return muxes
+
+    def show_muxes(self, muxes):
+        """The muxes table: a row per mux, its chosen route, and where its lines are when that differs
+        or a subsystem holds it. Hidden on a BMC with no muxes."""
+        if muxes is None or self.suspended:
+            return
+        table = self.query_one("#muxes")
+        table.display = bool(muxes)
+        for name in self.muxes.keys() - muxes.keys():  # gone, after a firmware update say
+            table.remove_row(f"mux {name}")
+        for name, mux in muxes.items():
+            route = mux.get("Route") or "-"
+            active, owner = mux.get("ActiveRoute"), mux.get("Owner")
+            if owner:
+                route += f", on {active} for {owner}"
+            elif active and active != route:
+                route += f", lines on {active}"
+            if name not in self.muxes:
+                table.add_row(name, route, key=f"mux {name}")
+            else:
+                table.update_cell(f"mux {name}", "route", route, update_width=True)
+        self.muxes = muxes
+
+    async def do_mux(self, name):
+        """The mux's menu: its routes, the chosen one and the board's default marked; Enter PATCHes the
+        choice, which the BMC keeps across reboots. A mux a subsystem holds, for a JTAG session say, is not
+        moved: the BMC says so."""
+        mux = self.muxes[name]
+        options = []
+        for route in mux.get("Routes", []):
+            marks = [m for m, on in (("chosen", route == mux.get("Route")), ("board default", route == mux.get("DefaultRoute"))) if on]
+            options.append((route, route + (f" ({', '.join(marks)})" if marks else "")))
+        what = f"Route {name} to"
+        if mux.get("Owner"):
+            what += f" (held on {mux.get('ActiveRoute')} by {mux['Owner']} for now)"
+        choice = await self.push_screen(Choose(what, options), wait_for_dismiss=True)
+        if choice is None:
+            return
+        try:
+            status, answer = await self.bmc.patch(mux["@odata.id"], {"Route": choice})
+        except Exception as e:
+            self.notify(f"{name}: {e}", severity="error")
+            return
+        # The BMC's message says why, naming the holder for a 409: the last poll may predate the hold
+        detail = answer["error"].get("message", "") if isinstance(answer, dict) and "error" in answer else ""
+        if status == 409:
+            self.notify(f"{detail or f'{name} is held by a subsystem'}: try again once it is let go",
+                        severity="warning")
+        elif status // 100 != 2:
+            self.notify(f"{name}: {detail or f'HTTP {status}'}", severity="error")
+        else:
+            self.notify(f"{name}: {choice}")
+        self.run_worker(self.poll())
 
     def reconcile(self, catalog):
         """Add any endpoint the BMC has newly listed, and set each present or absent from whether the BMC
@@ -1638,6 +1772,8 @@ class Wallabmctl(App):
             self.run_worker(self.do_fw_update())
         elif key in self.endpoints:
             self.run_worker(self.do_endpoint(key))
+        elif key.startswith("mux ") and key[4:] in self.muxes:
+            self.run_worker(self.do_mux(key[4:]))
 
     async def confirm(self, question):
         return await self.push_screen(Confirm(question), wait_for_dismiss=True)
@@ -1741,6 +1877,8 @@ class Wallabmctl(App):
                 options.append(("disarm", f"Disarm the YMODEM sender, {os.path.basename(self.ymodem[name])}"))
             else:
                 options.append(("arm", "Arm the YMODEM sender with a file"))
+            if name in self.console_res:
+                options.append(("baud", f"Set the baud rate, {self.bauds.get(name, 'unknown')} now"))
         if name in self.clients:
             options.append(("disconnect", f"Disconnect the client, {self.clients[name]}"))
         if link.task is None and link.wanted():
@@ -1765,6 +1903,8 @@ class Wallabmctl(App):
             del self.ymodem[name]
             self.set_ymodem(name)
             link.unwant()
+        elif choice == "baud":
+            await self.do_baud(name)
         elif choice == "disconnect" and name in self.writers:
             # Aborted, not closed: a close waits to write out what the client has
             # not read, and a client that has stopped reading would hold the
@@ -1772,6 +1912,28 @@ class Wallabmctl(App):
             self.writers[name].transport.abort()
         elif choice == "reconnect":
             link.want()
+
+    async def do_baud(self, name):
+        """The console's baud rate: one of the usual ones, or the current, PATCHed as the SerialInterface's
+        BitRate; the BMC keeps it across reboots."""
+        current = self.bauds.get(name)
+        options = [(str(r), f"{r}" + (" (now)" if r == current else "")) for r in sorted({*BAUDS, *([current] if current else [])})]
+        choice = await self.push_screen(Choose(f"{name}: baud rate", options), wait_for_dismiss=True)
+        if choice is None:
+            return
+        try:
+            status, answer = await self.bmc.patch(self.console_res[name], {"BitRate": choice})
+        except Exception as e:
+            self.notify(f"{name}: {e}", severity="error")
+            return
+        detail = answer["error"].get("message", "") if isinstance(answer, dict) and "error" in answer else ""
+        if status // 100 != 2:
+            self.notify(f"{name}: {detail or f'HTTP {status}'}", severity="error")
+        else:
+            self.bauds[name] = int(choice)
+            self.notify(f"{name}: {choice} baud")
+            self.set_state(name)
+        self.run_worker(self.poll())
 
     async def do_log(self, name):
         """Log the endpoint's link to a file, which wants the link, so that it is held with nobody attached."""

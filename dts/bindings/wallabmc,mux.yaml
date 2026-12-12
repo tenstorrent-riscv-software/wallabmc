@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  A signal mux on the board that the BMC routes: a host UART that can go
+  to the BMC, a USB serial bridge or a header, a boot flash that the SoC
+  or the BMC owns, and so on. src/muxes.c puts each mux on its saved
+  route at boot, or its default when none is saved, and the mux shell
+  command and Redfish change the route. Each route is a mux-states
+  entry, named by mux-state-names; the states of one node can be on
+  the same controller or on several. A BMC subsystem that needs a
+  route for a while, the JTAG daemon for a session, names the mux and
+  the route from its own node and holds the mux on it, after which
+  the mux goes back to the route chosen.
+
+  The controller drives its lines to their inactive level when its
+  driver starts, before the routes are applied, and MCUboot does not
+  run the driver at all, so choose the polarity of each line in the
+  controller's mux-gpios so that the all-inactive state is the route
+  that is safe at boot, usually the default, and hog the lines the
+  SoC depends on, the boot flash's say, so that MCUboot holds them.
+
+  The controller sets its lines one at a time, so a change of route
+  passes through the states between the two. A mux that can open,
+  its controller having an enable line, says so with off-state: it
+  is opened before each change, and "off", the mux open on no route,
+  is a choice beside the routes.
+
+  Example:
+
+    host_uart_mux: host-uart-mux-controller {
+        compatible = "gpio-mux";
+        #mux-control-cells = <0>;
+        #mux-state-cells = <1>;
+        /* Active low: the inactive state, 0, is the BMC */
+        mux-gpios = <&gpiob 15 GPIO_ACTIVE_LOW>;
+    };
+
+    host_uart: host-uart-mux {
+        compatible = "wallabmc,mux";
+        label = "Uart";
+        mux-states = <&host_uart_mux 0>, <&host_uart_mux 1>;
+        mux-state-names = "bmc", "usb";
+        default-route = "bmc";
+    };
+
+compatible: "wallabmc,mux"
+
+include: [base.yaml, mux-consumer.yaml]
+
+properties:
+  label:
+    type: string
+    required: true
+    description: |
+      Name of the mux as people read it, such as "Uart": the mux shell
+      command takes it, and as written it is the Id and Name of the
+      mux's Redfish resource and ends its URL. Keep to letters, digits
+      and dashes, and do not give two muxes of a board labels that
+      differ only in case.
+
+  mux-states:
+    required: true
+    description: |
+      The routes, one controller state each. At most eight.
+
+  mux-state-names:
+    required: true
+    description: |
+      The name of each route, in the order of mux-states: what the
+      shell command and Redfish call it. Keep to lower-case letters
+      and digits.
+
+  off-state:
+    type: boolean
+    description: |
+      The mux opens: its controller has an enable line, enable-gpios
+      on the gpio-mux, and every route is on that controller. "off",
+      the mux open on no route, is then a choice beside the routes,
+      shown, saved and taken like one, and a change of route opens the
+      mux first, so that the lines never rest between two routes on
+      their way. The driver parks the enable open when it starts,
+      until the routes are applied, so hog it where the SoC depends
+      on the mux at boot.
+
+  default-route:
+    type: string
+    description: |
+      The route taken at boot when none is saved in the configuration.
+      The first of mux-state-names without it.
+
+  host-route:
+    type: string
+    description: |
+      The route the host needs, where the mux has one: a boot flash on
+      its SoC route. Host power on is refused while a subsystem holds
+      the mux on another route, since the host would start without what
+      is behind it and the holder would lose it, and is logged with a
+      warning when the chosen route is another, since the host may boot
+      some other way. Most muxes have none: a console or a JTAG chain
+      the host does not need.

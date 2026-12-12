@@ -28,6 +28,7 @@
 #endif
 #include <time.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -43,6 +44,7 @@
 #include "console_logger.h"
 #include "jtag.h"
 #include "jtag_server_ws.h"
+#include "muxes.h"
 
 LOG_MODULE_REGISTER(redfish_app, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -154,14 +156,21 @@ static const struct json_obj_descr member_descr[] = {
 				  odata_id, JSON_TOK_STRING),
 };
 
-/* A collection has one member, or a serial interface per host console */
+/* A collection has one member, or a serial interface per host console, or a mux per board mux */
 #ifdef CONFIG_APP_CONSOLE_LOGGER
 #define REDFISH_SERIAL_INTERFACES	NCONSOLE
 #else
 #define REDFISH_SERIAL_INTERFACES	0
 #endif
+#ifdef CONFIG_APP_MUXES
+#define REDFISH_MUXES			NMUX
+#else
+#define REDFISH_MUXES			0
+#endif
 
-#define REDFISH_COLLECTION_MEMBERS_MAX MAX(1, REDFISH_SERIAL_INTERFACES)
+#define REDFISH_COLLECTION_MEMBERS_MAX MAX(1, MAX(REDFISH_SERIAL_INTERFACES, REDFISH_MUXES))
+
+#define MUXES_URL			"/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes"
 
 /* Collection of members */
 struct redfish_collection {
@@ -744,6 +753,7 @@ struct redfish_manager_oem_wallabmc {
 	const char *odata_type;
 	const char *zephyr_version;
 	const char *command_shell_web_socket_uri;
+	struct redfish_link muxes;
 };
 static const struct json_obj_descr manager_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager_oem_wallabmc,
@@ -756,6 +766,10 @@ static const struct json_obj_descr manager_oem_wallabmc_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_manager_oem_wallabmc,
 				   "CommandShellWebSocketUri", command_shell_web_socket_uri,
 				   JSON_TOK_STRING),
+#endif
+#ifdef CONFIG_APP_MUXES
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_manager_oem_wallabmc,
+				    "Muxes", muxes, link_descr),
 #endif
 };
 struct redfish_manager_oem {
@@ -849,6 +863,7 @@ static int manager_get_handler(struct http_resource_user_data *user_data)
 #ifdef CONFIG_SHELL_BACKEND_WEBSOCKET
 			.command_shell_web_socket_uri = "/" CONFIG_SHELL_WEBSOCKET_ENDPOINT_URL,
 #endif
+			.muxes = { .odata_id = MUXES_URL },
 		} },
 		.ethernet_interfaces = {
 			.odata_id = "/redfish/v1/Managers/bmc/EthernetInterfaces",
@@ -1405,23 +1420,47 @@ REDFISH_HANDLER(serial_interfaces, SERIAL_INTERFACES_URL,
 /*** /redfish/v1/Managers/bmc/SerialInterfaces/<console label> ***/
 
 #ifdef CONFIG_APP_CONSOLE_LOGGER
-/* Where the console is served goes in an OEM object: the schema has no property for it */
+/*
+ * Where the console is served goes in an OEM object: the schema has no
+ * property for it. A console behind a board mux adds the mux, the route
+ * that reaches the BMC and whether the mux is on it; the descriptors come
+ * in two versions for that, as a nested object cannot be shortened.
+ */
 struct redfish_serial_oem_wallabmc {
 	const char *odata_type;
 	const char *web_socket_uri;
 	int32_t raw_tcp_port;
+	int32_t baud_rate;		/* any rate, where BitRate has the schema's few */
+	int32_t default_baud_rate;
+	struct redfish_link mux;
+	const char *mux_route;
+	bool connected;
 };
+#define SERIAL_OEM_WALLABMC_DESCR						\
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,		\
+				  "@odata.type", odata_type, JSON_TOK_STRING),	\
+	IF_ENABLED(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL,				\
+		   (JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc, \
+					      "WebSocketUri", web_socket_uri,	\
+					      JSON_TOK_STRING),))		\
+	IF_ENABLED(CONFIG_CONSOLE_BRIDGE,					\
+		   (JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc, \
+					      "RawTcpPort", raw_tcp_port,	\
+					      JSON_TOK_NUMBER),))		\
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,		\
+				  "BaudRate", baud_rate, JSON_TOK_NUMBER),	\
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,		\
+				  "DefaultBaudRate", default_baud_rate, JSON_TOK_NUMBER),
 static const struct json_obj_descr serial_oem_wallabmc_descr[] = {
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
-				  "@odata.type", odata_type, JSON_TOK_STRING),
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
-				  "WebSocketUri", web_socket_uri, JSON_TOK_STRING),
-#endif
-#ifdef CONFIG_CONSOLE_BRIDGE
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc,
-				  "RawTcpPort", raw_tcp_port, JSON_TOK_NUMBER),
-#endif
+	SERIAL_OEM_WALLABMC_DESCR
+};
+static const struct json_obj_descr serial_oem_wallabmc_mux_descr[] = {
+	SERIAL_OEM_WALLABMC_DESCR
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem_wallabmc, "Mux", mux, link_descr),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc, "MuxRoute", mux_route,
+				  JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_oem_wallabmc, "Connected", connected,
+				  JSON_TOK_TRUE),
 };
 struct redfish_serial_oem {
 	struct redfish_serial_oem_wallabmc wallabmc;
@@ -1429,6 +1468,10 @@ struct redfish_serial_oem {
 static const struct json_obj_descr serial_oem_descr[] = {
 	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem, "WallaBMC",
 				    wallabmc, serial_oem_wallabmc_descr),
+};
+static const struct json_obj_descr serial_oem_mux_descr[] = {
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_oem, "WallaBMC",
+				    wallabmc, serial_oem_wallabmc_mux_descr),
 };
 
 struct redfish_serial_interface {
@@ -1441,15 +1484,22 @@ struct redfish_serial_interface {
 	const char *bit_rate;
 };
 /* BitRate stays last: serial_interface_get() leaves it out for a rate the schema lacks */
-static const struct json_obj_descr serial_interface_descr[] = {
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.id", odata_id, JSON_TOK_STRING),
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.type", odata_type, JSON_TOK_STRING),
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Id", id, JSON_TOK_STRING),
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Name", name, JSON_TOK_STRING),
-	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "InterfaceEnabled", interface_enabled, JSON_TOK_TRUE),
-	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_interface, "Oem", oem, serial_oem_descr),
+#define SERIAL_INTERFACE_DESCR(oem_descr)					\
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.id", odata_id, JSON_TOK_STRING), \
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "@odata.type", odata_type, JSON_TOK_STRING), \
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Id", id, JSON_TOK_STRING), \
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "Name", name, JSON_TOK_STRING), \
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "InterfaceEnabled", interface_enabled, JSON_TOK_TRUE), \
+	JSON_OBJ_DESCR_OBJECT_NAMED(struct redfish_serial_interface, "Oem", oem, oem_descr), \
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_interface, "BitRate", bit_rate, JSON_TOK_STRING),
+static const struct json_obj_descr serial_interface_descr[] = {
+	SERIAL_INTERFACE_DESCR(serial_oem_descr)
 };
+static const struct json_obj_descr serial_interface_mux_descr[] = {
+	SERIAL_INTERFACE_DESCR(serial_oem_mux_descr)
+};
+BUILD_ASSERT(ARRAY_SIZE(serial_interface_mux_descr) == ARRAY_SIZE(serial_interface_descr),
+	     "one BitRate position for both");
 
 /*
  * GET of any member. A get handler is not told its URL, so each member has
@@ -1457,7 +1507,7 @@ static const struct json_obj_descr serial_interface_descr[] = {
  * label and URL on.
  */
 static int serial_interface_get(struct http_resource_user_data *user_data,
-				const char *label, const char *odata_id)
+				const char *label, const char *odata_id, const char *mux_url)
 {
 	/* The rates the schema's BitRate enumeration has */
 	static const uint32_t bit_rates[] = {
@@ -1469,24 +1519,29 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
 		.id = label,
 		.name = label,
 	};
+	const struct json_obj_descr *descr = serial_interface_descr;
 	size_t descr_len = ARRAY_SIZE(serial_interface_descr);
-	const struct console *c = NULL;
+	const struct console *c = console_find(label);
 	char bit_rate[11];
 	int ret;
 
-	for (int i = 0; i < NCONSOLE; i++) {
-		if (!strcmp(consoles[i].name, label))
-			c = &consoles[i];
-	}
 	if (!c)
 		return HTTP_404_NOT_FOUND;
 
 	serial_interface.interface_enabled = c->ready;
 	serial_interface.oem.wallabmc.odata_type = "#WallaBMC.v1_0_0.SerialInterface";
+	serial_interface.oem.wallabmc.baud_rate = c->baud;
+	serial_interface.oem.wallabmc.default_baud_rate = c->default_baud;
 	if (IS_ENABLED(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL))
 		serial_interface.oem.wallabmc.web_socket_uri = console_ws_path(c);
 	if (IS_ENABLED(CONFIG_CONSOLE_BRIDGE))
 		serial_interface.oem.wallabmc.raw_tcp_port = console_bridge_port(c);
+	if (c->mux && mux_url) {
+		serial_interface.oem.wallabmc.mux.odata_id = mux_url;
+		serial_interface.oem.wallabmc.mux_route = c->mux_route;
+		serial_interface.oem.wallabmc.connected = console_connected(c);
+		descr = serial_interface_mux_descr;
+	}
 	for (size_t i = 0; i < ARRAY_SIZE(bit_rates); i++) {
 		if (c->baud == bit_rates[i]) {
 			snprintf(bit_rate, sizeof(bit_rate), "%u", (unsigned int)c->baud);
@@ -1496,7 +1551,7 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
 	if (!serial_interface.bit_rate)
 		descr_len--;
 
-	ret = json_obj_encode(serial_interface_descr, descr_len, &serial_interface,
+	ret = json_obj_encode(descr, descr_len, &serial_interface,
 			      user_data_json_append, user_data);
 	if (ret < 0) {
 		LOG_ERR("Failed to encode serial interface %s: %d", label, ret);
@@ -1512,21 +1567,286 @@ static int serial_interface_get(struct http_resource_user_data *user_data,
  * names go through REDFISH_HANDLER, which expands them before
  * REDFISH_HANDLER_SIZED pastes.
  */
+/* PATCH parses with its own descriptor: BitRate is the only settable property */
+struct redfish_serial_patch {
+	const char *bit_rate;
+};
+
+static const struct json_obj_descr serial_patch_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_serial_patch, "BitRate", bit_rate, JSON_TOK_STRING),
+};
+
+/*
+ * PATCH of any member: BitRate, any number of baud as a string, is set on
+ * the UART and kept across reboots; the schema's enumeration stops at
+ * 230400, so Oem.WallaBMC.BaudRate is where to read a rate beyond it.
+ */
+static int serial_interface_patch(struct http_resource_user_data *user_data, const char *label)
+{
+	struct redfish_serial_patch payload;
+	struct console *c = console_find(label);
+	char message[96];
+	unsigned long baud;
+	char *end;
+	int ret;
+
+	if (!c)
+		return HTTP_404_NOT_FOUND;
+
+	memset(&payload, 0, sizeof(payload));
+	ret = json_obj_parse(user_data->data_buffer, user_data->data_len,
+			     serial_patch_descr, ARRAY_SIZE(serial_patch_descr), &payload);
+	if (ret < 0)
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST, "Base.1.8.MalformedJSON",
+				     "The request body is not valid JSON");
+	if (!payload.bit_rate)
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST, "Base.1.8.PropertyMissing",
+				     "BitRate is the property to PATCH");
+	baud = strtoul(payload.bit_rate, &end, 10);
+	if (*end || baud == 0 || baud > INT32_MAX) {
+		snprintf(message, sizeof(message), "BitRate \"%.20s\" is not a number of baud",
+			 payload.bit_rate);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyValueTypeError", message);
+	}
+
+	ret = console_baud_set(c, baud);
+	if (ret == -EINVAL) {
+		snprintf(message, sizeof(message), "The %s console's UART does not take %lu baud",
+			 label, baud);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyValueNotInList", message);
+	}
+	if (ret == -ENOTSUP) {
+		snprintf(message, sizeof(message), "The %s console's UART cannot change its rate",
+			 label);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyNotWritable", message);
+	}
+	if (ret) {
+		snprintf(message, sizeof(message), "The %s console: %lu baud failed (err=%d)", label,
+			 baud, ret);
+		return redfish_error(user_data, HTTP_500_INTERNAL_SERVER_ERROR,
+				     "Base.1.8.GeneralError", message);
+	}
+
+	return 0;
+}
+
 #define SERIAL_INTERFACE(node)		UTIL_CAT(serial_interface_, DT_DEP_ORD(node))
 #define SERIAL_INTERFACE_GET(node)	UTIL_CAT(serial_interface_get_, DT_DEP_ORD(node))
+#define SERIAL_INTERFACE_PATCH(node)	UTIL_CAT(serial_interface_patch_, DT_DEP_ORD(node))
+
+/* The console's mux resource, when it names a mux, made at build time as the URLs are */
+#define SERIAL_INTERFACE_MUX_URL(node)						\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux),				\
+		    (MUXES_URL "/" DT_PROP(DT_PHANDLE(node, mux), label)), (NULL))
 
 #define SERIAL_INTERFACE_DEFINE(node)						\
 static int SERIAL_INTERFACE_GET(node)(struct http_resource_user_data *user_data) \
 {										\
 	return serial_interface_get(user_data, DT_PROP(node, label),		\
-				    SERIAL_INTERFACE_URL(node));		\
+				    SERIAL_INTERFACE_URL(node),			\
+				    SERIAL_INTERFACE_MUX_URL(node));		\
+}										\
+static int SERIAL_INTERFACE_PATCH(node)(struct http_resource_user_data *user_data) \
+{										\
+	return serial_interface_patch(user_data, DT_PROP(node, label));		\
 }										\
 REDFISH_HANDLER(SERIAL_INTERFACE(node), SERIAL_INTERFACE_URL(node),		\
 		true, /* require auth */					\
-		SERIAL_INTERFACE_GET(node), NULL, NULL)
+		SERIAL_INTERFACE_GET(node), SERIAL_INTERFACE_PATCH(node), NULL)
 
 DT_FOREACH_STATUS_OKAY(wallabmc_console_uart, SERIAL_INTERFACE_DEFINE)
 #endif /* CONFIG_APP_CONSOLE_LOGGER */
+
+/*** /redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes ***/
+
+/*
+ * The board's muxes, the wallabmc,mux nodes: the schema has no resource
+ * for a signal router, so they are an OEM collection, linked from the
+ * manager's Oem.WallaBMC. A member tells the routes a mux has, the one
+ * chosen for it and its default; a PATCH of Route moves it, and the route
+ * is kept across reboots. While a subsystem holds the mux on a route of
+ * its own, a JTAG session say, ActiveRoute and Owner tell so, and the
+ * PATCH is refused.
+ */
+#ifdef CONFIG_APP_MUXES
+#define MUX_URL(node)		MUXES_URL "/" DT_PROP(node, label)
+#define MUX_MEMBER(node)	{ .odata_id = MUX_URL(node) },
+
+/* GET /redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes */
+static int muxes_collection_get_handler(struct http_resource_user_data *user_data)
+{
+	const struct redfish_collection muxes_collection = {
+		.odata_id = MUXES_URL,
+		.odata_type = "#WallaBMC.v1_0_0.MuxCollection",
+		.name = "Mux Collection",
+		.members_count = NMUX,
+		.members = {
+			DT_FOREACH_STATUS_OKAY(wallabmc_mux, MUX_MEMBER)
+		},
+		.members_len = NMUX,
+	};
+	int ret;
+
+	ret = json_obj_encode(collection_descr, ARRAY_SIZE(collection_descr),
+			      &muxes_collection, user_data_json_append, user_data);
+	if (ret < 0) {
+		LOG_ERR("Failed to encode muxes collection: %d", ret);
+		return HTTP_500_INTERNAL_SERVER_ERROR;
+	}
+
+	return 0;
+}
+
+REDFISH_HANDLER(muxes_collection, MUXES_URL,
+		true, /* require auth */
+		muxes_collection_get_handler, NULL, NULL);
+
+/*** /redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/<mux label> ***/
+
+struct redfish_mux {
+	const char *odata_id;
+	const char *odata_type;
+	const char *id;
+	const char *name;
+	const char *default_route;
+	const char *routes[MUX_ROUTES_MAX];
+	size_t routes_len;
+	const char *route;
+	const char *active_route;
+	const char *owner;
+};
+/*
+ * The optional ones stay last, in this order: mux_get() leaves out Owner
+ * while nobody holds the mux, ActiveRoute too before a route is applied,
+ * and Route as well before one is chosen.
+ */
+static const struct json_obj_descr mux_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "@odata.id", odata_id, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "@odata.type", odata_type, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "Id", id, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "Name", name, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "DefaultRoute", default_route, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_ARRAY_NAMED(struct redfish_mux, "Routes", routes, MUX_ROUTES_MAX, routes_len,
+				   JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "Route", route, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "ActiveRoute", active_route, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "Owner", owner, JSON_TOK_STRING),
+};
+
+/* PATCH parses with its own descriptor: Route is the only settable property */
+struct redfish_mux_patch {
+	const char *route;
+};
+static const struct json_obj_descr mux_patch_descr[] = {
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux_patch, "Route", route, JSON_TOK_STRING),
+};
+
+/* GET of any member: as the serial interfaces, each has its own handler, which passes its label on */
+static int mux_get(struct http_resource_user_data *user_data, const char *label, const char *odata_id)
+{
+	struct redfish_mux mux = {
+		.odata_id = odata_id,
+		.odata_type = "#WallaBMC.v1_0_0.Mux",
+		.id = label,
+		.name = label,
+	};
+	size_t descr_len = ARRAY_SIZE(mux_descr);
+	const struct mux *m = mux_find(label);
+	int ret;
+
+	if (!m)
+		return HTTP_404_NOT_FOUND;
+
+	mux.default_route = mux_default_route(m);
+	mux.routes_len = mux_route_count(m);
+	for (int i = 0; i < mux.routes_len; i++)
+		mux.routes[i] = mux_route_name(m, i);
+	mux.route = mux_route(m);
+	mux.active_route = mux_active_route(m);
+	mux.owner = mux_owner(m);
+	if (!mux.owner)
+		descr_len--;
+	if (!mux.active_route)
+		descr_len = MIN(descr_len, ARRAY_SIZE(mux_descr) - 2);
+	if (!mux.route)
+		descr_len = MIN(descr_len, ARRAY_SIZE(mux_descr) - 3);
+
+	ret = json_obj_encode(mux_descr, descr_len, &mux, user_data_json_append, user_data);
+	if (ret < 0) {
+		LOG_ERR("Failed to encode mux %s: %d", label, ret);
+		return HTTP_500_INTERNAL_SERVER_ERROR;
+	}
+
+	return 0;
+}
+
+/* PATCH of any member */
+static int mux_patch(struct http_resource_user_data *user_data, const char *label)
+{
+	struct redfish_mux_patch payload;
+	struct mux *m = mux_find(label);
+	char message[96];
+	int ret;
+
+	if (!m)
+		return HTTP_404_NOT_FOUND;
+
+	memset(&payload, 0, sizeof(payload));
+	ret = json_obj_parse(user_data->data_buffer, user_data->data_len,
+			     mux_patch_descr, ARRAY_SIZE(mux_patch_descr), &payload);
+	if (ret < 0)
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST, "Base.1.8.MalformedJSON",
+				     "The request body is not valid JSON");
+	if (!payload.route)
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST, "Base.1.8.PropertyMissing",
+				     "Route is the property to PATCH");
+
+	ret = mux_route_set(m, payload.route);
+	if (ret == -EINVAL) {
+		snprintf(message, sizeof(message), "Mux %s has no route %s", label, payload.route);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyValueNotInList", message);
+	}
+	if (ret == -EBUSY) {
+		/* Told without the lock: the holder may have let go since, and the lines moved */
+		const char *owner = mux_owner(m), *active = mux_active_route(m);
+
+		snprintf(message, sizeof(message), "Mux %s is held on %s by %s", label,
+			 active ? active : "no route", owner ? owner : "a subsystem");
+		return redfish_error(user_data, HTTP_409_CONFLICT, "Base.1.8.ResourceInUse", message);
+	}
+	if (ret) {
+		snprintf(message, sizeof(message), "Mux %s: route %s failed (err=%d)", label,
+			 payload.route, ret);
+		return redfish_error(user_data, HTTP_500_INTERNAL_SERVER_ERROR,
+				     "Base.1.8.GeneralError", message);
+	}
+
+	return 0;
+}
+
+#define MUX_RESOURCE(node)	UTIL_CAT(mux_resource_, DT_DEP_ORD(node))
+#define MUX_GET(node)		UTIL_CAT(mux_get_, DT_DEP_ORD(node))
+#define MUX_PATCH(node)		UTIL_CAT(mux_patch_, DT_DEP_ORD(node))
+
+#define MUX_RESOURCE_DEFINE(node)						\
+static int MUX_GET(node)(struct http_resource_user_data *user_data)		\
+{										\
+	return mux_get(user_data, DT_PROP(node, label), MUX_URL(node));		\
+}										\
+static int MUX_PATCH(node)(struct http_resource_user_data *user_data)		\
+{										\
+	return mux_patch(user_data, DT_PROP(node, label));			\
+}										\
+REDFISH_HANDLER(MUX_RESOURCE(node), MUX_URL(node),				\
+		true, /* require auth */					\
+		MUX_GET(node), MUX_PATCH(node), NULL)
+
+DT_FOREACH_STATUS_OKAY(wallabmc_mux, MUX_RESOURCE_DEFINE)
+#endif /* CONFIG_APP_MUXES */
 
 /*** /redfish/v1/Systems ***/
 /* GET /redfish/v1/Systems */

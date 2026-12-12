@@ -346,6 +346,18 @@ config APP_SENSORS
 	select SENSOR
 	select ADC
 
+config APP_MUXES
+	bool "Board signal muxes"
+	default y
+	depends on DT_HAS_WALLABMC_MUX_ENABLED
+	select MUX
+	help
+	  Route the board's signal muxes, the wallabmc,mux nodes of the
+	  devicetree: a host UART between the BMC, a USB bridge and a header,
+	  a boot flash between the SoC and the BMC, and so on. Each takes
+	  its saved route at boot, or its default, and the mux shell command
+	  and Redfish change it.
+
 config REDFISH
 	bool "Redfish server"
 	default y
@@ -598,6 +610,11 @@ config POWEROFF
 	bool
 	default y if HAS_POWEROFF
 
+# The sequencer logs each step of a power on at debug level
+module = WALLABMC_POWER
+module-str = host power sequencer
+source "subsys/logging/Kconfig.template.log_config"
+
 config APP_HOST_POWER_PULSE
 	bool "Host power pin uses momentary-button (pulse) semantics"
 	default n
@@ -772,6 +789,18 @@ config APP_STACK_DEBUG
 	select THREAD_NAME
 	select THREAD_ANALYZER
 	select THREAD_ANALYZER_RUN_UNLOCKED
+
+config APP_BOARD_TEST
+	bool "Shell commands for the board validation build"
+	depends on SHELL
+	help
+	  jtag loop and console loop, which drive the links to the host
+	  through a jumper at their far end; nor id, nor fill and nor
+	  verify, a NOR flash's JEDEC ID and the whole of it erased,
+	  written with a pattern and read back; and nor read, which reads
+	  a SPI NOR at a clock rate of its own, for
+	  scripts/bringup/board-test.py. The board-test snippet sets it;
+	  not for a production image.
 
 config APP_CONSOLE_LOGGER
 	bool "Console logger (capture the wallabmc,console-uart UARTs)"

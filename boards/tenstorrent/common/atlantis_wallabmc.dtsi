@@ -16,9 +16,8 @@
 	 * and up in the order of the nodes. The Ascalon CPU (SoC port
 	 * JTAG1) is the default: it comes first and so takes the port
 	 * OpenOCD users already know, and the RCPU (JTAG0) follows on
-	 * 7778. Each daemon drives its mux selects to 01 (MCU) only while
-	 * a client is connected; between sessions the SLT leaves them to
-	 * SW2/SW3 and the EVB overlay parks them at 00 (FT4232 U73).
+	 * 7778. Each chain is behind one of the JTAG muxes below, which
+	 * its daemon holds on bmc only while a client is connected.
 	 */
 	jtag_ascalon: jtag-ascalon {
 		compatible = "wallabmc,jtag-gpio";
@@ -28,8 +27,8 @@
 		tdi-gpios = <&gpiog 11 GPIO_ACTIVE_HIGH>;
 		tdo-gpios = <&gpiog 12 GPIO_PULL_UP>;
 		trst-gpios = <&gpiog 13 GPIO_ACTIVE_LOW>;
-		select = <&sys_jtag1_sel0 &sys_jtag1_sel1>;
-		select-mcu = <1>;
+		mux = <&ascalon_jtag>;
+		mux-route = "bmc";
 	};
 
 	jtag_rcpu: jtag-rcpu {
@@ -40,8 +39,49 @@
 		tdi-gpios = <&gpiof 13 GPIO_ACTIVE_HIGH>;
 		tdo-gpios = <&gpiof 14 GPIO_PULL_UP>;
 		trst-gpios = <&gpiof 15 GPIO_ACTIVE_LOW>;
-		select = <&sys_jtag0_sel0 &sys_jtag0_sel1>;
-		select-mcu = <1>;
+		mux = <&rcpu_jtag>;
+		mux-route = "bmc";
+	};
+
+	/*
+	 * SoC JTAG1 (Ascalon) and JTAG0 (RCPU) through SN74CB3Q3253 muxes
+	 * with the UART muxes' select encoding, SYS_JTAG1_SEL1:SEL0
+	 * (PA12:PA11) and SYS_JTAG0_SEL1:SEL0 (PA6:PA5): 00 the FT4232 U73,
+	 * 01 the MCU, 10 the headers J73 and J40, 11 nothing, which floats
+	 * the SoC's JTAG inputs and so is no route. Both lines active high,
+	 * so the inactive state is usb, the default: the USB path works
+	 * whenever no BMC JTAG session holds the mux on bmc. The SLT's DIP
+	 * switches SW3 and SW2 on the selects count only through MCUboot;
+	 * the EVB, which has none, hogs the lines to 00 for it.
+	 */
+	ascalon_jtag_mux: ascalon-jtag-mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		#mux-state-cells = <1>;
+		mux-gpios = <&gpioa 11 GPIO_ACTIVE_HIGH>, <&gpioa 12 GPIO_ACTIVE_HIGH>;
+	};
+
+	ascalon_jtag: ascalon-jtag-mux {
+		compatible = "wallabmc,mux";
+		label = "JtagAscalon";
+		mux-states = <&ascalon_jtag_mux 0>, <&ascalon_jtag_mux 1>, <&ascalon_jtag_mux 2>;
+		mux-state-names = "usb", "bmc", "header";
+		default-route = "usb";
+	};
+
+	rcpu_jtag_mux: rcpu-jtag-mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		#mux-state-cells = <1>;
+		mux-gpios = <&gpioa 5 GPIO_ACTIVE_HIGH>, <&gpioa 6 GPIO_ACTIVE_HIGH>;
+	};
+
+	rcpu_jtag: rcpu-jtag-mux {
+		compatible = "wallabmc,mux";
+		label = "JtagRcpu";
+		mux-states = <&rcpu_jtag_mux 0>, <&rcpu_jtag_mux 1>, <&rcpu_jtag_mux 2>;
+		mux-state-names = "usb", "bmc", "header";
+		default-route = "usb";
 	};
 
 	/*
@@ -115,20 +155,77 @@
 	 * nodes. SoC UART1 carries the Ascalon OpenSBI/Linux console and
 	 * is the default: it comes first and so keeps port 22. SoC UART0
 	 * carries the RCPU boot ROM and HILT console and follows on 23.
-	 * Both muxes share the selects, so each node names the same line.
+	 * Both are behind the Uart mux below, on the MCU by default.
 	 */
 	console_host: console-host {
 		compatible = "wallabmc,console-uart";
 		label = "Host";
 		uart = <&usart3>;
-		mux-select = <&sys_uart_sel0>;
+		mux = <&host_uart>;
+		mux-route = "bmc";
 	};
 
 	console_rcpu: console-rcpu {
 		compatible = "wallabmc,console-uart";
 		label = "RCPU";
 		uart = <&usart2>;
-		mux-select = <&sys_uart_sel0>;
+		mux = <&host_uart>;
+		mux-route = "bmc";
+	};
+
+	/*
+	 * SoC UART0 and UART1 through the SN74CB3Q3253 muxes U82 and U83,
+	 * which share the selects SYS_UART_SEL1:SEL0 (PD14:PD15): 00 the
+	 * FT4232 USB bridge U73, 01 the MCU, 10 the headers, 11 nothing.
+	 * SEL0 is listed active low so that the lines' inactive state,
+	 * where the driver parks them at boot, is 01, the BMC. A route's
+	 * value is the lines' logical levels, bit 0 SEL0: usb is 1 (SEL0
+	 * low) and header 3 (SEL0 low, SEL1 high). The SEL1 hog below holds
+	 * the MCU through MCUboot.
+	 */
+	host_uart_mux: host-uart-mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		#mux-state-cells = <1>;
+		mux-gpios = <&gpiod 15 GPIO_ACTIVE_LOW>, <&gpiod 14 GPIO_ACTIVE_HIGH>;
+	};
+
+	host_uart: host-uart-mux {
+		compatible = "wallabmc,mux";
+		label = "Uart";
+		mux-states = <&host_uart_mux 0>, <&host_uart_mux 1>, <&host_uart_mux 3>;
+		mux-state-names = "bmc", "usb", "header";
+		default-route = "bmc";
+	};
+
+	/*
+	 * The boot flash MX25L12833F U19 through the TS3A27518E mux U21: EN
+	 * (PE5) high isolates it; with EN low, IN1 and IN2 (PE6, PE7) both
+	 * low give it to the SoC and both high to the MCU QUADSPI, and they
+	 * must never differ, which splits the bus. EN is the driver's enable,
+	 * active low, and the mux has an off state: a change of route opens
+	 * the mux before the selects move, and off is EN high with IN1 and
+	 * IN2 where they were. The driver parks EN high when it starts, until
+	 * the hog below puts it low again, while the SoC is in reset; the
+	 * selects' inactive state is the SoC's, which the hogs hold through
+	 * MCUboot too.
+	 */
+	boot_flash_mux: boot-flash-mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		#mux-state-cells = <1>;
+		mux-gpios = <&gpioe 6 GPIO_ACTIVE_HIGH>, <&gpioe 7 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&gpioe 5 GPIO_ACTIVE_LOW>;
+	};
+
+	boot_flash: boot-flash-mux {
+		compatible = "wallabmc,mux";
+		label = "BootFlash";
+		mux-states = <&boot_flash_mux 0>, <&boot_flash_mux 3>;
+		mux-state-names = "soc", "bmc";
+		off-state;
+		default-route = "soc";
+		host-route = "soc";
 	};
 
 	/*
@@ -160,8 +257,9 @@
 };
 
 /*
- * Fixed defaults. SYS_UART_SEL1 low so that SEL0 alone picks the FT4232
- * (0) or the MCU (1) for SoC UART0/UART1. The boot flash and SD slot S2
+ * Levels held from MCUboot on, which runs no mux driver, until the muxes
+ * above take their routes. SYS_UART_SEL1 low so that SEL0 alone, pulled
+ * up, picks the MCU for SoC UART0/UART1. The boot flash and SD slot S2
  * muxes power up isolated; give both to the SoC. The SoC handshakes
  * (OTP_PWRRDY, PWR1_GD, PWR2_GD) must stay low until a power sequencer
  * knows the rails are good.
@@ -175,10 +273,16 @@
 };
 
 &gpioe {
+	/*
+	 * The enable as the mux driver has it, active low, and driven active: a
+	 * hog configures its pin after the driver, and with the other polarity
+	 * would undo the inversion the driver set, so that connecting would
+	 * isolate.
+	 */
 	qspi_mux_en_hog: qspi_mux_en_hog {
 		gpio-hog;
-		gpios = <5 GPIO_ACTIVE_HIGH>;
-		output-low;
+		gpios = <5 GPIO_ACTIVE_LOW>;
+		output-high;
 	};
 	qspi_mux_in1_hog: qspi_mux_in1_hog {
 		gpio-hog;

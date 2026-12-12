@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# The board validation build: WallaBMC with the Zephyr gpio, i2c, spi and
+# flash shells, so that scripts/bringup/board-test.py can drive and read the MCU's
+# pins and buses from the BMC shell. Not for a production image: the shells
+# drive pins behind the firmware's back. See docs/board-test.md.
+#
+# With sysbuild the snippet goes to the application alone, MCUboot has no
+# shell for it:
+#
+#   west build --sysbuild -b atlantis_slt_mcu -- -Dwallabmc_SNIPPET=board-test
+
+name: board-test
+description: Board validation build with the gpio, i2c, spi and flash shells
+
+append:
+  EXTRA_CONF_FILE: board-test.conf
+
+boards:
+  /atlantis_(slt|evb)_mcu/.*/:
+    append:
+      EXTRA_CONF_FILE: atlantis.conf
+      EXTRA_DTC_OVERLAY_FILE: atlantis.overlay
+  /nucleo_f7.*/:
+    append:
+      EXTRA_CONF_FILE: nucleo.conf
+  nucleo_f767zi/stm32f767xx/atlantis:
+    append:
+      EXTRA_CONF_FILE: nucleo_atlantis.conf
+      EXTRA_DTC_OVERLAY_FILE: nucleo_atlantis.overlay

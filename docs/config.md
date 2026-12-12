@@ -54,7 +54,12 @@ default. If the key is missing or invalid, a new one is generated. If the
 certificate is missing or unusable, a new one is issued. Either way the
 new one is saved. Missing extra names are left empty, and invalid ones
 are deleted. See [What's checked at
-boot](https-certificates.md#whats-checked-at-boot).
+boot](https-certificates.md#whats-checked-at-boot). The host consoles'
+baud rates are one item, loaded by `console_logger.c`, which holds only
+the consoles off their devicetree rate, so a console left alone follows
+a change of it. The routes of the board's muxes are another item of the
+same shape, loaded by `muxes.c`, holding the muxes off their devicetree
+default.
 
 Changing a setting rewrites only its item. NVS never overwrites in place:
 a write appends a new copy of the item, and a delete appends a record

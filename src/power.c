@@ -11,12 +11,13 @@
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 
-#define LOG_LEVEL CONFIG_LOG_DEFAULT_LEVEL
+#define LOG_LEVEL CONFIG_WALLABMC_POWER_LOG_LEVEL
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(wallabmc_power);
 
 #include "config.h"
 #include "main.h"
+#include "muxes.h"
 #include "power.h"
 
 #define GPIO_POWER_1 DT_ALIAS(power_gpio_1)
@@ -722,6 +723,12 @@ static int power_on(void)
 	if (system_power_state) {
 		LOG_INF("System Power State already: ON");
 		return 0;
+	}
+
+	/* A mux the host needs, held elsewhere: the holder would lose it */
+	ret = muxes_host_power_check();
+	if (ret < 0) {
+		return ret;
 	}
 
 	/* Still reachable after power_init() failed: main() carries on */

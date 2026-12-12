@@ -1,0 +1,24 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * The variant's SPI NOR, disabled in boards/nucleo_f767zi_atlantis.overlay
+ * since not every Nucleo has it wired, with the partition the flash check
+ * erases and rewrites: the top 256 KiB, above the DFU partitions.
+ */
+&nor_flash {
+	status = "okay";
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		board_test_partition: partition@fc0000 {
+			label = "board-test";
+			reg = <0xfc0000 DT_SIZE_K(256)>;
+		};
+	};
+};

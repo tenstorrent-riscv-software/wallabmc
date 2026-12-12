@@ -26,6 +26,12 @@ static const uint8_t index_html_gz[] = {
 BUILD_ASSERT(sizeof(index_html_gz) < 16384,
              "index.html.gz is >= 16KiB, which may fail due to issues with Zephyr's HTTP/2 server");
 
+static const uint8_t script_js_gz[] = {
+#include "script.js.gz.inc"
+};
+BUILD_ASSERT(sizeof(script_js_gz) < 16384,
+             "script.js.gz is >= 16KiB, which may fail due to issues with Zephyr's HTTP/2 server");
+
 static struct http_resource_detail_static index_html_gz_resource_detail = {
 	.common = {
 			.type = HTTP_RESOURCE_TYPE_STATIC,
@@ -35,6 +41,17 @@ static struct http_resource_detail_static index_html_gz_resource_detail = {
 		},
 	.static_data = index_html_gz,
 	.static_data_len = sizeof(index_html_gz),
+};
+
+static struct http_resource_detail_static script_js_gz_resource_detail = {
+	.common = {
+			.type = HTTP_RESOURCE_TYPE_STATIC,
+			.bitmask_of_supported_http_methods = BIT(HTTP_GET),
+			.content_encoding = "gzip",
+			.content_type = "text/javascript",
+		},
+	.static_data = script_js_gz,
+	.static_data_len = sizeof(script_js_gz),
 };
 
 static const uint8_t logo_png[] = {
@@ -67,6 +84,8 @@ static struct http_resource_detail_static favicon_png_resource_detail = {
 
 ALL_HTTP_RESOURCE_DEFINE(index_html_gz_resource, "/",
 			 &index_html_gz_resource_detail);
+ALL_HTTP_RESOURCE_DEFINE(script_js_gz_resource, "/script.js",
+			 &script_js_gz_resource_detail);
 ALL_HTTP_RESOURCE_DEFINE(logo_png_resource, "/logo.png",
 			 &logo_png_resource_detail);
 ALL_HTTP_RESOURCE_DEFINE(favicon_png_resource, "/favicon.png",

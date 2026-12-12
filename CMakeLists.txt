@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 list(APPEND BOARD_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
+# Snippets are looked for under SNIPPET_ROOT, the modules and the Zephyr
+# tree, not the application: snippets/ here needs the root
+list(APPEND SNIPPET_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
 cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
@@ -71,6 +74,10 @@ target_sources_ifdef(CONFIG_APP_SENSORS app PRIVATE
 	src/sensors.c
 )
 
+target_sources_ifdef(CONFIG_APP_MUXES app PRIVATE
+	src/muxes.c
+)
+
 target_sources_ifdef(CONFIG_APP_BLOCKING_WORKQUEUE app PRIVATE
 	src/workq.c
 )
@@ -135,6 +142,10 @@ target_sources_ifdef(CONFIG_CONSOLE_BRIDGE app PRIVATE
 	src/console_bridge.c
 )
 
+target_sources_ifdef(CONFIG_APP_BOARD_TEST app PRIVATE
+	src/board_test.c
+)
+
 target_sources_ifdef(CONFIG_APP_WEB_TERMINAL_HOST_SERIAL app PRIVATE
 	src/console_bridge_ws.c
 )
@@ -163,6 +174,7 @@ endif()
 if(CONFIG_APP_WEB)
   foreach(web_resource
     index.html
+    script.js
   )
     generate_inc_file_for_target(app
       static_web_resources/${web_resource}

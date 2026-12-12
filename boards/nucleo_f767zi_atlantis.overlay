@@ -7,7 +7,38 @@
         compatible = "wallabmc,console-uart";
         label = "RCPU";
         uart = <&usart2>;
+        mux = <&host_uart>;
+        mux-route = "bmc";
     };
+
+    /*
+     * A Uart mux as Atlantis has, with the two consoles behind it, on
+     * two pins nothing on the Nucleo uses: PF12 and PF13, Arduino D8
+     * and D7. Nothing is wired to them, so the consoles work on every
+     * route; a route other than bmc only has them report that they do
+     * not reach the BMC. It shows the mux in the shell, Redfish,
+     * wallabmctl and the web terminal. Both lines low, as the driver
+     * leaves them at boot, is bmc.
+     */
+    host_uart_mux: host-uart-mux-controller {
+        compatible = "gpio-mux";
+        #mux-control-cells = <0>;
+        #mux-state-cells = <1>;
+        mux-gpios = <&gpiof 12 GPIO_ACTIVE_HIGH>, <&gpiof 13 GPIO_ACTIVE_HIGH>;
+    };
+
+    host_uart: host-uart-mux {
+        compatible = "wallabmc,mux";
+        label = "Uart";
+        mux-states = <&host_uart_mux 0>, <&host_uart_mux 1>, <&host_uart_mux 2>;
+        mux-state-names = "bmc", "usb", "header";
+        default-route = "bmc";
+    };
+};
+
+&console_host {
+    mux = <&host_uart>;
+    mux-route = "bmc";
 };
 
 &usart2 {
@@ -54,16 +85,19 @@
     };
 };
 
-#if 0
 /*
  * Atlantis uses SPI NOR for the image-1 and image-scratch partitions for
- * over the air wallabmc firmware updates (DFU).
+ * over the air wallabmc firmware updates (DFU). The Nucleo's chip is on
+ * spi1, PB3 SCK, PB4 MISO and PB5 MOSI (CN7 D23, D25 and D22) with PD14
+ * (D10), Zephyr's chip select for spi1, as its select. Not every
+ * Nucleo has it wired, so it stays disabled here, where the board-test
+ * snippet can enable it for its flash check, and the DFU partitions are
+ * left out. For DFU enable the chip and the partitions below, with the
+ * options in boards/nucleo_f767zi_atlantis.conf.
  */
 &spi1 {
-    status = "okay";
     pinctrl-0 = <&spi1_sck_pb3 &spi1_miso_pb4 &spi1_mosi_pb5>;
     pinctrl-names = "default";
-    cs-gpios = <&gpiod 14 GPIO_ACTIVE_LOW>;
 
     nor_flash: spi-nor-flash@0 {
         /*
@@ -77,10 +111,14 @@
         has-dpd;
         t-enter-dpd = <3000>;
         t-exit-dpd = <30000>;
+        status = "disabled";
     };
 };
 
+#if 0
 &nor_flash {
+    status = "okay";
+
     partitions {
         compatible = "fixed-partitions";
         #address-cells = <1>;

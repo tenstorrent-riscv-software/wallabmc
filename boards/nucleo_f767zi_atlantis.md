@@ -14,6 +14,25 @@ See [nucleo_f7.md](nucleo_f7.md) for the consoles. The variant has a second
 host console, as Atlantis has: "RCPU" on USART2 (PD5 TX, PD6 RX), on TCP
 port 23 and at `/console/rcpu`.
 
+It also has a `Uart` mux as Atlantis has, with both host consoles behind
+it, driven by two pins nothing else on the Nucleo uses: PF12 and PF13,
+Arduino D8 and D7. Nothing is wired to them. The mux shows in the `mux`
+shell command, Redfish, wallabmctl and the web terminal, and routing it
+to `usb` or `header` only has the consoles report that they do not reach
+the BMC; they keep working.
+
+### SPI NOR
+
+Atlantis keeps the `image-1` and `image-scratch` partitions of a firmware
+update on a SPI NOR, and a Nucleo can carry one too: a 16 MB chip on
+`spi1`, SCK, MISO and MOSI on CN7 D23, D25 and D22 (PB3, PB4 and PB5),
+chip select on D10 (PD14). Not every
+Nucleo has it wired, so `boards/nucleo_f767zi_atlantis.overlay` leaves
+the `nor_flash` node disabled and the partitions out; the `#if 0` block
+there and the options in `boards/nucleo_f767zi_atlantis.conf` enable
+them for DFU. The board validation build enables the chip by itself and
+checks it: see [Board validation](../docs/board-test.md).
+
 ### Building
 ```
 cd wallabmc

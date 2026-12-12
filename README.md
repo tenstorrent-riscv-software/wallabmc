@@ -235,6 +235,15 @@ Boards with one console have "Host", on port 22 and
 /console/rcpu. See
 [the bindings](dts/bindings/).
 
+A console's UART runs at its node's ``current-speed`` until a rate is set
+for it: ``console baud RCPU 115200`` in the BMC shell, a PATCH of
+``BitRate`` on its SerialInterface, the rate selector on its web terminal,
+or its menu in wallabmctl. The BMC keeps the rate across reboots, and
+``console`` lists the consoles with their rates. The SerialInterface
+reports the rate in ``Oem.WallaBMC.BaudRate``, with the devicetree's in
+``DefaultBaudRate``; ``BitRate`` carries only the rates the schema names,
+up to 230400, and takes any number in a PATCH.
+
 ### Console history
 
 Add ``?history=1`` to the websocket URL to first get the console output the BMC
@@ -251,9 +260,13 @@ the node's ``label`` in lower case, which takes the admin password like the
 consoles; ``CONFIG_JTAG_SERVER_TCP`` and ``CONFIG_JTAG_SERVER_WS`` build each
 in, as ``CONFIG_CONSOLE_BRIDGE`` and ``CONFIG_APP_WEB_TERMINAL_HOST_SERIAL`` do
 for the consoles, the raw TCP port off by default where the websocket is
-built. Redfish lists the chains in the manager's NetworkProtocol under
-``Oem.WallaBMC.JTAG``, each with its name, whether it is served, the path of
-its websocket and, with ``CONFIG_JTAG_SERVER_TCP``, its port:
+built. A chain behind a board mux, as both of the Atlantis boards' are,
+has the mux held on its route to the BMC for the length of a session, the
+chain's name as the mux's ``Owner`` (see Board muxes), and on the route
+chosen for it between sessions. Redfish lists the chains in the manager's
+NetworkProtocol under ``Oem.WallaBMC.JTAG``, each with its name, whether
+it is served, the path of its websocket and, with ``CONFIG_JTAG_SERVER_TCP``,
+its port:
 
 ```
 $ curl -sk -u admin:$PW https://wallabmc.local.net/redfish/v1/Managers/bmc/NetworkProtocol | jq .Oem.WallaBMC.JTAG
@@ -292,7 +305,9 @@ actions, a BMC reboot and a firmware update, and brings the host consoles,
 the BMC shell and the JTAG chains from their websockets to local TCP ports,
 where a terminal, a YMODEM sender or OpenOCD can use them over the one
 secure connection to the BMC. It can also log a console to a file and serve
-a YMODEM receiver on the host with a file armed in advance.
+a YMODEM receiver on the host with a file armed in advance, sets a
+console's baud rate, and it lists the board's muxes (see Board muxes) and
+routes them.
 
 ```
 export WALLABMC_PASSWORD=<password>
@@ -303,6 +318,65 @@ nc 127.0.0.1 5001
 
 The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for; a BMC that
 serves no HTTPS is given as ``http://<addr>``.
+
+### Board muxes
+
+Each ``wallabmc,mux`` devicetree node is a signal mux on the board that
+the BMC routes: the Atlantis boards have "Uart", which routes both SoC
+UARTs between the BMC (``bmc``), the FT4232 USB bridge (``usb``) and
+the headers (``header``); "JtagAscalon" and "JtagRcpu", which route
+each JTAG chain the same way, ``usb`` by default; "BootFlash", which
+gives the boot flash to the SoC (``soc``) or the BMC (``bmc``) or
+isolates it (``off``); the mux on SD slot S2 is the card writer's, not
+one of these. The P550 has "Uart", ``bmc`` or ``usb``. Each mux takes
+its saved route at boot, or its devicetree default, and keeps a change
+across reboots;
+``config clear_and_reboot`` restores the defaults. A mux the host needs
+on one route, the boot flash on ``soc``, says so in its devicetree
+``host-route``: ``power on`` is refused while a subsystem holds it
+elsewhere, and logs a warning when it was routed elsewhere, since the
+host may boot some other way. On the BMC shell,
+``mux`` lists the muxes, ``mux Uart`` shows one and ``mux Uart usb``
+routes it. Redfish lists them under
+``/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes``, linked from the
+manager's ``Oem.WallaBMC.Muxes``, each with its ``Routes``, ``Route``
+and ``DefaultRoute``, and a PATCH of ``Route`` moves it; the web UI's
+System page has the same as a table, a selector a mux:
+
+```
+curl -k -u admin:admin -X PATCH -H 'Content-Type: application/json' \
+     -d '{"Route": "usb"}' https://<bmc>/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/Uart
+```
+
+A console whose UART is routed away from the BMC stays listed and
+logging, and sees nothing until the UART comes back; its
+SerialInterface says so, in ``Oem.WallaBMC``: ``Mux``, a link to the
+mux, ``MuxRoute``, the route that reaches the BMC, and ``Connected``,
+whether the mux is on it, and the web UI's terminal notes it when
+opened.
+
+A subsystem that needs a route for a while holds the mux on it: the
+member then shows ``ActiveRoute``, the route the lines are on, and
+``Owner``, the holder's name, ``Route`` stays the choice the mux goes
+back to, and the PATCH is refused with 409 until the holder lets go.
+The shell's listing says the same. See [the bindings](dts/bindings/).
+
+### Board validation
+
+``scripts/bringup/board-test.py`` checks a board's MCU pins and buses through the
+BMC shell, over the network or the console UART: the inputs' idle levels, each mux's select lines on every
+route, the DIP switches, the spare pins at their test points, the I2C
+buses and what answers on them, the boot flash or the Nucleo variant's
+NOR identified, written and, on request, erased and rewritten whole, the
+NOR at rising SPI clocks, the TMP117's alert
+made and seen, the JTAG chains and
+host console UARTs looped at the socket and the UARTs wired to each
+other, the muxes' USB and header routes looped from the bench PC, the
+host power sequence with
+the PMICs' view of it, the MCU's die temperature and its reset button. It
+needs the BMC built with the ``board-test`` snippet, which adds Zephyr's
+``gpio``, ``i2c``, ``spi``, ``flash`` and ``kernel`` shells. See
+[Board validation](docs/board-test.md).
 
 ### HTTPS certificates
 
