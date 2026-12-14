@@ -11,6 +11,12 @@
  * lines, by the muxes' labels, so a saved route survives the nodes being
  * reordered, one for a mux the board no longer has is dropped, and a mux
  * left alone follows a change of its default.
+ *
+ * A subsystem that needs a route for a while holds the mux: the lines
+ * go to its route and the mux is its, named as the owner, until it
+ * releases them, when the lines return to the route chosen. A hold is
+ * never saved, and the shell and Redfish refuse to move a held mux
+ * rather than queue the change.
  */
 
 #include <zephyr/kernel.h>
@@ -62,6 +68,7 @@ DT_FOREACH_STATUS_OKAY(wallabmc_mux, MUX_ROUTES_DEFINE)
 	.nroutes = ARRAY_SIZE(MUX_ROUTES(node)),				\
 	.default_route = DT_PROP_OR(node, default_route, NULL),			\
 	.off = DT_PROP(node, off_state),						\
+	.wanted = -1,								\
 	.route = -1,								\
 },
 
@@ -69,7 +76,7 @@ struct mux muxes[NMUX] = {
 	DT_FOREACH_STATUS_OKAY(wallabmc_mux, MUX_DEFINE)
 };
 
-/* Over a route change and its saving */
+/* Over a route change, a hold or a release, and the saving */
 static K_MUTEX_DEFINE(muxes_lock);
 
 struct mux *mux_find(const char *name)
@@ -107,9 +114,40 @@ static int default_index(const struct mux *m)
 	return i < 0 ? 0 : i;
 }
 
+bool mux_has_route(const struct mux *m, const char *route)
+{
+	return route_index(m, route) >= 0;
+}
+
 const char *mux_route(const struct mux *m)
 {
-	return m->route < 0 ? NULL : mux_route_name(m, m->route);
+	return m->wanted < 0 ? NULL : mux_route_name(m, m->wanted);
+}
+
+const char *mux_active_route(const struct mux *m)
+{
+	int i;
+
+	/* Under the lock: a route change that fails sets it to -1 on its way */
+	k_mutex_lock(&muxes_lock, K_FOREVER);
+	i = m->route;
+	k_mutex_unlock(&muxes_lock);
+
+	return i < 0 ? NULL : mux_route_name(m, i);
+}
+
+const char *mux_owner(const struct mux *m)
+{
+	return m->owner;
+}
+
+void mux_status(const struct mux *m, const char **route, const char **active, const char **owner)
+{
+	k_mutex_lock(&muxes_lock, K_FOREVER);
+	*route = mux_route(m);
+	*active = m->route < 0 ? NULL : mux_route_name(m, m->route);
+	*owner = m->owner;
+	k_mutex_unlock(&muxes_lock);
 }
 
 const char *mux_default_route(const struct mux *m)
@@ -140,25 +178,38 @@ static int mux_lines(struct mux *m, int i)
 	return mux_state_apply(r->dev, r->state);
 }
 
-static int mux_apply(struct mux *m, int i)
+/* Put the lines on route i: 0 with the mux there, or the error, the lines on no route */
+static int mux_lines_set(struct mux *m, int i)
 {
-	const char *route = mux_route_name(m, i);
-	int rc;
+	int rc = mux_lines(m, i);
 
-	rc = mux_lines(m, i);
 	if (rc) {
 		/* The driver sets the lines one at a time: they may be on no route now */
-		LOG_ERR("%s: route %s failed: %d", m->name, route, rc);
+		LOG_ERR("%s: route %s failed: %d", m->name, mux_route_name(m, i), rc);
 		m->route = -1;
 		return rc;
 	}
 	m->route = i;
-	LOG_INF("%s: %s", m->name, route);
 
 	return 0;
 }
 
-/* Save the routes that are off their default, or nothing when none is */
+/* Put the lines on route i, for the owner or for nobody, and say so */
+static int mux_apply(struct mux *m, int i, const char *owner)
+{
+	int rc = mux_lines_set(m, i);
+
+	if (rc)
+		return rc;
+	if (owner)
+		LOG_INF("%s: %s for %s", m->name, mux_route_name(m, i), owner);
+	else
+		LOG_INF("%s: %s", m->name, mux_route_name(m, i));
+
+	return 0;
+}
+
+/* Save the routes chosen that are off their default, or nothing when none is */
 static int muxes_save(void)
 {
 	char buf[MUX_SAVED_MAX];
@@ -168,10 +219,10 @@ static int muxes_save(void)
 		const struct mux *m = &muxes[i];
 		int n;
 
-		if (m->route < 0 || m->route == default_index(m))
+		if (m->wanted < 0 || m->wanted == default_index(m))
 			continue;
 		n = snprintf(buf + len, sizeof(buf) - len, "%s=%s\n",
-			     m->name, mux_route_name(m, m->route));
+			     m->name, mux_route_name(m, m->wanted));
 		if (n < 0 || len + n >= sizeof(buf))
 			return -ENOSPC;
 		len += n;
@@ -249,6 +300,7 @@ int muxes_init(void)
 		}
 		if (m->default_route && route_index(m, m->default_route) < 0)
 			LOG_ERR("%s: default route %s does not exist", m->name, m->default_route);
+		m->wanted = wanted[i] >= 0 ? wanted[i] : default_index(m);
 		if (!m->ready) {
 			rc = -ENODEV;
 			continue;
@@ -258,9 +310,9 @@ int muxes_init(void)
 		 * depends on the mux: taking it does not open the mux first. A
 		 * default of Off is applied, whatever a hog connected.
 		 */
-		if (m->off && wanted[i] < 0 && default_index(m) < m->nroutes)
-			m->route = default_index(m);
-		if (mux_apply(m, wanted[i] >= 0 ? wanted[i] : default_index(m)))
+		if (m->off && m->wanted == default_index(m) && m->wanted < m->nroutes)
+			m->route = m->wanted;
+		if (mux_apply(m, m->wanted, NULL))
 			rc = -EIO;
 	}
 
@@ -278,26 +330,86 @@ int mux_route_set(struct mux *m, const char *route)
 		return -ENODEV;
 
 	k_mutex_lock(&muxes_lock, K_FOREVER);
-	rc = mux_apply(m, i);
-	if (!rc)
-		rc = muxes_save();
+	if (m->owner) {
+		rc = -EBUSY;
+	} else {
+		rc = mux_apply(m, i, NULL);
+		if (!rc) {
+			int saved;
+
+			m->wanted = i;
+			saved = muxes_save();
+			if (saved) {
+				/* The route is made, which is what was asked: say so, and that it will not last */
+				LOG_ERR("%s: route %s not saved, it will not survive a reboot: %d",
+					m->name, route, saved);
+			}
+		}
+	}
 	k_mutex_unlock(&muxes_lock);
 
 	return rc;
 }
 
-/* One line: the route, and the routes */
-static void mux_show(const struct shell *sh, const struct mux *m)
+int mux_hold(struct mux *m, const char *route, const char *owner)
 {
-	int route;
+	int i = route_index(m, route);
+	int rc;
+
+	if (i < 0)
+		return -EINVAL;
+	if (!m->ready)
+		return -ENODEV;
 
 	k_mutex_lock(&muxes_lock, K_FOREVER);
-	route = m->route;
+	if (m->owner) {
+		rc = -EBUSY;
+	} else {
+		rc = mux_apply(m, i, owner);
+		if (!rc)
+			m->owner = owner;
+	}
 	k_mutex_unlock(&muxes_lock);
+
+	return rc;
+}
+
+void mux_release(struct mux *m)
+{
+	k_mutex_lock(&muxes_lock, K_FOREVER);
+	if (!m->owner) {
+		LOG_WRN("%s: released, route unchanged", m->name);
+	} else {
+		const char *owner = m->owner;
+
+		m->owner = NULL;
+		if (!mux_lines_set(m, m->wanted))
+			LOG_INF("%s: released by %s, route reverted to %s", m->name, owner,
+				mux_route_name(m, m->wanted));
+	}
+	k_mutex_unlock(&muxes_lock);
+}
+
+/* One line: the route chosen, the routes, and where the lines are when that differs */
+static void mux_show(const struct shell *sh, const struct mux *m)
+{
+	const char *where, *owner;
+	int wanted, active;
+
+	k_mutex_lock(&muxes_lock, K_FOREVER);
+	wanted = m->wanted;
+	active = m->route;
+	owner = m->owner;
+	k_mutex_unlock(&muxes_lock);
+	where = active < 0 ? "no route" : mux_route_name(m, active);
 	shell_fprintf(sh, SHELL_NORMAL, "%-12s %-10s of", m->name,
-		      route < 0 ? "no route" : mux_route_name(m, route));
+		      wanted < 0 ? "-" : mux_route_name(m, wanted));
 	for (int i = 0; i < mux_route_count(m); i++)
 		shell_fprintf(sh, SHELL_NORMAL, " %s", mux_route_name(m, i));
+	if (owner)
+		shell_fprintf(sh, SHELL_NORMAL, ", on %s for %s", where, owner);
+	else if (active != wanted)
+		shell_fprintf(sh, SHELL_NORMAL, ", lines on %s", where);
 	shell_fprintf(sh, SHELL_NORMAL, "\n");
 }
 
@@ -330,6 +442,14 @@ static int cmd_mux(const struct shell *sh, size_t argc, char **argv)
 	if (rc == -EINVAL) {
 		shell_error(sh, "%s has no route %s", m->name, argv[2]);
 		mux_show(sh, m);
+		return rc;
+	}
+	if (rc == -EBUSY) {
+		/* Told without the lock: the holder may have let go since, and the lines moved */
+		const char *owner = mux_owner(m), *active = mux_active_route(m);
+
+		shell_error(sh, "%s is held on %s by %s", m->name, active ? active : "no route",
+			    owner ? owner : "a subsystem");
 		return rc;
 	}
 	if (rc) {

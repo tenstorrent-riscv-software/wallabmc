@@ -30,6 +30,8 @@ jsonpath "$.Routes" count >= 2
 jsonpath "$.Routes" contains "BMC"
 jsonpath "$.DefaultRoute" == "BMC"
 jsonpath "$.Route" exists
+jsonpath "$.ActiveRoute" == "{{route}}"
+jsonpath "$.Owner" not exists
 
 PATCH {{base}}/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/UART
 Content-Type: application/json

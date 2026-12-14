@@ -5,6 +5,7 @@
 #ifndef __MUXES_H__
 #define __MUXES_H__
 
+#include <errno.h>
 #include <stdbool.h>
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
@@ -30,7 +31,9 @@ struct mux {
 	int nroutes;
 	const char *default_route;		/* its name, NULL for the first */
 	bool off;				/* opens: off is a choice beside the routes, and a change of route goes through it */
+	int wanted;				/* index of the route chosen, saved or default; -1 before init */
 	int route;				/* index of the route applied, -1 before any */
+	const char *owner;			/* who holds the mux on a route of their own, NULL when nobody */
 	bool ready;				/* every route's controller is */
 };
 
@@ -42,19 +45,65 @@ struct mux *mux_find(const char *name);
 /* The routes, and off where the mux opens: how many, and the name of the i'th */
 int mux_route_count(const struct mux *m);
 const char *mux_route_name(const struct mux *m, int i);
-/* The route a mux is on, or NULL before one is applied */
+bool mux_has_route(const struct mux *m, const char *route);
+/* The route chosen for a mux, saved or default, or NULL before init */
 const char *mux_route(const struct mux *m);
+/* The route a mux's lines are on, or NULL before one is applied */
+const char *mux_active_route(const struct mux *m);
+/* Who holds the mux on a route of their own, or NULL */
+const char *mux_owner(const struct mux *m);
+/*
+ * The route chosen, the one the lines are on and the holder, read together
+ * under the one lock, so that a hold taken between them cannot show: NULL
+ * where there is none.
+ */
+void mux_status(const struct mux *m, const char **route, const char **active, const char **owner);
 /* The route a mux takes at boot when none is saved */
 const char *mux_default_route(const struct mux *m);
 /*
- * Put a mux on the route of that name and save it: -EINVAL for no such
- * route, -ENODEV for a mux whose controller was not ready at boot.
+ * Choose a route for a mux, put it on it and save it: -EINVAL for no such
+ * route, -EBUSY while someone holds the mux, -ENODEV for a mux whose
+ * controller was not ready at boot. A route made but not saved is logged,
+ * and 0 all the same: the mux is where it was asked to be.
  */
 int mux_route_set(struct mux *m, const char *route);
+/*
+ * Hold a mux on a route for a while, the owner being a name for the shell
+ * and Redfish: -EINVAL for no such route, -EBUSY while another holds it,
+ * -ENODEV for one whose controller was not ready at boot.
+ * Not saved: the mux returns to the chosen route when released, and takes
+ * it at boot. Release only a mux that is held: anything else is logged.
+ */
+int mux_hold(struct mux *m, const char *route, const char *owner);
+void mux_release(struct mux *m);
 #else
 static inline int muxes_init(void)
 {
 	return 0;
+}
+
+static inline struct mux *mux_find(const char *name)
+{
+	return NULL;
+}
+
+static inline bool mux_has_route(const struct mux *m, const char *route)
+{
+	return false;
+}
+
+static inline const char *mux_active_route(const struct mux *m)
+{
+	return NULL;
+}
+
+static inline int mux_hold(struct mux *m, const char *route, const char *owner)
+{
+	return -ENODEV;
+}
+
+static inline void mux_release(struct mux *m)
+{
 }
 #endif
 
