@@ -208,7 +208,9 @@
 	 * IN2 where they were. The driver parks EN high when it starts, until
 	 * the hog below puts it low again, while the SoC is in reset; the
 	 * selects' inactive state is the SoC's, which the hogs hold through
-	 * MCUboot too.
+	 * MCUboot too. Routed by its holders only: a change by hand under a
+	 * running SoC takes its flash away, and nothing holds it yet, so it
+	 * stays on the SoC until a flash layer takes it for a while.
 	 */
 	boot_flash_mux: boot-flash-mux-controller {
 		compatible = "gpio-mux";
@@ -226,6 +228,7 @@
 		off-state;
 		default-route = "SoC";
 		host-route = "SoC";
+		held-only;
 	};
 
 	/*

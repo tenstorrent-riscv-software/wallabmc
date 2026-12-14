@@ -327,8 +327,9 @@ UARTs between the BMC (``BMC``), the FT4232 USB bridge (``USB``) and
 the headers (``Header``); "JTAG-Ascalon" and "JTAG-RCPU", which route
 each JTAG chain the same way, ``USB`` by default; "BootFlash", which
 gives the boot flash to the SoC (``SoC``) or the BMC (``BMC``) or
-isolates it (``Off``); the mux on SD slot S2 is the card writer's, not
-one of these. The P550 has "UART", ``BMC`` or ``USB``. Each mux takes
+isolates it (``Off``), held-only, so on ``SoC`` until a subsystem takes
+it; the mux on SD slot S2 is the card writer's, not one of these. The
+P550 has "UART", ``BMC`` or ``USB``. Each mux takes
 its saved route at boot, or its devicetree default, and keeps a change
 across reboots;
 ``config clear_and_reboot`` restores the defaults. A mux the host needs

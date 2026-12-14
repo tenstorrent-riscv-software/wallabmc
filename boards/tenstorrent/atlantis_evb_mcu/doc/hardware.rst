@@ -739,7 +739,8 @@ TS3A27518E muxes: U21 for the MX25L12833F boot flash (PE5 EN, PE6/PE7
 IN1/IN2) and U20 for SD slot S2 (PE8 EN, PG3/PG4 IN1/IN2), as on the
 SLT. WallaBMC hogs all six lines low so the SoC owns both, and routes
 the flash as its ``BootFlash`` mux, with the routes ``SoC`` and ``BMC``
-and the state ``Off``, as the SLT's Boot flash mux describes; the SD
+and the state ``Off``, held-only, as the SLT's Boot flash mux
+describes; the SD
 lines are the ``sd-slot`` node's. The SLT's strap headers are gone:
 QSPI_MUX_IN1/IN2 have
 4.7K pull-ups to P3V3 (R511/R513) that the hogs override, and the SD mux
