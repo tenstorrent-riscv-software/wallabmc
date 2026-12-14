@@ -1699,6 +1699,7 @@ struct redfish_mux {
 	const char *default_route;
 	const char *routes[MUX_ROUTES_MAX];
 	size_t routes_len;
+	bool held_only;
 	const char *route;
 	const char *active_route;
 	const char *owner;
@@ -1716,6 +1717,7 @@ static const struct json_obj_descr mux_descr[] = {
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "DefaultRoute", default_route, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_ARRAY_NAMED(struct redfish_mux, "Routes", routes, MUX_ROUTES_MAX, routes_len,
 				   JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "HeldOnly", held_only, JSON_TOK_TRUE),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "Route", route, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "ActiveRoute", active_route, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_PRIM_NAMED(struct redfish_mux, "Owner", owner, JSON_TOK_STRING),
@@ -1749,6 +1751,7 @@ static int mux_get(struct http_resource_user_data *user_data, const char *label,
 	mux.routes_len = mux_route_count(m);
 	for (size_t i = 0; i < mux.routes_len; i++)
 		mux.routes[i] = mux_route_name(m, i);
+	mux.held_only = m->held_only;
 	mux_status(m, &mux.route, &mux.active_route, &mux.owner);
 	if (!mux.owner)
 		descr_len--;
@@ -1792,6 +1795,12 @@ static int mux_patch(struct http_resource_user_data *user_data, const char *labe
 		snprintf(message, sizeof(message), "Mux %s has no route %s", label, payload.route);
 		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
 				     "Base.1.8.PropertyValueNotInList", message);
+	}
+	if (ret == -EPERM) {
+		snprintf(message, sizeof(message),
+			 "Mux %s is routed only by the BMC subsystem that holds it", label);
+		return redfish_error(user_data, HTTP_400_BAD_REQUEST,
+				     "Base.1.8.PropertyNotWritable", message);
 	}
 	if (ret == -EBUSY) {
 		/* Told without the lock: the holder may have let go since, and the lines moved */

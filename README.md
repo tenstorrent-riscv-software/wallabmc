@@ -361,7 +361,10 @@ member's ``ActiveRoute``, the route the lines are on, then differs from
 ``Route``, the choice the mux goes back to, ``Owner`` names the holder
 for as long as it holds, and the PATCH is refused with 409 until it
 lets go. A failed change leaves ``ActiveRoute`` out, the lines on no
-route. The shell's listing says the same. See [the bindings](dts/bindings/).
+route. The shell's listing says the same. A mux whose devicetree node
+says ``held-only`` is routed that way alone: it stays on its default
+route, its member says ``HeldOnly``, and the shell, a PATCH, wallabmctl
+and the web UI refuse to move it. See [the bindings](dts/bindings/).
 
 ### HTTPS certificates
 

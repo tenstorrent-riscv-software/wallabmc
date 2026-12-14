@@ -40,6 +40,7 @@ jsonpath "$.Id" == "UART"
 jsonpath "$.Routes" count >= 2
 jsonpath "$.Routes" contains "BMC"
 jsonpath "$.DefaultRoute" == "BMC"
+jsonpath "$.HeldOnly" == false
 jsonpath "$.Route" exists
 jsonpath "$.ActiveRoute" == "{{route}}"
 jsonpath "$.Owner" not exists

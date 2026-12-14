@@ -847,9 +847,11 @@ function muxRow(mux, res) {
 	if (!mux.Routes.includes(mux.Route))
 		sel.add(new Option('', ''), 0);
 	sel.value = mux.Route ?? '';
-	const held = typeof mux.Owner === 'string';
-	sel.disabled = held;
-	sel.title = held ? `Held by ${mux.Owner} for now` : 'Routes the mux now; the BMC keeps the route across reboots';
+	const held = typeof mux.Owner === 'string', fixed = mux.HeldOnly === true;
+	sel.disabled = held || fixed;
+	sel.title = held ? `Held by ${mux.Owner} for now`
+		  : fixed ? 'Routed only by the BMC subsystem that holds it'
+		  : 'Routes the mux now; the BMC keeps the route across reboots';
 	sel.setAttribute('aria-label', `${mux.Id} route`);  // the name is in another cell
 	sel.dataset.route = sel.value;  // to go back to when a change is not confirmed
 	sel.onchange = () => {
@@ -865,6 +867,8 @@ function muxRow(mux, res) {
 		note.textContent = `on ${where} for ${mux.Owner}`;
 	else if (mux.ActiveRoute !== mux.Route)
 		note.textContent = `lines on ${where}`;
+	else if (fixed)
+		note.textContent = 'not routed by hand';
 	const tr = document.createElement('tr');
 	for (const cell of [mux.Id, sel, note]) {
 		const td = document.createElement('td');

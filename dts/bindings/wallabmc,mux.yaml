@@ -102,3 +102,13 @@ properties:
       warning when the chosen route is another, since the host may boot
       some other way. Most muxes have none: a console or a JTAG chain
       the host does not need.
+
+  held-only:
+    type: boolean
+    description: |
+      The mux is routed only by the BMC subsystem that holds it, the
+      card writer for an SD slot's: the shell, Redfish and the clients
+      show it and refuse to move it, and it is on its default route
+      whenever nobody holds it. For a mux a route change by hand would
+      break, the SoC's boot flash or a slot without power, until there
+      is a way to force one.

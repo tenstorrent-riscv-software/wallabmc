@@ -16,7 +16,9 @@
  * length of a session, holds the mux: the lines go to its route and the
  * mux is its, named as the owner, until it releases them, when the lines
  * return to the route chosen. A hold is never saved, and the shell and
- * Redfish refuse to move a held mux rather than queue the change.
+ * Redfish refuse to move a held mux rather than queue the change. A mux
+ * that is held-only is routed that way alone: it stays on its default
+ * route, and the shell and Redfish refuse to move it at all.
  */
 
 #include <zephyr/kernel.h>
@@ -69,6 +71,7 @@ DT_FOREACH_STATUS_OKAY(wallabmc_mux, MUX_ROUTES_DEFINE)
 	.default_route = DT_PROP_OR(node, default_route, NULL),			\
 	.off = DT_PROP(node, off_state),						\
 	.host_route = DT_PROP_OR(node, host_route, NULL),			\
+	.held_only = DT_PROP(node, held_only),					\
 	.wanted = -1,								\
 	.route = -1,								\
 },
@@ -305,6 +308,11 @@ static void muxes_load(int wanted[NMUX])
 			LOG_WRN("%s: saved route %s does not exist", m->name, route);
 			continue;
 		}
+		if (m->held_only) {
+			LOG_WRN("%s: saved route %s ignored, the mux is routed by its holders only",
+				m->name, route);
+			continue;
+		}
 		wanted[m - muxes] = i;
 	}
 }
@@ -363,6 +371,8 @@ int mux_route_set(struct mux *m, const char *route)
 
 	if (i < 0)
 		return -EINVAL;
+	if (m->held_only)
+		return -EPERM;
 	if (!m->ready)
 		return -ENODEV;
 
@@ -447,6 +457,8 @@ static void mux_show(const struct shell *sh, const struct mux *m)
 		shell_fprintf(sh, SHELL_NORMAL, ", on %s for %s", where, owner);
 	else if (active != wanted)
 		shell_fprintf(sh, SHELL_NORMAL, ", lines on %s", where);
+	if (m->held_only)
+		shell_fprintf(sh, SHELL_NORMAL, ", not routed by hand");
 	shell_fprintf(sh, SHELL_NORMAL, "\n");
 }
 
@@ -479,6 +491,10 @@ static int cmd_mux(const struct shell *sh, size_t argc, char **argv)
 	if (rc == -EINVAL) {
 		shell_error(sh, "%s has no route %s", m->name, argv[2]);
 		mux_show(sh, m);
+		return rc;
+	}
+	if (rc == -EPERM) {
+		shell_error(sh, "%s is routed only by the BMC subsystem that holds it", m->name);
 		return rc;
 	}
 	if (rc == -EBUSY) {

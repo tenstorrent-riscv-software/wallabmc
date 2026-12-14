@@ -32,6 +32,7 @@ struct mux {
 	const char *default_route;		/* its name, NULL for the first */
 	bool off;				/* opens: off is a choice beside the routes, and a change of route goes through it */
 	const char *host_route;			/* the route the host needs, NULL when it needs none */
+	bool held_only;				/* routed by its holders only: never by hand */
 	int wanted;				/* index of the route chosen, saved or default; -1 before init */
 	int route;				/* index of the route applied, -1 before any */
 	const char *owner;			/* who holds the mux on a route of their own, NULL when nobody */
@@ -69,9 +70,10 @@ const char *mux_default_route(const struct mux *m);
 int muxes_host_power_check(void);
 /*
  * Choose a route for a mux, put it on it and save it: -EINVAL for no such
- * route, -EBUSY while someone holds the mux, -ENODEV for a mux whose
- * controller was not ready at boot. A route made but not saved is logged,
- * and 0 all the same: the mux is where it was asked to be.
+ * route, -EBUSY while someone holds the mux, -EPERM for a mux routed by
+ * its holders only, -ENODEV for a mux whose controller was not ready at
+ * boot. A route made but not saved is logged, and 0 all the same: the mux
+ * is where it was asked to be.
  */
 int mux_route_set(struct mux *m, const char *route);
 /*

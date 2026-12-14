@@ -1704,6 +1704,8 @@ class Wallabmctl(App):
             route, active, owner = mux.get("Route"), mux.get("ActiveRoute"), mux.get("Owner")
             where = active or "no route"  # left out after a failed change
             text = route or "-"
+            if mux.get("HeldOnly") and not owner:
+                text += " (not routed by hand)"
             if owner:
                 text += f", on {where} for {owner}"
             elif active != route:
@@ -1717,8 +1719,11 @@ class Wallabmctl(App):
     async def do_mux(self, name):
         """The mux's menu: its routes, the chosen one and the board's default marked; Enter PATCHes the
         choice, which the BMC keeps across reboots. A mux a subsystem holds, for a JTAG session say, is not
-        moved: the BMC says so."""
+        moved: the BMC says so. Nor is one routed by its holders only, which has no menu."""
         mux = self.muxes[name]
+        if mux.get("HeldOnly"):
+            self.notify(f"{name} is routed only by the BMC subsystem that holds it", severity="warning")
+            return
         options = []
         for route in mux.get("Routes", []):
             marks = [m for m, on in (("chosen", route == mux.get("Route")), ("board default", route == mux.get("DefaultRoute"))) if on]
