@@ -220,9 +220,9 @@ Implemented in WallaBMC
      - Boot flash to the SoC by default (all low), see Boot flash and SD muxes
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
-     - ``sdio_mux_*`` + gpio-hogs
-     - SD slot S2 given to the SoC (all low); the mux lines of the
-       ``sd-slot`` node, which turns them to the MCU for a job
+     - ``sd_mux``, the ``SD`` mux, + gpio-hogs
+     - SD slot S2 given to the SoC (all low); the ``sd-slot`` node's
+       mux, held on the MCU for a job
    * - PC8-PC12, PD2
      - STM_SDIO_*
      - ``sdmmc1``
@@ -698,16 +698,20 @@ Boot flash and SD muxes
   follow-up, which will hold the mux for the length of the job.
 - **SD**: slot S1 is wired straight to SoC SDIO0 (the MCU sees only its
   card detect on PA8). Slot S2 is behind U20 with the same control scheme
-  (PE8 EN, PG3/PG4 IN); WallaBMC hogs them low so S2 belongs to SoC SDIO1.
-  U20, both slots and their pull-ups are on DVDD_3V3 and are dead until
-  MPM54304 is enabled, so the card-detect inputs read low until then.
+  (PE8 EN, PG3/PG4 IN); WallaBMC hogs them low so S2 belongs to SoC SDIO1,
+  and routes U20 as its ``SD`` mux, ``SoC`` or ``BMC`` and the state
+  ``Off`` like ``BootFlash``, held-only: the card writer holds it on
+  ``BMC`` for a job, and nothing else moves it, since the slot has no
+  power while the host is off. U20, both slots and their pull-ups are on
+  DVDD_3V3 and are dead until MPM54304 is enabled, so the card-detect
+  inputs read low until then.
 
 The ``sd-slot`` node in
 ``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` describes S2 for
 the BMC's SD card writer (``sd`` shell command, ``scripts/sd-write.py``):
-``sdmmc1`` in 4-bit mode at 24 MHz, U20 switched to the MCU (IN1 = IN2 =
-1) for the length of a write, a probe or a hold with EN released around
-each change, and card detect on PA9.
+``sdmmc1`` in 4-bit mode at 24 MHz, the ``SD`` mux and its route to the
+MCU, held for the length of a write, a probe or a hold, with U20 opened
+(EN high) while IN1 and IN2 change, and card detect on PA9.
 ``boards/atlantis_slt_mcu.overlay`` enables it and ``sdmmc1``.
 
 The writer takes the slot only while the host is off, when S2, U20 and

@@ -255,8 +255,8 @@ Implemented in WallaBMC
      - Boot flash to the SoC by default (all low), see Boot flash and SD muxes
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
-     - ``sdio_mux_*`` + gpio-hogs
-     - SD slot S2 given to the SoC (all low); also the mux lines of the
+     - ``sd_mux``, the ``SD`` mux, + gpio-hogs
+     - SD slot S2 given to the SoC (all low); also the mux of the
        disabled ``sd-slot`` node
 
 Defined in the DTS, not yet used
@@ -740,8 +740,8 @@ IN1/IN2) and U20 for SD slot S2 (PE8 EN, PG3/PG4 IN1/IN2), as on the
 SLT. WallaBMC hogs all six lines low so the SoC owns both, and routes
 the flash as its ``BootFlash`` mux, with the routes ``SoC`` and ``BMC``
 and the state ``Off``, held-only, as the SLT's Boot flash mux
-describes; the SD
-lines are the ``sd-slot`` node's. The SLT's strap headers are gone:
+describes, and U20 as its ``SD`` mux the same way, the ``sd-slot``
+node's. The SLT's strap headers are gone:
 QSPI_MUX_IN1/IN2 have
 4.7K pull-ups to P3V3 (R511/R513) that the hogs override, and the SD mux
 inputs have no pulls. Slot S1 is wired straight to SoC SDIO0; both slots
@@ -751,9 +751,9 @@ DVDD_3V3.
 The ``sd-slot`` node in
 ``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` describes S2 for
 the BMC's SD card writer (``sd`` shell command, ``scripts/sd-write.py``).
-It names ``sdmmc1`` in 4-bit mode, the lines of U20 and card detect on
-PA9. For the length of a write, a probe or a hold the writer switches
-U20 to the MCU (IN1 = IN2 = 1), with EN released around each change.
+It names ``sdmmc1`` in 4-bit mode, the ``SD`` mux and card detect on
+PA9. For the length of a write, a probe or a hold the writer holds the
+mux on the MCU (IN1 = IN2 = 1), U20 opened while they change.
 The node also lists the rails that S2 and U20 need
 (``power-on-sequence``): the board's own sequence as far as the
 MPM54304. The writer takes the slot only while the host is off, so for

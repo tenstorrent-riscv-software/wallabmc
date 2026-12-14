@@ -198,8 +198,8 @@ curl -u admin:$PW http://$BMC/sd                # "result":"ok" once "state":"id
 ## Boards, devicetree and Kconfig
 
 A board describes its slot with a `wallabmc,sd-slot` devicetree node:
-the disk and, where the board has them, the mux lines, card detect and
-the host rails that feed the slot.
+the disk and, where the board has them, the mux the slot is behind,
+card detect and the host rails that feed the slot.
 [The binding](../dts/bindings/wallabmc,sd-slot.yaml) has the
 properties.
 

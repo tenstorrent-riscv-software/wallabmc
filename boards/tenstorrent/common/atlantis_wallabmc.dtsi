@@ -232,21 +232,44 @@
 	};
 
 	/*
-	 * SD slot S2 through mux U20. The slot, U20 and their pull-ups are
-	 * on DVDD_3V3, an output of the MPM54304, so they have no power
-	 * while the host is off. The BMC takes the slot only then, and a
-	 * job holds the host rails up as far as the MPM54304. Each board
-	 * lists those rails, as it does its power-on sequence. Disabled
+	 * SD slot S2 through the TS3A27518E mux U20, wired as the boot
+	 * flash's: EN (PE8) high isolates the slot, IN1 and IN2 (PG3, PG4)
+	 * both low give it to the SoC and both high to the MCU SDMMC1. The
+	 * slot, U20 and their pull-ups are on DVDD_3V3, an output of the
+	 * MPM54304, so they have no power while the host is off. Routed by
+	 * its holder only, the card writer, which takes the slot only then
+	 * and holds the host rails up as far as the MPM54304 for a job.
+	 */
+	sd_mux: sd-mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		#mux-state-cells = <1>;
+		mux-gpios = <&gpiog 3 GPIO_ACTIVE_HIGH>, <&gpiog 4 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&gpioe 8 GPIO_ACTIVE_LOW>;
+	};
+
+	sd_slot_mux: sd-slot-mux {
+		compatible = "wallabmc,mux";
+		label = "SD";
+		mux-states = <&sd_mux 0>, <&sd_mux 3>;
+		mux-state-names = "SoC", "BMC";
+		off-state;
+		default-route = "SoC";
+		host-route = "SoC";
+		held-only;
+	};
+
+	/*
+	 * The card writer's slot, behind the mux above. Each board lists the
+	 * rails the job holds up, as it does its power-on sequence. Disabled
 	 * here: a board enables it in its overlay.
 	 */
 	sd_slot: sd-slot {
 		compatible = "wallabmc,sd-slot";
 		label = "S2";
 		disk = <&sdmmc1>;
-		enable = <&sdio_mux_en>;
-		select = <&sdio_mux_in1 &sdio_mux_in2>;
-		select-mcu = <3>;
-		select-idle = <0>;
+		mux = <&sd_slot_mux>;
+		mux-route = "BMC";
 		card-detect = <&sdio1_det>;
 		status = "disabled";
 	};
@@ -278,10 +301,10 @@
 
 &gpioe {
 	/*
-	 * The enable as the mux driver has it, active low, and driven active: a
-	 * hog configures its pin after the driver, and with the other polarity
-	 * would undo the inversion the driver set, so that connecting would
-	 * isolate.
+	 * The enables as the mux driver has them, active low, and driven
+	 * active: a hog configures its pin after the driver, and with the
+	 * other polarity would undo the inversion the driver set, so that
+	 * connecting would isolate.
 	 */
 	qspi_mux_en_hog: qspi_mux_en_hog {
 		gpio-hog;
@@ -300,8 +323,8 @@
 	};
 	sdio_mux_en_hog: sdio_mux_en_hog {
 		gpio-hog;
-		gpios = <8 GPIO_ACTIVE_HIGH>;
-		output-low;
+		gpios = <8 GPIO_ACTIVE_LOW>;
+		output-high;
 	};
 };
 

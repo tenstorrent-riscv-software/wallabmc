@@ -6,8 +6,8 @@
  *
  * The host owns the slot. The BMC borrows it for one job at a time and
  * only while the host is off: it locks out host power on, powers the
- * slot if it runs from host rails, points the board's mux at the MCU,
- * does the job and gives everything back.
+ * slot if it runs from host rails, holds the board's mux on its route
+ * to the MCU, does the job and gives everything back.
  *
  * Jobs run on the slot's own thread, for three reasons. A write reads
  * the card back after its caller has returned, which takes minutes
@@ -40,6 +40,7 @@ LOG_MODULE_REGISTER(wallabmc_sd, LOG_LEVEL_INF);
 #include <stdlib.h>
 #include <string.h>
 
+#include "muxes.h"
 #include "main.h"
 #include "power.h"
 #include "sd.h"
@@ -63,7 +64,6 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
 }
 #endif
 
-#define SD_MAX_SELECT	4
 #define SD_SECTOR	512
 #define SD_POWER_UP_MS	50	/* rail good to card detect; not yet measured */
 #define SD_CHUNK	((size_t)CONFIG_APP_SD_CHUNK_SIZE)
@@ -92,12 +92,10 @@ struct sd_slot {
 	/* From the devicetree */
 	const char *name;
 	const char *disk;
-	struct gpio_dt_spec enable;		/* port NULL without the line */
-	struct gpio_dt_spec card_detect;	/* likewise */
-	struct gpio_dt_spec select[SD_MAX_SELECT];
-	uint8_t nselect;
-	uint8_t select_mcu;
-	int8_t select_idle;			/* -1 leaves the lines as inputs */
+	struct gpio_dt_spec card_detect;	/* port NULL without the line */
+	const char *mux_label;			/* the board mux the slot is behind, NULL without one */
+	const char *mux_route;			/* its route to the MCU */
+	struct mux *mux;			/* the mux, found at init; NULL without one */
 	uint8_t nrails;
 	/* Host rails the slot is powered from, in power-on order */
 	const struct power_rail *const *rails;
@@ -105,6 +103,7 @@ struct sd_slot {
 	bool ready;		/* sd_slot_init() succeeded */
 	/* What sd_slot_open() did, for sd_slot_close() to undo */
 	bool powered;
+	bool mux_held;
 	bool card_up;
 	/* What sd_slot_open() found */
 	uint32_t card_sectors;
@@ -151,11 +150,9 @@ struct sd_slot {
 #define SD_GPIO_OR(node, prop)							\
 	COND_CODE_1(DT_NODE_HAS_PROP(node, prop),				\
 		    (GPIO_DT_SPEC_GET(DT_PHANDLE(node, prop), gpios)), ({ 0 }))
-#define SD_SELECT(node, prop, idx)						\
-	GPIO_DT_SPEC_GET(DT_PHANDLE_BY_IDX(node, prop, idx), gpios),
-#define SD_SELECTS(node)							\
-	COND_CODE_1(DT_NODE_HAS_PROP(node, select),				\
-		    (DT_FOREACH_PROP_ELEM(node, select, SD_SELECT)), ())
+#define SD_MUX_LABEL(node)							\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux),				\
+		    (DT_PROP(DT_PHANDLE(node, mux), label)), (NULL))
 #define SD_RAILS(node) UTIL_CAT(sd_rails_, DT_DEP_ORD(node))
 #define SD_RAIL(node, prop, idx) &POWER_RAIL(DT_PHANDLE_BY_IDX(node, prop, idx)),
 #define SD_RAILS_DEFINE(node)							\
@@ -167,23 +164,23 @@ struct sd_slot {
 #define SD_SLOT_CHECK(node)							\
 	BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(DT_PHANDLE(node, disk)),		\
 		     "the sd-slot disk is not enabled");			\
-	BUILD_ASSERT(DT_PROP_LEN_OR(node, select, 0) <= SD_MAX_SELECT,		\
-		     "too many select lines");					\
-	BUILD_ASSERT(!DT_NODE_HAS_PROP(node, select) ||				\
-		     DT_NODE_HAS_PROP(node, select_mcu),			\
-		     "select needs select-mcu");
+	BUILD_ASSERT(DT_NODE_HAS_PROP(node, mux) ==				\
+		     DT_NODE_HAS_PROP(node, mux_route),				\
+		     DT_NODE_PATH(node) ": mux and mux-route go together");	\
+	COND_CODE_1(DT_NODE_HAS_PROP(node, mux),				\
+		    (BUILD_ASSERT(DT_NODE_HAS_COMPAT(DT_PHANDLE(node, mux),	\
+						     wallabmc_mux),		\
+				  DT_NODE_PATH(node) ": mux is not a wallabmc,mux");), \
+		    ())
 
 /* result and detected are not 0 before the first job: "sd status" reads them */
 #define SD_SLOT_DEFINE(node)							\
 	{									\
 		.name = DT_PROP(node, label),					\
 		.disk = DT_PROP_OR(DT_PHANDLE(node, disk), disk_name, "SD"),	\
-		.enable = SD_GPIO_OR(node, enable),				\
 		.card_detect = SD_GPIO_OR(node, card_detect),			\
-		.select = { SD_SELECTS(node) },					\
-		.nselect = DT_PROP_LEN_OR(node, select, 0),			\
-		.select_mcu = DT_PROP_OR(node, select_mcu, 0),			\
-		.select_idle = DT_PROP_OR(node, select_idle, -1),		\
+		.mux_label = SD_MUX_LABEL(node),				\
+		.mux_route = DT_PROP_OR(node, mux_route, NULL),			\
 		.nrails = DT_PROP_LEN_OR(node, power_on_sequence, 0),		\
 		.rails = COND_CODE_1(DT_NODE_HAS_PROP(node, power_on_sequence),	\
 				     (SD_RAILS(node)), (NULL)),			\
@@ -220,37 +217,35 @@ K_THREAD_STACK_ARRAY_DEFINE(sd_stacks, NSD, CONFIG_APP_SD_STACK_SIZE);
 static uint8_t sd_bufs[NSD][SD_CHUNK + SD_SECTOR] __aligned(32) SD_BUF_SECTION;
 
 /*
- * Point the mux at the MCU (value = select_mcu) or back to its idle
- * source; a negative value leaves the lines as inputs.
+ * Hold the board mux on its route to the MCU for the job, the slot's
+ * name as the owner, and let the lines settle. The mux subsystem opens
+ * the mux while its select lines change, which would split the bus.
  */
-static void sd_select(struct sd_slot *slot, int value)
+static int sd_mux_hold(struct sd_slot *slot)
 {
-	for (int i = 0; i < slot->nselect; i++) {
-		gpio_flags_t flags = GPIO_INPUT;
+	int ret;
 
-		if (value >= 0) {
-			flags = (value >> i) & 1 ? GPIO_OUTPUT_ACTIVE :
-						   GPIO_OUTPUT_INACTIVE;
-		}
-		gpio_pin_configure_dt(&slot->select[i], flags);
+	if (slot->mux == NULL) {
+		return 0;
 	}
+	ret = mux_hold(slot->mux, slot->mux_route, slot->name);
+	if (ret < 0) {
+		LOG_ERR("%s: mux %s could not be held: %d", slot->name, slot->mux_label, ret);
+		return ret;
+	}
+	slot->mux_held = true;
+	k_msleep(1);
+
+	return 0;
 }
 
-/*
- * Disconnect the mux while its select lines change: they change one at
- * a time, and a connected mux would split the bus meanwhile. No result
- * is checked: the binding wants these lines on pins of the MCU.
- */
-static void sd_mux(struct sd_slot *slot, int value)
+/* Let the mux go back to the route chosen for it, the host's */
+static void sd_mux_release(struct sd_slot *slot)
 {
-	if (slot->enable.port != NULL) {
-		gpio_pin_set_dt(&slot->enable, 0);
+	if (slot->mux_held) {
+		mux_release(slot->mux);
+		slot->mux_held = false;
 	}
-	sd_select(slot, value);
-	if (slot->enable.port != NULL) {
-		gpio_pin_set_dt(&slot->enable, 1);
-	}
-	k_msleep(1);
 }
 
 /*
@@ -266,7 +261,7 @@ static bool sd_tick(struct sd_slot *slot)
 }
 
 /*
- * Take the slot from the host: power it and point the mux at the MCU.
+ * Take the slot from the host: power it and hold the mux on the MCU.
  * With card, also initialise the card and read its size. The caller has
  * locked out host power on.
  *
@@ -298,7 +293,11 @@ static int sd_slot_open(struct sd_slot *slot, bool card, const char **error)
 		}
 	}
 
-	sd_mux(slot, slot->select_mcu);
+	ret = sd_mux_hold(slot);
+	if (ret < 0) {
+		*error = ret == -EBUSY ? "slot mux held" : "slot mux not routed";
+		return ret;
+	}
 	if (!card) {
 		return 0;
 	}
@@ -341,7 +340,7 @@ static int sd_slot_close(struct sd_slot *slot)
 		slot->card_up = false;
 	}
 
-	sd_mux(slot, slot->select_idle);
+	sd_mux_release(slot);
 
 	if (slot->powered) {
 		sd_tick(slot);
@@ -871,9 +870,8 @@ int sd_slot_init(void)
 
 	for (size_t i = 0; i < NSD; i++) {
 		struct sd_slot *slot = &sd_slots[i];
-		bool ready = (slot->enable.port == NULL || gpio_is_ready_dt(&slot->enable)) &&
-			     (slot->card_detect.port == NULL ||
-			      gpio_is_ready_dt(&slot->card_detect));
+		bool ready = slot->card_detect.port == NULL ||
+			     gpio_is_ready_dt(&slot->card_detect);
 
 		/* Also for a slot that is not ready: its functions take these */
 		k_mutex_init(&slot->lock);
@@ -884,9 +882,6 @@ int sd_slot_init(void)
 		slot->buf = sd_bufs[i];
 		slot->sector0 = slot->buf + SD_CHUNK;
 
-		for (int n = 0; n < slot->nselect; n++) {
-			ready = ready && gpio_is_ready_dt(&slot->select[n]);
-		}
 		if (!ready) {
 			LOG_ERR("%s: SD GPIO devices not ready", slot->name);
 			ret = -ENODEV;
@@ -898,13 +893,24 @@ int sd_slot_init(void)
 		}
 
 		/*
-		 * The slot is the host's until a job takes it. This needs no
-		 * sd_mux(): the board's hogs have set this state already, so
-		 * nothing changes on the bus. The card is not touched.
+		 * The slot is the host's until a job takes it: the mux is the
+		 * mux subsystem's, which routed it to the host before this,
+		 * as the board's hogs had. The card is not touched.
 		 */
-		sd_select(slot, slot->select_idle);
-		if (slot->enable.port != NULL) {
-			gpio_pin_configure_dt(&slot->enable, GPIO_OUTPUT_ACTIVE);
+		if (slot->mux_label != NULL) {
+			if (!IS_ENABLED(CONFIG_APP_MUXES)) {
+				LOG_ERR("%s: behind mux %s, and APP_MUXES is not built",
+					slot->name, slot->mux_label);
+				ret = -ENODEV;
+				continue;
+			}
+			slot->mux = mux_find(slot->mux_label);
+			if (slot->mux == NULL || !mux_has_route(slot->mux, slot->mux_route)) {
+				LOG_ERR("%s: no mux %s with route %s", slot->name,
+					slot->mux_label, slot->mux_route);
+				ret = -ENODEV;
+				continue;
+			}
 		}
 
 		k_thread_create(&slot->thread, sd_stacks[i],
