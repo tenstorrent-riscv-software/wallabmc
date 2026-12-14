@@ -356,7 +356,7 @@ config APP_MUXES
 	  devicetree: a host UART between the BMC, a USB bridge and a header,
 	  a boot flash between the SoC and the BMC, and so on. Each takes
 	  its saved route at boot, or its default, and the mux shell command
-	  changes it.
+	  and Redfish change it.
 
 config REDFISH
 	bool "Redfish server"

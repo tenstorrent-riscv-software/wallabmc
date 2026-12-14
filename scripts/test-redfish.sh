@@ -43,6 +43,7 @@ IP="${IP:-192.168.1.110}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HURL_FILE="$SCRIPT_DIR/test.hurl"
 HURL_REDIRECT_FILE="$SCRIPT_DIR/test-redirect.hurl"
+HURL_MUX_FILE="$SCRIPT_DIR/test-muxes.hurl"
 
 # Prefer tools (redfishtool) from the scripts venv when it exists.
 # Install redfishtool there with: scripts/.venv/bin/pip install redfishtool
@@ -226,7 +227,7 @@ run_redfishtool_tests() {
 
 run_hurl_tests() {
 	have hurl || return
-	local base=$1
+	local base=$1 manager
 
 	echo ">>> hurl tests $base"
 	# --location-trusted follows the redirect to HTTPS (CONFIG_APP_HTTP=n)
@@ -236,6 +237,24 @@ run_hurl_tests() {
 		--connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
 		--variable base="$base" --test "$HURL_FILE" ||
 		fail "hurl tests $base (exit $?)"
+	ran=$((ran + 1))
+
+	# The mux tests need a board with muxes, which its manager links. An
+	# error answer is a failure, not a board without.
+	manager="$(bmc_curl -k --fail --location-trusted -u "$USER:$PASS" \
+		"$base/redfish/v1/Managers/bmc")" ||
+		fail "GET $base/redfish/v1/Managers/bmc (curl exit $?)"
+	if ! grep -q '"Muxes"' <<<"$manager"; then
+		echo ">>> no muxes on this board, skipping the mux tests"
+		skipped=$((skipped + 1))
+		return
+	fi
+
+	echo ">>> hurl mux tests $base"
+	hurl --insecure --location-trusted -u "$USER:$PASS" --pretty -v \
+		--connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+		--variable base="$base" --test "$HURL_MUX_FILE" ||
+		fail "hurl mux tests $base (exit $?)"
 	ran=$((ran + 1))
 }
 

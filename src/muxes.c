@@ -6,8 +6,8 @@
 /*
  * The board's signal muxes, the wallabmc,mux nodes of the devicetree.
  * Each is put on its saved route at boot, or its default when none is
- * saved, and the mux shell command moves it. The routes off their
- * default are saved together in the configuration as "<mux>=<route>"
+ * saved, and the mux shell command and Redfish move it. The routes off
+ * their default are saved together in the configuration as "<mux>=<route>"
  * lines, by the muxes' labels, so a saved route survives the nodes being
  * reordered, one for a mux the board no longer has is dropped, and a mux
  * left alone follows a change of its default.

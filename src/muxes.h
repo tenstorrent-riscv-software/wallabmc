@@ -9,7 +9,7 @@
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 
-/* Routes of one mux, bounded */
+/* Routes of one mux, bounded for the Redfish array of them */
 #define MUX_ROUTES_MAX 8
 /* The saved routes, "<mux>=<route>\n" lines, at most this long */
 #define MUX_SAVED_MAX 255
