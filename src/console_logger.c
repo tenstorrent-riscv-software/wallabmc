@@ -333,7 +333,8 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
  *
  * Wait for more data by polling the eventfd. Eventfds are only armed after
  * more data comes in, not if there is data remaining, so a reader/poller must
- * not poll expecting a notification due to data available.
+ * not poll expecting a notification due to data available. Polling will work as
+ * expected after a short or -EAGAIN read.
  */
 ssize_t console_read_async(struct console *c, uint8_t *data, size_t size, uint64_t *ppos)
 {
@@ -400,8 +401,8 @@ void console_read_consume(struct console *c, size_t size, uint64_t *ppos)
  *
  * Wait for more data by polling the eventfd. Eventfds are only armed after
  * more data is sent, not if there is room remaining, so a writer/poller must
- * not poll expecting a notification due to room available.
- * Poll will work as expected after a short or -EAGAIN write.
+ * not poll expecting a notification due to room available. Poll will work as
+ * expected after a short or -EAGAIN write.
  */
 ssize_t console_write_async(struct console *c, const uint8_t *data, size_t size)
 {
@@ -491,8 +492,6 @@ int console_logger_init(void)
 		int ret;
 
 		c->size = CONFIG_APP_CONSOLE_LOG_SIZE;
-		k_mutex_init(&c->tx_mutex);
-		k_sem_init(&c->tx_done, 0, 1);
 		k_work_init_delayable(&c->rx_work, rx_data_work_fn);
 		k_work_init_delayable(&c->tx_work, tx_data_work_fn);
 #ifdef CONFIG_CONSOLE_BRIDGE

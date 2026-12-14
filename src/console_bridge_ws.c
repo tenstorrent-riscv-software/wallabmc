@@ -27,15 +27,21 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 #include "http.h"
 #include "websocket.h"
 
-#define CONSOLE_NR_POLLFD 2
+#define CONSOLE_NR_POLLFD 3
+
+/* Size for send and recv buffers. */
+#define CONSOLE_WS_BUF_SIZE 64
 
 /*
  * One websocket endpoint per console, one client at a time. The socket
  * service thread owns the connection: it both sends console output and
  * receives client input, so nothing is concurrent and there is no lock.
- * fds[0] is the client socket, or -1; fds[1] is the console's eventfd,
- * which wakes the poll when there is output to send. pos is how far the
- * sender has read through the console's history.
+ * fds[0] is the client socket, or -1; fds[1] is the console's out eventfd,
+ * which wakes the poll when there is data from the console and for the
+ * keepalive's checks, so it is polled for as long as the client lives;
+ * fds[2] is the console's in eventfd, which wakes the poll when space
+ * becomes available in the console's buffers. pos is how far the sender
+ * has read through the console's history.
  */
 struct host_websocket {
 	char *path;
@@ -44,7 +50,11 @@ struct host_websocket {
 	uint64_t pos;
 	struct ws_keepalive keepalive;
 	atomic_t connected;       /* a client is connected */
+	int ws_socket;
 	struct zsock_pollfd fds[CONSOLE_NR_POLLFD];
+	uint8_t ws_recv_buf[CONSOLE_WS_BUF_SIZE];
+	uint8_t ws_recv_buf_nr;
+	uint8_t ws_recv_buf_pos;
 };
 
 /*
@@ -67,6 +77,7 @@ static void ws_end_client_connection(struct host_websocket *ws)
 
 	ws->fds[0].fd = -1;
 	ws->fds[1].fd = -1;
+	ws->fds[2].fd = -1;
 
 	/*
 	 * Atomics order previous stores, so this is a release that pairs
@@ -76,12 +87,191 @@ static void ws_end_client_connection(struct host_websocket *ws)
 	atomic_clear(&ws->connected);
 }
 
-static void ws_server_cb(struct net_socket_service_event *evt)
+static ssize_t write_console_to_ws(struct host_websocket *ws)
 {
-	uint8_t buf[WS_BUF_SIZE];
+	struct console *c = ws->c;
+	uint8_t buf[CONSOLE_WS_BUF_SIZE];
+	ssize_t ret;
+	size_t read;
+
+	ws->fds[0].events &= ~ZSOCK_POLLOUT;
+
+	/* Nothing to read: the out eventfd, polled throughout, says when there is */
+	ret = console_read_async(c, buf, sizeof(buf), &ws->pos);
+	if (ret < 0)
+		return ret;
+	read = ret;
+
+	ret = ws_send(ws->fds[0].fd, buf, ret, false);
+	if (ret < 0) {
+		if (ret == -EAGAIN) {
+			/* Poll for ws room */
+			ws->fds[0].events |= ZSOCK_POLLOUT;
+		}
+		return ret;
+	}
+
+	console_read_consume(c, ret, &ws->pos);
+	if (ret < read) {
+		/* Poll for ws room */
+		ws->fds[0].events |= ZSOCK_POLLOUT;
+	} else if (read == sizeof(buf)) {
+		/* A full buffer: there may be more */
+		zvfs_eventfd_write(c->ws_out_eventfd, 1);
+	}
+
+	return ret;
+}
+
+/*
+ * Come back for what may be behind the frame just read. Zephyr has an
+ * issue with polling websockets: they have a framing buffer which can
+ * hold readable data, read out of the socket already, that poll() does
+ * not signal POLLIN for. Until that is fixed, the eventfd for console
+ * room is written, and polled, for one more read, which finds the next
+ * frame or -EAGAIN.
+ */
+static void ws_read_again(struct host_websocket *ws)
+{
+	ws->fds[2].fd = ws->c->ws_in_eventfd;
+	zvfs_eventfd_write(ws->c->ws_in_eventfd, 1);
+}
+
+static ssize_t write_ws_to_console(struct host_websocket *ws)
+{
+	struct console *c = ws->c;
+	const uint8_t *buf;
+	ssize_t ret;
+
+	ws->fds[0].events &= ~ZSOCK_POLLIN;
+	ws->fds[2].fd = -1;
+
+	if (ws->ws_recv_buf_nr == 0) {
+		ret = ws_recv(ws->fds[0].fd, ws->ws_recv_buf, sizeof(ws->ws_recv_buf), false, &ws->keepalive);
+		if (ret < 0) {
+			if (ret == -EAGAIN) {
+				/* Poll for ws data */
+				ws->fds[0].events |= ZSOCK_POLLIN;
+			}
+			return ret;
+		}
+		if (ret == 0) {
+			/* Poll for ws data */
+			ws->fds[0].events |= ZSOCK_POLLIN;
+			ws_read_again(ws);
+			return ret;
+		}
+		ws->ws_recv_buf_pos = 0;
+		ws->ws_recv_buf_nr = ret;
+	}
+
+	buf = &ws->ws_recv_buf[ws->ws_recv_buf_pos];
+	ret = console_write_async(c, buf, ws->ws_recv_buf_nr);
+	if (ret < 0) {
+		if (ret == -EAGAIN) {
+			/* Poll for console room */
+			ws->fds[2].fd = c->ws_in_eventfd;
+		}
+		return ret;
+	}
+	if (ret < ws->ws_recv_buf_nr) {
+		/* Poll for console room */
+		ws->fds[2].fd = c->ws_in_eventfd;
+	} else {
+		/* Poll for ws data */
+		ws->fds[0].events |= ZSOCK_POLLIN;
+		ws_read_again(ws);
+	}
+
+	ws->ws_recv_buf_pos += ret;
+	ws->ws_recv_buf_nr -= ret;
+	if (ws->ws_recv_buf_nr) /* Wake poller to get the recv buf */
+		zvfs_eventfd_write(c->ws_in_eventfd, 1);
+
+	return ret;
+}
+
+static int ws_socket_event(struct net_socket_service_event *evt)
+{
+	struct host_websocket *ws = (struct host_websocket *)evt->user_data;
+	ssize_t ret = 0;
+
+	if (evt->event.revents & ZSOCK_POLLIN) {
+		ret = write_ws_to_console(ws);
+		if (ret < 0 && ret != -EAGAIN) {
+			ws_end_client_connection(ws);
+			return ret;
+		}
+	}
+
+	if (evt->event.revents & ZSOCK_POLLOUT) {
+		ret = write_console_to_ws(ws);
+		if (ret < 0 && ret != -EAGAIN) {
+			ws_end_client_connection(ws);
+			return ret;
+		}
+	}
+
+	return ret;
+}
+
+static int console_out_event(struct net_socket_service_event *evt)
+{
 	struct host_websocket *ws = (struct host_websocket *)evt->user_data;
 	struct console *c = ws->c;
-	ssize_t ret = 0;
+	zvfs_eventfd_t data;
+	ssize_t ret;
+
+	zvfs_eventfd_read(c->ws_out_eventfd, &data);
+
+	if (ws_keepalive_check(&ws->keepalive, ws->ws_socket) < 0) {
+		LOG_WRN("%s console: client not answering pings, ending it", c->name);
+		ws_end_client_connection(ws);
+		return -EPIPE;
+	}
+
+	/* Output waits for the socket: the keepalive was all this wake is for */
+	if (ws->fds[0].events & ZSOCK_POLLOUT)
+		return 0;
+
+	ret = write_console_to_ws(ws);
+	if (ret < 0 && ret != -EAGAIN) {
+		ws_end_client_connection(ws);
+		return ret;
+	}
+
+	return ret;
+}
+
+static int console_in_event(struct net_socket_service_event *evt)
+{
+	struct host_websocket *ws = (struct host_websocket *)evt->user_data;
+	struct console *c = ws->c;
+	zvfs_eventfd_t data;
+	ssize_t ret;
+
+	zvfs_eventfd_read(c->ws_in_eventfd, &data);
+
+	if (ws_keepalive_check(&ws->keepalive, ws->ws_socket) < 0) {
+		LOG_WRN("%s console: client not answering pings, ending it", c->name);
+		ws_end_client_connection(ws);
+		return -EPIPE;
+	}
+
+	ret = write_ws_to_console(ws);
+	if (ret < 0 && ret != -EAGAIN) {
+		ws_end_client_connection(ws);
+		return ret;
+	}
+
+	return 0;
+}
+
+static void ws_server_cb(struct net_socket_service_event *evt)
+{
+	struct host_websocket *ws = (struct host_websocket *)evt->user_data;
+	struct console *c = ws->c;
+	int err;
 
 	if (evt->event.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
 		/* The websocket has no getsockopt() for SO_ERROR: the flags are what there is */
@@ -90,80 +280,26 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		return;
 	}
 
-	if (!(evt->event.revents & ZSOCK_POLLIN))
+	if (evt->event.fd == ws->ws_socket) /* Websocket event */
+		err = ws_socket_event(evt);
+	else if (evt->event.fd == c->ws_out_eventfd) /* Console data available event */
+		err = console_out_event(evt);
+	else if (evt->event.fd == c->ws_in_eventfd) /* Console input available event */
+		err = console_in_event(evt);
+	else
 		return;
 
-	if (evt->event.fd == ws->fds[0].fd) { /* Client send data on WS */
-		ssize_t wrote;
-
-do_ws_recv:
-		ret = ws_recv(ws->fds[0].fd, buf, sizeof(buf), false, &ws->keepalive);
+	/* Re-arm poll events, unless the client's connection was ended */
+	if (err >= 0 || err == -EAGAIN) {
+		int ret;
+		ret = net_socket_service_register(ws->svc, ws->fds,
+						  ARRAY_SIZE(ws->fds), ws);
 		if (ret < 0) {
-			if (ret != -EAGAIN)
-				ws_end_client_connection(ws);
-			return;
-		}
-		/*
-		 * Zephyr has an issue with polling websockets, they have a framing
-		 * buffer internally which can have readable data in it, but it does
-		 * not signal poll() POLLIN if data had been read out of the socket.
-		 * Until that issue is fixed, use an eventfd to signal the poll()
-		 * to wake us up here any time we read the websocket and don't find
-		 * it -EAGAIN.
-		 */
-		zvfs_eventfd_write(c->ws_out_eventfd, 1);
-
-		if (ret == 0)
-			return;
-
-		wrote = console_write(c, buf, ret);
-		if (wrote < ret) {
-			/*
-			 * The UART timed out mid-write. Writing on would put
-			 * the next bytes where the dropped ones should be and
-			 * silently desync the stream, so end the client instead
-			 * and let it reconnect and retry.
-			 */
-			LOG_WRN("%s console: UART wrote %d of %d, ending the client",
-				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
+			/* Nothing would wake it again: end it so that a client can come back */
+			LOG_ERR("%s console: socket service not re-registered: %d, ending the client",
+				c->name, ret);
 			ws_end_client_connection(ws);
 		}
-
-	} else if (evt->event.fd == ws->fds[1].fd) { /* Console has data */
-		zvfs_eventfd_t data;
-		ssize_t wrote;
-
-		zvfs_eventfd_read(c->ws_out_eventfd, &data);
-
-		if (ws_keepalive_check(&ws->keepalive, ws->fds[0].fd) < 0) {
-			LOG_WRN("%s console: client not answering pings, ending it", c->name);
-			ws_end_client_connection(ws);
-			return;
-		}
-
-		/*
-		 * One buffer a wake: ws_send() waits for the client to take
-		 * it, so a client slower than the host's output would keep
-		 * this going, and the socket service thread with it, which
-		 * serves every console and JTAG chain, for as long as the
-		 * output lasted. A full buffer means there may be more: poke
-		 * the eventfd for another turn once the others have had theirs.
-		 */
-		ret = console_read_async(c, buf, sizeof(buf), &ws->pos);
-		if (ret <= 0)
-			goto do_ws_recv;
-
-		wrote = ws_send(ws->fds[0].fd, buf, ret, true);
-		if (wrote < ret) {
-			LOG_WRN("%s console: websocket wrote %d of %d, ending the client",
-				c->name, (int)(wrote < 0 ? 0 : wrote), (int)ret);
-			ws_end_client_connection(ws);
-			return;
-		}
-		console_read_consume(c, wrote, &ws->pos);
-		if (ret == sizeof(buf))
-			zvfs_eventfd_write(c->ws_out_eventfd, 1);
-		goto do_ws_recv;
 	}
 }
 
@@ -216,8 +352,8 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	}
 
 	/* Without the eventfd nothing would wake the service for output */
-	if (c->ws_out_eventfd < 0) {
-		LOG_ERR("%s console: no eventfd, refusing the websocket client", c->name);
+	if (c->ws_in_eventfd < 0 || c->ws_out_eventfd < 0) {
+		LOG_ERR("%s console: no eventfds, refusing the websocket client", c->name);
 		return -EIO;
 	}
 
@@ -244,13 +380,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 
 	ret = ws_validate_auth(ws_socket, request_ctx, user_data);
 	if (ret < 0)
-		return ret;
-
-	ctx->fds[0].fd = ws_socket;
-	ctx->fds[0].events = ZSOCK_POLLIN | ZSOCK_POLLPRI |
-			     ZSOCK_POLLERR | ZSOCK_POLLHUP;
-	ctx->fds[1].fd = c->ws_out_eventfd;
-	ctx->fds[1].events = ZSOCK_POLLIN;
+		goto error;
 
 	history = ws_wants_history(request_ctx);
 	if (history)
@@ -261,6 +391,26 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	/* Before the service can run the callback, which checks it */
 	ws_keepalive_start(&ctx->keepalive);
 
+	/*
+	 * Immediately wake the client: to send the history it asked for,
+	 * and to read what it had sent along with its auth, which the auth
+	 * read done above may have left in the websocket framing buffer where
+	 * poll() does not see it.
+	 */
+	zvfs_eventfd_write(c->ws_out_eventfd, 1);
+	zvfs_eventfd_write(c->ws_in_eventfd, 1);
+
+	ctx->ws_socket = ws_socket;
+	ctx->ws_recv_buf_nr = 0;  /* a client that went with input waiting for the UART left it here */
+	ctx->ws_recv_buf_pos = 0;
+	ctx->fds[0].fd = ws_socket;
+	ctx->fds[0].events = ZSOCK_POLLIN |
+			     ZSOCK_POLLPRI | ZSOCK_POLLERR | ZSOCK_POLLHUP;
+	ctx->fds[1].fd = c->ws_out_eventfd;
+	ctx->fds[1].events = ZSOCK_POLLIN;
+	ctx->fds[2].fd = c->ws_in_eventfd;  /* polled for the first turn's read, below */
+	ctx->fds[2].events = ZSOCK_POLLIN;
+
 	ret = net_socket_service_register(ctx->svc, ctx->fds,
 					  ARRAY_SIZE(ctx->fds), ctx);
 	if (ret < 0) {
@@ -268,13 +418,6 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		ws_keepalive_stop(&ctx->keepalive);
 		goto error;
 	}
-
-	/*
-	 * A first turn for every client: to send the history it asked for,
-	 * and to read what it sent along with its auth, which the auth read
-	 * left in the framing buffer where poll() does not see it.
-	 */
-	zvfs_eventfd_write(c->ws_out_eventfd, 1);
 
 	LOG_INF("%s console: websocket client connected%s", c->name, history ? " with history" : "");
 
@@ -284,6 +427,7 @@ error:
 	/* The HTTP server closes the websocket and the socket under it */
 	ctx->fds[0].fd = -1;
 	ctx->fds[1].fd = -1;
+	ctx->fds[2].fd = -1;
 	atomic_clear(&ctx->connected); /* Release client */
 
 	return ret;
@@ -302,7 +446,7 @@ error:
 	static struct host_websocket WS_ID(ctx, id) = {				\
 		.path = path_,							\
 		.svc = &WS_ID(svc, id),						\
-		.fds = { { .fd = -1 }, { .fd = -1 } },				\
+		.fds = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, },		\
 	};									\
 	static uint8_t WS_ID(buf, id)[WS_FRAMING_BUF_SIZE];			\
 	static struct http_resource_detail_websocket WS_ID(detail, id) = {	\
