@@ -235,6 +235,15 @@ Boards with one console have "Host", on port 22 and
 /console/rcpu. See
 [the bindings](dts/bindings/).
 
+A console's UART runs at its node's ``current-speed`` until a rate is set
+for it: ``config bmc console RCPU 115200`` in the BMC shell, a PATCH of
+``BitRate`` on its SerialInterface, the rate selector on its web terminal,
+or its menu in wallabmctl. The BMC keeps the rate across reboots, and
+``config show`` lists the consoles' rates. The SerialInterface reports
+the rate in ``BitRate``, as a number in a string, with the devicetree's
+in ``Oem.WallaBMC.DefaultBitRate``. The schema's ``BitRate`` enumeration
+stops at 230400; a faster rate is reported all the same.
+
 ### Console history
 
 Add ``?history=1`` to the websocket URL to first get the console output the BMC
@@ -292,7 +301,8 @@ actions, a BMC reboot and a firmware update, and brings the host consoles,
 the BMC shell and the JTAG chains from their websockets to local TCP ports,
 where a terminal, a YMODEM sender or OpenOCD can use them over the one
 secure connection to the BMC. It can also log a console to a file and serve
-a YMODEM receiver on the host with a file armed in advance.
+a YMODEM receiver on the host with a file armed in advance, and sets a
+console's baud rate.
 
 ```
 export WALLABMC_PASSWORD=<password>

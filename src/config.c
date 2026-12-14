@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(wallabmc_config, LOG_LEVEL_INF);
 #include <zephyr/posix/arpa/inet.h> /* inet_ntop */
 
 #include "config.h"
+#include "console_logger.h"
 #include "main.h"
 #include "net.h"
 #include "wifi.h"
@@ -53,6 +54,7 @@ enum config_id {
 	CFG_HTTPS_KEY = 14,			/* blob: private key, SEC1 DER */
 	CFG_HTTPS_CERT = 15,			/* blob: enum https_cert_source byte, then leaf certificate as DER, or leaf and chain as NUL terminated PEM */
 	CFG_HTTPS_EXTRA_NAMES = 16,		/* blob: C string, no NUL */
+	CFG_BMC_UART_BAUDS = 17,			/* blob: C string, no NUL: "<console>=<baud>\n" for each console off its devicetree rate */
 	/*
 	 * Add field IDs in increasing order and do not reuse deprecated
 	 * ones. Do not change meaning but add new and deprecate old.
@@ -162,6 +164,7 @@ static int config_blob_id(enum config_blob blob)
 	case CONFIG_BLOB_HTTPS_KEY:		return CFG_HTTPS_KEY;
 	case CONFIG_BLOB_HTTPS_CERT:		return CFG_HTTPS_CERT;
 	case CONFIG_BLOB_HTTPS_EXTRA_NAMES:	return CFG_HTTPS_EXTRA_NAMES;
+	case CONFIG_BLOB_BMC_UART_BAUDS:	return CFG_BMC_UART_BAUDS;
 	}
 	return -EINVAL;
 }
@@ -934,6 +937,60 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_bmc_wifi_cmds,
 );
 #endif /* CONFIG_APP_WIFI */
 
+#ifdef CONFIG_APP_CONSOLE_LOGGER
+#define CMD_HELP_BMC_CONSOLE				\
+	"Host console UART baud rate, kept across reboots\n"	\
+	"Usage: bmc console <console> [baud]"
+
+static void config_bmc_console_show(const struct shell *sh, const struct console *c)
+{
+	shell_print(sh, "%s console: %u baud%s%s", c->name, c->baud,
+		    c->baud == c->default_baud ? " (devicetree)" : "",
+		    c->ready ? "" : ", not started");
+}
+
+static int cmd_config_bmc_console(const struct shell *sh, size_t argc, char **argv)
+{
+	struct console *c = console_find(argv[1]);
+	unsigned long baud;
+	char *end;
+	int rc;
+
+	if (!c) {
+		shell_error(sh, "No console %s", argv[1]);
+		return -ENOENT;
+	}
+	if (argc == 2) {
+		config_bmc_console_show(sh, c);
+		return 0;
+	}
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	baud = strtoul(argv[2], &end, 10);
+	if (*end || baud == 0) {
+		shell_error(sh, "Not a number of baud: %s", argv[2]);
+		return -EINVAL;
+	}
+	rc = console_baud_set(c, baud);
+	if (rc == -ENOTSUP)
+		shell_error(sh, "%s console: the UART's driver cannot change its rate", c->name);
+	else if (rc == -ENODEV)
+		shell_error(sh, "%s console: not started", c->name);
+	else if (rc == -EINVAL)
+		shell_error(sh, "%s console: %lu baud refused", c->name, baud);
+	else if (rc)
+		shell_error(sh, "%s console: %lu baud not saved (err=%d)", c->name, baud, rc);
+	else
+		shell_info(sh, "%s console: %lu baud", c->name, baud);
+
+	return rc;
+}
+#endif /* CONFIG_APP_CONSOLE_LOGGER */
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_bmc_cmds,
 	SHELL_CMD_ARG(password,		NULL, CMD_HELP_BMC_ADMIN_PASSWORD, cmd_config_bmc_password, 2, 0),
 	SHELL_CMD_ARG(hostname,		NULL, CMD_HELP_BMC_HOSTNAME, cmd_config_bmc_hostname, 2, 0),
@@ -945,6 +1002,9 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_bmc_cmds,
 	SHELL_CMD_ARG(ntp_server,	NULL, CMD_HELP_BMC_NTP_SERVER, cmd_config_bmc_ntp_server, 2, 0),
 #ifdef CONFIG_APP_WIFI
 	SHELL_CMD(wifi,			&sub_config_bmc_wifi_cmds, "Wi-Fi configuration commands.", NULL),
+#endif
+#ifdef CONFIG_APP_CONSOLE_LOGGER
+	SHELL_CMD_ARG(console,		NULL, CMD_HELP_BMC_CONSOLE, cmd_config_bmc_console, 2, 1),
 #endif
 	SHELL_SUBCMD_SET_END
 );
@@ -1031,6 +1091,7 @@ static const struct {
 	{ "https_key",			CFG_HTTPS_KEY,		CFG_TYPE_SECRET },
 	{ "https_cert",			CFG_HTTPS_CERT,		CFG_TYPE_CERT },
 	{ "https_extra_names",		CFG_HTTPS_EXTRA_NAMES,	CFG_TYPE_STR },
+	{ "bmc_uart_bauds",		CFG_BMC_UART_BAUDS,	CFG_TYPE_STR },
 };
 
 /* The longest CFG_TYPE_STR item */
@@ -1038,6 +1099,9 @@ static const struct {
 BUILD_ASSERT(MAX_HOSTNAME_LEN <= CONFIG_ITEM_STR_MAX);
 BUILD_ASSERT(MAX_NTP_SERVER_LEN <= CONFIG_ITEM_STR_MAX);
 BUILD_ASSERT(MAX_WIFI_SSID_LEN <= CONFIG_ITEM_STR_MAX);
+#ifdef CONFIG_APP_CONSOLE_LOGGER
+BUILD_ASSERT(CONSOLE_BAUDS_SAVED_MAX <= CONFIG_ITEM_STR_MAX);
+#endif
 
 static void config_item_show(const struct shell *sh, const char *name, uint16_t id,
 			     enum config_item_type type)
@@ -1144,6 +1208,11 @@ static int cmd_config_show(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "BMC use NTP: %d",	config_data.bmc_use_ntp);
 	shell_print(sh, "BMC NTP server: %s",	config_data.bmc_ntp_server);
 	shell_print(sh, "Host auto poweron: %d", config_data.host_auto_poweron);
+#ifdef CONFIG_APP_CONSOLE_LOGGER
+	for (int i = 0; i < NCONSOLE; i++)
+		shell_print(sh, "Console %s baud: %u%s", consoles[i].name, consoles[i].baud,
+			    consoles[i].baud == consoles[i].default_baud ? " (devicetree)" : "");
+#endif
 	shell_print(sh, "---------------------");
 
 	return 0;
