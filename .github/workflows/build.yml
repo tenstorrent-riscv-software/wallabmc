@@ -45,6 +45,13 @@ jobs:
             name: atlantis_slt_mcu
           - board: atlantis_evb_mcu
             name: atlantis_evb_mcu
+          # The board validation builds, the test variants: docs/board-test.md
+          - board: atlantis_slt_mcu/stm32f746xx/test
+            name: atlantis_slt_mcu_test
+          - board: atlantis_evb_mcu/stm32f746xx/test
+            name: atlantis_evb_mcu_test
+          - board: nucleo_f767zi/stm32f767xx/atlantis/test
+            name: nucleo_f767zi_atlantis_test
           - board: qemu_cortex_m3
             name: qemu_cortex_m3
           - board: xiao_esp32c6/esp32c6/hpcore

@@ -4,3 +4,6 @@ board:
   vendor: tenstorrent
   socs:
     - name: stm32f746xx
+      variants:
+        # The board validation build, docs/board-test.md
+        - name: test

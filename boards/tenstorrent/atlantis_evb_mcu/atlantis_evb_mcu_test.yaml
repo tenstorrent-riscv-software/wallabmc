@@ -1,0 +1,14 @@
+identifier: atlantis_evb_mcu/stm32f746xx/test
+name: Tenstorrent Atlantis EVB MCU, board validation build
+type: mcu
+arch: arm
+toolchain:
+  - zephyr
+  - gnuarmemb
+ram: 256
+flash: 1024
+supported:
+  - gpio
+  - i2c
+  - netif:eth
+  - rtc

@@ -16,7 +16,7 @@ find_package(Sysbuild REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(sysbuild LANGUAGES)
 
 # Printed after the images are built, so that it is the last thing on screen
-if(BOARD STREQUAL "nucleo_f767zi" AND BOARD_QUALIFIERS MATCHES "/atlantis$")
+if(BOARD STREQUAL "nucleo_f767zi" AND BOARD_QUALIFIERS MATCHES "/atlantis(/test)?$")
   add_custom_target(atlantis_settings_warning ALL
     COMMAND ${CMAKE_COMMAND} -E cmake_echo_color --yellow
       "warning: The atlantis variant has a different flash layout to the plain nucleo_f767zi build."

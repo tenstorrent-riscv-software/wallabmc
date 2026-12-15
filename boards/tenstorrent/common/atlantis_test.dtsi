@@ -1,0 +1,28 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * The board validation build's additions to the Atlantis boards' devicetree,
+ * included by atlantis_slt_mcu_test.overlay and atlantis_evb_mcu_test.overlay
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/* The PMIC bus, I2C5 on the SLT behind J67/J68 at 1-2, for i2c scan */
+&i2c4 {
+	status = "okay";
+};
+
+/*
+ * The checks route every mux by hand, there being no SoC to protect in
+ * this build, so BootFlash and SD are not held-only here.
+ */
+&boot_flash {
+	/delete-property/ held-only;
+};
+
+&sd_slot_mux {
+	/delete-property/ held-only;
+};

@@ -1,0 +1,6 @@
+/*
+ * MCUboot for the SLT's test variant is MCUboot for the SLT: the
+ * test build's additions are the application image's alone. Zephyr
+ * applies only the variant's own files, so this includes the board's.
+ */
+#include "atlantis_slt_mcu.overlay"

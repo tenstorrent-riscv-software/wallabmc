@@ -841,6 +841,13 @@ config APP_STACK_DEBUG
 	select THREAD_ANALYZER
 	select THREAD_ANALYZER_RUN_UNLOCKED
 
+config APP_BOARD_TEST
+	bool "The board validation build's bench commands and jobs"
+	depends on SHELL
+	help
+	  What the test board variants add for the bench. The variants set
+	  it; not for a production image.
+
 config APP_CONSOLE_LOGGER
 	bool "Console logger (capture the wallabmc,console-uart UARTs)"
 	depends on DT_HAS_WALLABMC_CONSOLE_UART_ENABLED
