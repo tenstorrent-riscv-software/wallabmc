@@ -168,13 +168,13 @@ Implemented in WallaBMC
      - PWR1_GD_3V3 / PWR2_GD_3V3
      - ``pwr1_gd_out`` / ``pwr2_gd_out`` + gpio-hogs, rails ``pwr1_gd`` /
        ``pwr2_gd`` (steps 9 / 10)
-     - Power-good handshakes to the SoC through 15K/18K dividers
+     - Power-good handshakes to the SoC through R864-R867 beside U61
        (push-pull only), raised at step 9 / 10 of a power on
    * - PF2
      - OTP_PWRRDY_3V3
      - ``otp_pwrrdy_out`` + gpio-hog, rail ``otp_pwrrdy`` (step 11)
-     - OTP power-ready handshake to the SoC through a 15K/18K divider,
-       raised at step 11 of a power on
+     - OTP power-ready handshake to the SoC through R870/R871 beside
+       U85 (push-pull only), raised at step 11 of a power on
    * - PG0
      - TJ_MAX_3V3
      - ``tj_max``, ``fault`` of ``power_sequencer``
@@ -830,16 +830,51 @@ shifters' internal pull-ups once enabled). Those pull-ups also make
 TJ_MAX_3V3 read high whenever the SoC does not drive it, so the
 sequencer acts only on its edges (see Power).
 
-PWR1_GD, PWR2_GD and OTP_PWRRDY do not go through a shifter: 15K/18K
-dividers (R864-R867, R870/R871) replace the
-unfitted 0R links into U61/U85, so the SoC sees 1.8 V when the
-MCU drives 3.3 V and 0 V when the pin is low or floating (MCU unpowered or
-in reset). The pins must be push-pull: open drain would never reach a
-high. The shifters' B ports stay attached to the 3.3 V nets, so once
-DVDD_1V8 is up their internal pull-ups lift a floating pin to about 1.5 V
-at the SoC; the gpio-hogs keep the three pins driven low from boot, in
-MCUboot and the app, and ``power_init()`` reconfigures them as push-pull
-outputs, still low, until steps 9 to 11 of the sequence raise them.
+PWR1_GD, PWR2_GD and OTP_PWRRDY do not go through a shifter channel.
+On sheet 46 the 0R links R868/R869 from PWR1_GD_1V8/PWR2_GD_1V8 into
+U61's A7/A8 are marked NONE; instead R864/R865 join PWR1_GD_3V3 and
+PWR2_GD_3V3 to the 1.8 V nets directly and R866/R867 take those nets
+to ground. On sheet 47 the link R872 from OTP_PWRRDY into U85's A2 is
+NONE in the same way, R870 joins OTP_PWRRDY_3V3 to OTP_PWRRDY and R871
+takes it to ground. In revs 0.996 to 0.999 those were 15K/18K
+dividers, so the SoC saw 1.8 V when the MCU drove 3.3 V and 0 V when
+the pin was low or floating (MCU unpowered or in reset). Rev 1.0
+(change of 2026-11-20) made R864-R867 200R and R870/R871 470R
+"because the TI chip has an internal pull-up": each pair is now an
+equal divider, so by the resistors alone the SoC sees about 1.65 V at
+AW5 (PWR1_GD), AV5 (PWR2_GD) and BC41 (OTP_PWRRDY) while the MCU
+drives 3.3 V, with 8.3 mA (200R) or 3.5 mA (470R) out of the MCU pin,
+and what the SoC's own pull-up or input does to that is not drawn.
+Measure it during the first power on, across R866, R867 and R871,
+whose other pad is ground (the socket's contacts are not a probe
+point, see below). The pins must be push-pull: open drain would never
+reach a high. The shifters' B ports stay attached to the 3.3 V nets,
+so once DVDD_1V8 is up their internal pull-ups lift a floating pin, to
+about 1.5 V at the SoC through the 15K/18K dividers and to about
+0.15 V at most through the 200R and 470R ones; the gpio-hogs keep the
+three pins driven low from boot, in MCUboot and the app, and
+``power_init()`` reconfigures them as push-pull outputs, still low,
+until steps 9 to 11 of the sequence raise them.
+
+**Probing the SoC side.** The SLT carries the SoC in a socket, on a
+0.8 mm pitch footprint in the gerbers; the EVB solders it down. A lab
+is not assumed able to probe or connect socket contacts. The 1.8 V
+nets between the socket and the shifters on sheets 46 to 48 have no
+test point and no series part, so with the socket empty a SoC-side
+signal is reached at its shifter's pin, a TSSOP at 0.65 mm pitch:
+
+* JTAG: U64 pins 4, 6, 5, 7 for the RCPU chain's TCK, TMS, TDI,
+  TRST and U77 pins 4, 6, 5, 7 for the Ascalon chain's; TDO at U88
+  pin 4 (RCPU) and pin 5 (Ascalon).
+* UART: U89 pin 4 UART0_TXD, pin 6 UART0_RXD, pin 5 UART1_TXD, pin 7
+  UART1_RXD. A loopback is pin 4 to 6 or pin 5 to 7.
+* TJ_MAX_1V8 enters U61 at pin 7 with no resistor; GPIO11/GPIO12 are
+  U61 pins 5/6 (J53 pins 3/1 on the 3.3 V side); GPIO2/GPIO8 are U67
+  pins 8/9.
+* PWR1_GD, PWR2_GD and OTP_PWRRDY at R866, R867 and R871 as above;
+  SYS_RSTN at R533, Q1's drain (sheet 8).
+
+``scripts/bringup/board-test.py`` names these in its steps.
 
 Jumpers and switches
 ====================
@@ -1053,6 +1088,9 @@ Bring-up checklist
    With J81 fitted and J51 open the x16 slot PERST# must follow it.
 #. Measure SYS_RSTN with a USB-C cable on J71 to an idle host (Known
    issues).
+#. With the host on, measure the handshakes at the SoC side across
+   R866 (PWR1_GD), R867 (PWR2_GD) and R871 (OTP_PWRRDY): about 1.65 V
+   by the dividers, not 3.3 V (see Level shifters).
 #. SD card slot S2: this item and the four after it. ``docs/sd-slt.md``
    has them as steps, with what the commands need, what they print and
    what to do when one fails; ``<bmc>`` is the BMC's address. Before
