@@ -43,6 +43,7 @@ struct host_websocket {
 	const struct net_socket_service_desc *svc;
 	uint64_t pos;
 	struct ws_keepalive keepalive;
+	atomic_t connected;       /* a client is connected */
 	struct zsock_pollfd fds[CONSOLE_NR_POLLFD];
 };
 
@@ -64,9 +65,15 @@ static void ws_end_client_connection(struct host_websocket *ws)
 	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
 
-	/* fds[0] last: once it is -1 the HTTP server's thread may take a new client */
-	ws->fds[1].fd = -1;
 	ws->fds[0].fd = -1;
+	ws->fds[1].fd = -1;
+
+	/*
+	 * Atomics order previous stores, so this is a release that pairs
+	 * with the acquire to connect the client, and after this a new
+	 * client may be connected concurrently.
+	 */
+	atomic_clear(&ws->connected);
 }
 
 static void ws_server_cb(struct net_socket_service_event *evt)
@@ -213,7 +220,11 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 		return -EIO;
 	}
 
-	if (ctx->fds[0].fd >= 0) {
+	/*
+	 * Acquire the connected mutual exclusion. Pairs with clearing
+	 * when the client disconnects.
+	 */
+	if (!atomic_cas(&ctx->connected, 0, 1)) {
 		/*
 		 * This console already has a client, and the socket service
 		 * thread owns that connection: refuse the new one rather than
@@ -272,6 +283,7 @@ error:
 	/* The HTTP server closes the websocket and the socket under it */
 	ctx->fds[0].fd = -1;
 	ctx->fds[1].fd = -1;
+	atomic_clear(&ctx->connected); /* Release client */
 
 	return ret;
 }
