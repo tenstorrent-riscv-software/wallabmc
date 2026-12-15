@@ -233,15 +233,28 @@ static uint8_t log_buffers[NCONSOLE][CONFIG_APP_CONSOLE_LOG_SIZE];
 static void rx_eventfd_notify(struct console *c)
 {
 #ifdef CONFIG_CONSOLE_BRIDGE
-	zvfs_eventfd_write(c->tcp_eventfd, 1);
+	zvfs_eventfd_write(c->tcp_out_eventfd, 1);
 #endif
 #ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-	zvfs_eventfd_write(c->ws_eventfd, 1);
+	zvfs_eventfd_write(c->ws_out_eventfd, 1);
 #endif
 }
 
-/* Delay notifying console readers of new data to coalesce data */
+static void tx_eventfd_notify(struct console *c)
+{
+#ifdef CONFIG_CONSOLE_BRIDGE
+	zvfs_eventfd_write(c->tcp_in_eventfd, 1);
+#endif
+#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
+	zvfs_eventfd_write(c->ws_in_eventfd, 1);
+#endif
+}
+
+/* Delay notifying console readers of new data, to coalesce operations */
 #define RX_DELAY_TIME_MS 5
+
+/* Delay notifying console writers of new space, to coalesce operations */
+#define TX_DELAY_TIME_MS 1
 
 static void rx_data_work_fn(struct k_work *work)
 {
@@ -249,6 +262,14 @@ static void rx_data_work_fn(struct k_work *work)
 	struct console *c = CONTAINER_OF(dwork, struct console, rx_work);
 
 	rx_eventfd_notify(c);
+}
+
+static void tx_data_work_fn(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct console *c = CONTAINER_OF(dwork, struct console, tx_work);
+
+	tx_eventfd_notify(c);
 }
 
 static void uart_isr_cb(const struct device *dev, void *user_data)
@@ -269,7 +290,7 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 				k_spinlock_key_t key = k_spin_lock(&c->rx_lock);
 				size_t off = c->received % c->size;
 				size_t size = c->size - off;
-				int nr = uart_fifo_read(dev, c->buf + off, size);
+				int nr = uart_fifo_read(dev, c->rx_buf + off, size);
 				if (nr > 0)
 					c->received += (size_t)nr;
 				k_spin_unlock(&c->rx_lock, key);
@@ -283,21 +304,38 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 		}
 
 		if (uart_irq_tx_ready(dev) > 0) {
-			if (c->tx_pos < c->tx_len) {
-				int nr = uart_fifo_fill(dev, c->tx_buf + c->tx_pos,
-							c->tx_len - c->tx_pos);
-				if (nr > 0)
-					c->tx_pos += nr;
-			}
-			if (c->tx_pos >= c->tx_len) {
+			uint8_t *data;
+			uint32_t len;
+
+			len = ring_buf_get_ptr(&c->tx_ring_buf, &data, 0);
+			if (len == 0) {
 				uart_irq_tx_disable(dev);
 				k_sem_give(&c->tx_done);
+			} else {
+				int nr = uart_fifo_fill(dev, data, len);
+				if (nr < 0) {
+					/* Driver error, clear the ring buffer */
+					uart_irq_tx_disable(dev);
+					nr = len;
+				}
+				ring_buf_consume(&c->tx_ring_buf, nr);
 			}
+			if (TX_DELAY_TIME_MS)
+				k_work_schedule(&c->tx_work, K_MSEC(TX_DELAY_TIME_MS));
+			else
+				k_work_schedule(&c->tx_work, K_NO_WAIT);
 		}
 	}
 }
 
-ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos)
+/*
+ * Non-blocking read from *ppos (or later, if the log has scrolled beyond it).
+ *
+ * Wait for more data by polling the eventfd. Eventfds are only armed after
+ * more data comes in, not if there is data remaining, so a reader/poller must
+ * not poll expecting a notification due to data available.
+ */
+ssize_t console_read_async(struct console *c, uint8_t *data, size_t size, uint64_t *ppos)
 {
 	uint64_t pos = *ppos;
 	uint64_t start;
@@ -314,6 +352,10 @@ ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppo
 		ret = -EINVAL;
 		goto out;
 	}
+	if (pos == c->received) {
+		ret = -EAGAIN;
+		goto out;
+	}
 
 	if (c->received < c->size) {
 		start = 0;
@@ -321,8 +363,11 @@ ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppo
 		start = c->received - c->size;
 	}
 
-	if (start > pos)
-		pos = start; /* lost characters, advance pos */
+	if (start > pos) {
+		/* lost characters, advance pos */
+		pos = start;
+		*ppos = pos;
+	}
 
 	while (copied < size) {
 		off = pos % c->size;
@@ -330,7 +375,7 @@ ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppo
 		len = MIN(len, size - copied);
 		if (len == 0)
 			break;
-		memcpy(buf + copied, c->buf + off, len);
+		memcpy(data + copied, c->rx_buf + off, len);
 		pos += len;
 		copied += len;
 	}
@@ -338,44 +383,79 @@ ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppo
 out:
 	k_spin_unlock(&c->rx_lock, key);
 
-	*ppos = pos;
-
 	return copied ? copied : ret;
 }
 
-/*
- * Blocks until the ISR has pushed the whole buffer to the FIFO, but not
- * forever: a UART whose TX interrupt never fires must not wedge the
- * bridge that writes to it.
- */
-ssize_t console_write(struct console *c, const uint8_t *buf, size_t size)
+void console_read_consume(struct console *c, size_t size, uint64_t *ppos)
 {
-	ssize_t ret = size;
+	*ppos += size;
+}
+
+/*
+ * Non-blocking write. No atomicity, if the ring buffer fills it can be
+ * interleaved with characters from other writers.
+ *
+ * Returns -EAGAIN if no data could be written (or < nr if fewer bytes than
+ * intended were written).
+ *
+ * Wait for more data by polling the eventfd. Eventfds are only armed after
+ * more data is sent, not if there is room remaining, so a writer/poller must
+ * not poll expecting a notification due to room available.
+ * Poll will work as expected after a short or -EAGAIN write.
+ */
+ssize_t console_write_async(struct console *c, const uint8_t *data, size_t size)
+{
+	k_spinlock_key_t key;
+	uint32_t ret;
 
 	if (!c->ready)
 		return -ENODEV;
 
-	k_mutex_lock(&c->tx_mutex, K_FOREVER);
+	key = k_spin_lock(&c->tx_lock);
+	ret = ring_buf_put(&c->tx_ring_buf, data, size);
+	k_spin_unlock(&c->tx_lock, key);
 
-	c->tx_buf = buf;
-	c->tx_len = size;
-	c->tx_pos = 0;
-	k_sem_reset(&c->tx_done);
+	if (ret == 0)
+		return -EAGAIN;
 
 	uart_irq_tx_enable(c->uart);
-	if (k_sem_take(&c->tx_done, K_MSEC(200 + size * 10 * 1000 / c->baud)) < 0) {
-		uart_irq_tx_disable(c->uart);
-		LOG_WRN("%s console: TX timed out after %u of %u bytes", c->name,
-			(unsigned int)c->tx_pos, (unsigned int)size);
-		ret = -ETIMEDOUT;
+
+	return ret;
+}
+
+ssize_t console_write(struct console *c, const uint8_t *data, size_t size)
+{
+	size_t written = 0;
+
+	k_mutex_lock(&c->tx_mutex, K_FOREVER);
+	k_sem_reset(&c->tx_done);
+
+	while (written < size) {
+		ssize_t ret;
+
+		ret = console_write_async(c, data + written, size - written);
+		if (ret < 0) {
+			if (ret != -EAGAIN) {
+				k_mutex_unlock(&c->tx_mutex);
+				return written ? written : ret;
+			}
+
+			if (k_sem_take(&c->tx_done, K_MSEC(200 + size * 10 * 1000 / c->baud)) < 0) {
+				LOG_WRN("%s console: TX timed out after %u of %u bytes", c->name,
+					(unsigned int)written, (unsigned int)size);
+				k_mutex_unlock(&c->tx_mutex);
+				return written ? written : -ETIMEDOUT;
+			}
+
+			continue;
+		}
+
+		written += ret;
 	}
 
-	c->tx_buf = NULL;
-	c->tx_len = 0;
-	c->tx_pos = 0;
-
 	k_mutex_unlock(&c->tx_mutex);
-	return ret;
+
+	return written;
 }
 
 int console_seek_end(struct console *c, uint64_t *ppos)
@@ -414,19 +494,23 @@ int console_logger_init(void)
 		k_mutex_init(&c->tx_mutex);
 		k_sem_init(&c->tx_done, 0, 1);
 		k_work_init_delayable(&c->rx_work, rx_data_work_fn);
+		k_work_init_delayable(&c->tx_work, tx_data_work_fn);
 #ifdef CONFIG_CONSOLE_BRIDGE
-		c->tcp_eventfd = zvfs_eventfd(0, 0);
-		if (c->tcp_eventfd < 0)
+		c->tcp_in_eventfd = zvfs_eventfd(0, 0);
+		c->tcp_out_eventfd = zvfs_eventfd(0, 0);
+		if (c->tcp_in_eventfd < 0 || c->tcp_out_eventfd < 0)
 			LOG_ERR("%s console: no eventfd for the TCP bridge (%d), see ZVFS_EVENTFD_MAX",
 				c->name, errno);
 #endif
 #ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-		c->ws_eventfd = zvfs_eventfd(0, 0);
-		if (c->ws_eventfd < 0)
+		c->ws_in_eventfd = zvfs_eventfd(0, 0);
+		c->ws_out_eventfd = zvfs_eventfd(0, 0);
+		if (c->ws_in_eventfd < 0 || c->ws_out_eventfd < 0)
 			LOG_ERR("%s console: no eventfd for the websocket (%d), see ZVFS_EVENTFD_MAX",
 				c->name, errno);
 #endif
-		c->buf = log_buffers[i];
+		ring_buf_init(&c->tx_ring_buf, sizeof(c->tx_buf), c->tx_buf);
+		c->rx_buf = log_buffers[i];
 
 		/*
 		 * The mux is the mux subsystem's, which routed it before this;

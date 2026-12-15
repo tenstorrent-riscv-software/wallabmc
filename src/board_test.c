@@ -287,18 +287,22 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 		sent += rc;
 		/* The bytes' time on the wire and back into the ring, and some */
 		k_msleep(20 + 2 * (n * 10 * 1000) / baud);
-		got = console_read(to, back, n, &pos);
+		got = console_read_async(to, back, n, &pos);
+		if (got == -EAGAIN)
+			got = 0; /* nothing back: the totals say */
 		if (got < 0) {
 			rc = got;
 			break;
 		}
+		console_read_consume(to, got, &pos);
 		back_n += got;
 		for (ssize_t i = 0; i < got; i++) {
 			if (back[i] != pattern[i])
 				wrong++;
 		}
 		/* What follows the pattern is wrong too: count it, not skip it */
-		while ((got = console_read(to, back, n, &pos)) > 0) {
+		while ((got = console_read_async(to, back, n, &pos)) > 0) {
+			console_read_consume(to, got, &pos);
 			back_n += got;
 			wrong += got;
 		}

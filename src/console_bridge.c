@@ -83,7 +83,7 @@ static void console_handle_listen(int i, short revents)
 	}
 
 	/* Without the eventfd nothing would wake the daemon for output */
-	if (c->tcp_eventfd < 0) {
+	if (c->tcp_out_eventfd < 0) {
 		LOG_ERR("%s: no eventfd, refusing the TCP client", c->name);
 		close(client_fd);
 		return;
@@ -100,7 +100,7 @@ static void console_handle_listen(int i, short revents)
 	console_seek_end(c, &b->pos);
 	b->client_fd = client_fd;
 	poll_fds_client[i].fd = client_fd;
-	poll_fds_console[i].fd = c->tcp_eventfd;
+	poll_fds_console[i].fd = c->tcp_out_eventfd;
 }
 
 /* send() may take less than it was given; the rest follows, as for JTAG */
@@ -166,7 +166,7 @@ disconnect:
 		zvfs_eventfd_t data;
 		ssize_t nr;
 
-		zvfs_eventfd_read(c->tcp_eventfd, &data);
+		zvfs_eventfd_read(c->tcp_out_eventfd, &data);
 
 		/*
 		 * One buffer a pass: send() waits for the client to take it,
@@ -175,7 +175,7 @@ disconnect:
 		 * output lasted. A full buffer means there may be more: poke
 		 * the eventfd for another pass once the others have had theirs.
 		 */
-		nr = console_read(c, buf, sizeof(buf), &b->pos);
+		nr = console_read_async(c, buf, sizeof(buf), &b->pos);
 		if (nr < 0) {
 			LOG_WRN("%s console: read error: %d", c->name, (int)nr);
 			goto disconnect;
@@ -187,8 +187,9 @@ disconnect:
 			LOG_WRN("%s console: send error: %d", c->name, errno);
 			goto disconnect;
 		}
+		console_read_consume(c, nr, &b->pos);
 		if (nr == sizeof(buf))
-			zvfs_eventfd_write(c->tcp_eventfd, 1);
+			zvfs_eventfd_write(c->tcp_out_eventfd, 1);
 	}
 }
 

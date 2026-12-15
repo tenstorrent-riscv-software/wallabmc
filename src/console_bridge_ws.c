@@ -111,7 +111,7 @@ do_ws_recv:
 		 * to wake us up here any time we read the websocket and don't find
 		 * it -EAGAIN.
 		 */
-		zvfs_eventfd_write(c->ws_eventfd, 1);
+		zvfs_eventfd_write(c->ws_out_eventfd, 1);
 
 		if (ret == 0)
 			return;
@@ -133,7 +133,7 @@ do_ws_recv:
 		zvfs_eventfd_t data;
 		ssize_t wrote;
 
-		zvfs_eventfd_read(c->ws_eventfd, &data);
+		zvfs_eventfd_read(c->ws_out_eventfd, &data);
 
 		if (ws_keepalive_check(&ws->keepalive, ws->fds[0].fd) < 0) {
 			LOG_WRN("%s console: client not answering pings, ending it", c->name);
@@ -149,7 +149,7 @@ do_ws_recv:
 		 * output lasted. A full buffer means there may be more: poke
 		 * the eventfd for another turn once the others have had theirs.
 		 */
-		ret = console_read(c, buf, sizeof(buf), &ws->pos);
+		ret = console_read_async(c, buf, sizeof(buf), &ws->pos);
 		if (ret <= 0)
 			goto do_ws_recv;
 
@@ -160,8 +160,9 @@ do_ws_recv:
 			ws_end_client_connection(ws);
 			return;
 		}
+		console_read_consume(c, wrote, &ws->pos);
 		if (ret == sizeof(buf))
-			zvfs_eventfd_write(c->ws_eventfd, 1);
+			zvfs_eventfd_write(c->ws_out_eventfd, 1);
 		goto do_ws_recv;
 	}
 }
@@ -215,7 +216,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	}
 
 	/* Without the eventfd nothing would wake the service for output */
-	if (c->ws_eventfd < 0) {
+	if (c->ws_out_eventfd < 0) {
 		LOG_ERR("%s console: no eventfd, refusing the websocket client", c->name);
 		return -EIO;
 	}
@@ -248,7 +249,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	ctx->fds[0].fd = ws_socket;
 	ctx->fds[0].events = ZSOCK_POLLIN | ZSOCK_POLLPRI |
 			     ZSOCK_POLLERR | ZSOCK_POLLHUP;
-	ctx->fds[1].fd = c->ws_eventfd;
+	ctx->fds[1].fd = c->ws_out_eventfd;
 	ctx->fds[1].events = ZSOCK_POLLIN;
 
 	history = ws_wants_history(request_ctx);
@@ -273,7 +274,7 @@ static int console_ws_http_cb(int ws_socket, struct http_request_ctx *request_ct
 	 * and to read what it sent along with its auth, which the auth read
 	 * left in the framing buffer where poll() does not see it.
 	 */
-	zvfs_eventfd_write(c->ws_eventfd, 1);
+	zvfs_eventfd_write(c->ws_out_eventfd, 1);
 
 	LOG_INF("%s console: websocket client connected%s", c->name, history ? " with history" : "");
 
@@ -350,7 +351,7 @@ int console_bridge_ws_init(void)
 			*p = tolower((unsigned char)*p);
 
 		ws->c = &consoles[i];
-		ws_keepalive_init(&ws->keepalive, ws->c->ws_eventfd);
+		ws_keepalive_init(&ws->keepalive, ws->c->ws_out_eventfd);
 
 		LOG_INF("%s console: websocket at %s", ws->c->name, ws->path);
 	}
