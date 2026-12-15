@@ -260,9 +260,13 @@ the node's ``label`` in lower case, which takes the admin password like the
 consoles; ``CONFIG_JTAG_SERVER_TCP`` and ``CONFIG_JTAG_SERVER_WS`` build each
 in, as ``CONFIG_CONSOLE_BRIDGE`` and ``CONFIG_APP_WEB_TERMINAL_HOST_SERIAL`` do
 for the consoles, the raw TCP port off by default where the websocket is
-built. Redfish lists the chains in the manager's NetworkProtocol under
-``Oem.WallaBMC.JTAG``, each with its name, whether it is served, the path of
-its websocket and, with ``CONFIG_JTAG_SERVER_TCP``, its port:
+built. A chain behind a board mux, as both of the Atlantis boards' are,
+has the mux held on its route to the BMC for the length of a session, the
+chain's name as the mux's ``Owner`` (see Board muxes), and on the route
+chosen for it between sessions. Redfish lists the chains in the manager's
+NetworkProtocol under ``Oem.WallaBMC.JTAG``, each with its name, whether
+it is served, the path of its websocket and, with ``CONFIG_JTAG_SERVER_TCP``,
+its port:
 
 ```
 $ curl -sk -u admin:$PW https://wallabmc.local.net/redfish/v1/Managers/bmc/NetworkProtocol | jq .Oem.WallaBMC.JTAG
@@ -301,8 +305,9 @@ actions, a BMC reboot and a firmware update, and brings the host consoles,
 the BMC shell and the JTAG chains from their websockets to local TCP ports,
 where a terminal, a YMODEM sender or OpenOCD can use them over the one
 secure connection to the BMC. It can also log a console to a file and serve
-a YMODEM receiver on the host with a file armed in advance, and sets a
-console's baud rate.
+a YMODEM receiver on the host with a file armed in advance, sets a
+console's baud rate, and it lists the board's muxes (see Board muxes) and
+routes them.
 
 ```
 export WALLABMC_PASSWORD=<password>
@@ -313,6 +318,55 @@ nc 127.0.0.1 5001
 
 The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for; a BMC that
 serves no HTTPS is given as ``http://<addr>``.
+
+### Board muxes
+
+Each ``wallabmc,mux`` devicetree node is a signal mux on the board that
+the BMC routes: the Atlantis boards have "UART", which routes both SoC
+UARTs between the BMC (``BMC``), the FT4232 USB bridge (``USB``) and
+the headers (``Header``); "JTAG-Ascalon" and "JTAG-RCPU", which route
+each JTAG chain the same way, ``USB`` by default; "BootFlash", which
+gives the boot flash to the SoC (``SoC``) or the BMC (``BMC``) or
+isolates it (``Off``), held-only, so on ``SoC`` until a subsystem takes
+it; and "SD", which gives slot S2 to the SoC (``SoC``) or the BMC
+(``BMC``) the same way, held-only too, on ``BMC`` while the card writer
+has a job. The P550 has "UART", ``BMC`` or ``USB``. Each mux takes
+its saved route at boot, or its devicetree default, and keeps a change
+across reboots;
+``config clear_and_reboot`` restores the defaults. A mux the host needs
+on one route, the boot flash on ``SoC``, says so in its devicetree
+``host-route``: ``power on`` is refused while a subsystem holds it
+elsewhere, and logs a warning when it was routed elsewhere, since the
+host may boot some other way; a mux a failed change left on no route
+is put back on its route first. On the BMC shell,
+``mux`` lists the muxes, ``mux UART`` shows one and ``mux UART USB``
+routes it. Redfish lists them under
+``/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes``, linked from the
+manager's ``Oem.WallaBMC.Muxes``, each with its ``Routes``, ``Route``
+and ``DefaultRoute``, and a PATCH of ``Route`` moves it; the web UI's
+System page has the same as a table, a selector a mux:
+
+```
+curl -k -u admin:admin -X PATCH -H 'Content-Type: application/json' \
+     -d '{"Route": "USB"}' https://<bmc>/redfish/v1/Managers/bmc/Oem/WallaBMC/Muxes/UART
+```
+
+A console whose UART is routed away from the BMC stays listed and
+logging, and sees nothing until the UART comes back; its
+SerialInterface says so, in ``Oem.WallaBMC``: ``Mux``, a link to the
+mux, ``MuxRoute``, the route that reaches the BMC, and ``Connected``,
+whether the mux is on it, and the web UI's terminal notes it when
+opened.
+
+A subsystem that needs a route for a while holds the mux on it: the
+member's ``ActiveRoute``, the route the lines are on, then differs from
+``Route``, the choice the mux goes back to, ``Owner`` names the holder
+for as long as it holds, and the PATCH is refused with 409 until it
+lets go. A failed change leaves ``ActiveRoute`` out, the lines on no
+route. The shell's listing says the same. A mux whose devicetree node
+says ``held-only`` is routed that way alone: it stays on its default
+route, its member says ``HeldOnly``, and the shell, a PATCH, wallabmctl
+and the web UI refuse to move it. See [the bindings](dts/bindings/).
 
 ### HTTPS certificates
 

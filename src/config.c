@@ -18,6 +18,7 @@ LOG_MODULE_REGISTER(wallabmc_config, LOG_LEVEL_INF);
 #include "config.h"
 #include "console_logger.h"
 #include "main.h"
+#include "muxes.h"
 #include "net.h"
 #include "wifi.h"
 #include "ntp.h"
@@ -55,6 +56,7 @@ enum config_id {
 	CFG_HTTPS_CERT = 15,			/* blob: enum https_cert_source byte, then leaf certificate as DER, or leaf and chain as NUL terminated PEM */
 	CFG_HTTPS_EXTRA_NAMES = 16,		/* blob: C string, no NUL */
 	CFG_BMC_UART_BAUDS = 17,			/* blob: C string, no NUL: "<console>=<baud>\n" for each console off its devicetree rate */
+	CFG_MUX_ROUTES = 18,			/* blob: C string, no NUL: "<mux>=<route>\n" for each mux off its default */
 	/*
 	 * Add field IDs in increasing order and do not reuse deprecated
 	 * ones. Do not change meaning but add new and deprecate old.
@@ -165,6 +167,7 @@ static int config_blob_id(enum config_blob blob)
 	case CONFIG_BLOB_HTTPS_CERT:		return CFG_HTTPS_CERT;
 	case CONFIG_BLOB_HTTPS_EXTRA_NAMES:	return CFG_HTTPS_EXTRA_NAMES;
 	case CONFIG_BLOB_BMC_UART_BAUDS:	return CFG_BMC_UART_BAUDS;
+	case CONFIG_BLOB_MUX_ROUTES:		return CFG_MUX_ROUTES;
 	}
 	return -EINVAL;
 }
@@ -944,9 +947,13 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_config_bmc_wifi_cmds,
 
 static void config_bmc_console_show(const struct shell *sh, const struct console *c)
 {
-	shell_print(sh, "%s console: %u baud%s%s", c->name, c->baud,
-		    c->baud == c->default_baud ? " (devicetree)" : "",
-		    c->ready ? "" : ", not started");
+	shell_fprintf(sh, SHELL_NORMAL, "%s console: %u baud%s%s", c->name, c->baud,
+		      c->baud == c->default_baud ? " (devicetree)" : "",
+		      c->ready ? "" : ", not started");
+	if (c->mux)
+		shell_fprintf(sh, SHELL_NORMAL, ", behind mux %s%s", c->mux_label,
+			      console_connected(c) ? "" : ", routed away from the BMC");
+	shell_fprintf(sh, SHELL_NORMAL, "\n");
 }
 
 static int cmd_config_bmc_console(const struct shell *sh, size_t argc, char **argv)
@@ -1092,6 +1099,7 @@ static const struct {
 	{ "https_cert",			CFG_HTTPS_CERT,		CFG_TYPE_CERT },
 	{ "https_extra_names",		CFG_HTTPS_EXTRA_NAMES,	CFG_TYPE_STR },
 	{ "bmc_uart_bauds",		CFG_BMC_UART_BAUDS,	CFG_TYPE_STR },
+	{ "mux_routes",			CFG_MUX_ROUTES,		CFG_TYPE_STR },
 };
 
 /* The longest CFG_TYPE_STR item */
@@ -1101,6 +1109,9 @@ BUILD_ASSERT(MAX_NTP_SERVER_LEN <= CONFIG_ITEM_STR_MAX);
 BUILD_ASSERT(MAX_WIFI_SSID_LEN <= CONFIG_ITEM_STR_MAX);
 #ifdef CONFIG_APP_CONSOLE_LOGGER
 BUILD_ASSERT(CONSOLE_BAUDS_SAVED_MAX <= CONFIG_ITEM_STR_MAX);
+#endif
+#ifdef CONFIG_APP_MUXES
+BUILD_ASSERT(MUX_SAVED_MAX <= CONFIG_ITEM_STR_MAX);
 #endif
 
 static void config_item_show(const struct shell *sh, const char *name, uint16_t id,

@@ -23,6 +23,7 @@ LOG_MODULE_REGISTER(wallabmc, LOG_LEVEL_INF);
 #include "power.h"
 #include "rtc.h"
 #include "sensors.h"
+#include "muxes.h"
 #include "jtag.h"
 #include "sd.h"
 #include "console_logger.h"
@@ -481,6 +482,13 @@ int main(void)
 	LOG_DBG("Reset init");
 	if (reset_init() < 0) {
 		LOG_ERR("Reset init failed");
+		fail_status = true;
+	}
+
+	/* The muxes route the consoles and JTAG chains, so before them */
+	LOG_DBG("Muxes init");
+	if (muxes_init() < 0) {
+		LOG_ERR("Muxes init failed");
 		fail_status = true;
 	}
 

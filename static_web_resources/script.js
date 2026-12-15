@@ -92,7 +92,7 @@ const NET_CFG = [
 	['cfg-ntp', d => String(Boolean(d.netProto?.NTP?.ProtocolEnabled)), (p, v) => { p.ntp.ProtocolEnabled = v === 'true'; }],
 	['cfg-ntp-server', d => d.netProto?.NTP?.NTPServers?.[0] || '', (p, v) => { p.ntp.NTPServers = [v]; }], // the BMC takes NTPServers[0]; "" clears it
 ];
-const SECTIONS = ['general', 'network', 'https', 'firmware', 'host-control', 'sensors', 'password', 'terminal'];
+const SECTIONS = ['general', 'network', 'https', 'firmware', 'system', 'sensors', 'password', 'terminal'];
 
 function buildReadGrid(containerId, defs) {
 	$(containerId).innerHTML = defs.map(([id, label]) =>
@@ -337,6 +337,10 @@ class WSConsole {
 		};
 		this.term.focus();
 	}
+	// A line in yellow, for something the BMC knows about the console
+	note(text) {
+		this.term.write(`\r\n\x1b[33m${text}\x1b[0m\n`);
+	}
 	destroy() {
 		this.ro.disconnect();
 		this.ws.onclose = null;
@@ -374,12 +378,15 @@ function openTerm(sec) {
 
 // The console's SerialInterface again when its terminal opens, while the
 // terminal is this one: the rate may have been set from the shell or
-// wallabmctl since the page loaded, and the selector shows the BMC's
+// wallabmctl since the page loaded, and the selector shows the BMC's; and
+// a host console behind a board mux that is routed elsewhere shows nothing,
+// which is said, from its mux
 async function refreshConsole(sec, t) {
 	const c = CONSOLES[sec];
 	if (!c.res)
 		return;
-	const baud = Number((await api(c.res))?.BitRate);
+	const s = await api(c.res);
+	const baud = Number(s?.BitRate), w = s?.Oem?.WallaBMC;
 	if (state.terms[sec] !== t)
 		return;
 	if (baud && baud !== c.baud) {
@@ -387,6 +394,15 @@ async function refreshConsole(sec, t) {
 		if (state.activeSec === sec)
 			showBaud(sec);
 	}
+	if (w?.Connected !== false || !w.Mux?.['@odata.id'])
+		return;
+	const m = await api(w.Mux['@odata.id']);
+	// Nothing to say when it was routed back between the two reads
+	if (state.terms[sec] !== t || m.ActiveRoute === w.MuxRoute)
+		return;
+	t.note((m.ActiveRoute ? `The BMC has this UART routed to "${m.ActiveRoute}", not to itself: `
+			      : `The BMC has this UART's mux on no route: `) +
+	       `nothing arrives until mux ${m.Id} is on "${w.MuxRoute}".`);
 }
 
 function removeConsoles() {
@@ -515,6 +531,8 @@ async function refreshSection(sec) {
 		refreshConfig();
 	} else if (sec === 'https') {
 		await refreshCert();
+	} else if (sec === 'system') {
+		await refreshMuxes();
 	}
 }
 $('sidebar').onclick = (e) => {
@@ -712,6 +730,8 @@ async function refreshSystem(isPoll = false) {
 
 	if (eth)
 		updateReadGrid(NET_FIELDS, eth.IPv4Addresses?.[0]);
+	if (state.activeSec === 'system')
+		await refreshMuxes(isPoll).catch(() => {});
 	schedule('sys', refreshSystem, 10000);
 }
 
@@ -721,7 +741,7 @@ function refreshConfig() {
 	state.netForm = NET_CFG.map(([id]) => $(id).value);
 }
 
-// --- Host Control (Power Actions & Restore Policy) ---
+// --- System (Power Actions & Restore Policy) ---
 bindAction('power-actions', 'click', async (e) => {
 	const resetType = e.target.closest('button')?.dataset.pwr;
 	if (!resetType)
@@ -760,6 +780,114 @@ bindAction('save-policy-btn', 'click', async () => {
 	}
 	toast('Power restore policy updated.', 'ok');
 });
+
+// --- Board Muxes ---
+// The board's muxes, the manager's Oem.WallaBMC.Muxes collection: a row
+// each, with its routes in a selector, the chosen one selected and the
+// board's default marked. A choice is confirmed, the keyboard's arrows
+// changing a selector without opening it, then PATCHed, and the BMC
+// keeps it. A mux a subsystem holds, for a JTAG session say, shows the
+// holder and is not moved. Read when the section is opened and on the
+// system poll while it shows, as a hold comes and goes with its session
+// and another client may route a mux: a poll puts what it read into a
+// table with a selector in use rather than replacing it, for its open
+// list and its focus. Read again after a change, when the selector that
+// made it keeps its focus, for the keyboard. Hidden on a BMC with no
+// muxes.
+async function refreshMuxes(isPoll = false) {
+	const link = state.data.bmc?.Oem?.WallaBMC?.Muxes?.['@odata.id'];
+	const list = link ? await api(link, 'GET', null, isPoll) : null;
+	const rows = [];
+	for (const m of list?.Members || []) {
+		const mux = await api(m['@odata.id'], 'GET', null, isPoll).catch(() => null);
+		if (typeof mux?.Id !== 'string' || !Array.isArray(mux.Routes))
+			return;  // a member not read: the table stays as it was until the next poll
+		rows.push(muxRow(mux, m['@odata.id']));
+	}
+	const focused = $('mux-rows').contains(document.activeElement) ? document.activeElement : null;
+	show('muxes', rows.length > 0);
+	if (focused && isPoll && updateMuxRows(rows))
+		return;
+	$('mux-rows').replaceChildren(...rows);
+	if (focused) {
+		const label = focused.getAttribute('aria-label');
+		for (const sel of $('mux-rows').querySelectorAll('select'))
+			if (sel.getAttribute('aria-label') === label)
+				sel.focus();
+	}
+}
+
+// What was read into the rows shown, in place, their selectors left as
+// they are: false when the muxes or their routes are not the same
+function updateMuxRows(rows) {
+	const shown = [...$('mux-rows').children];
+	const key = row => {
+		const sel = row.querySelector('select');
+		return [sel.getAttribute('aria-label'), ...[...sel.options].map(o => o.value)].join('\n');
+	};
+
+	if (shown.length !== rows.length || shown.some((row, i) => key(row) !== key(rows[i])))
+		return false;
+	shown.forEach((row, i) => {
+		const sel = row.querySelector('select'), read = rows[i].querySelector('select');
+
+		sel.value = read.value;
+		sel.dataset.route = read.dataset.route;
+		sel.disabled = read.disabled;
+		sel.title = read.title;
+		row.querySelector('small').textContent = rows[i].querySelector('small').textContent;
+	});
+	return true;
+}
+
+function muxRow(mux, res) {
+	const sel = document.createElement('select');
+	for (const r of mux.Routes)
+		sel.add(new Option(r === mux.DefaultRoute ? `${r} (board default)` : r, r));
+	if (!mux.Routes.includes(mux.Route))
+		sel.add(new Option('', ''), 0);
+	sel.value = mux.Route ?? '';
+	const held = typeof mux.Owner === 'string', fixed = mux.HeldOnly === true;
+	sel.disabled = held || fixed;
+	sel.title = held ? `Held by ${mux.Owner} for now`
+		  : fixed ? 'Routed only by the BMC subsystem that holds it'
+		  : 'Routes the mux now; the BMC keeps the route across reboots';
+	sel.setAttribute('aria-label', `${mux.Id} route`);  // the name is in another cell
+	sel.dataset.route = sel.value;  // to go back to when a change is not confirmed
+	sel.onchange = () => {
+		if (!confirm(`Route ${mux.Id} to ${sel.value}?`)) {
+			sel.value = sel.dataset.route;
+			return;
+		}
+		routeMux(mux.Id, res, sel.value);
+	};
+	// Where the lines are, when that is not the chosen route: a failed change leaves ActiveRoute out
+	const note = document.createElement('small'), where = mux.ActiveRoute ?? 'no route';
+	if (held)
+		note.textContent = `on ${where} for ${mux.Owner}`;
+	else if (mux.ActiveRoute !== mux.Route)
+		note.textContent = `lines on ${where}`;
+	else if (fixed)
+		note.textContent = 'not routed by hand';
+	const tr = document.createElement('tr');
+	for (const cell of [mux.Id, sel, note]) {
+		const td = document.createElement('td');
+		td.append(cell);
+		tr.append(td);
+	}
+	return tr;
+}
+
+async function routeMux(id, res, route) {
+	try {
+		await api(res, 'PATCH', { Route: route });
+		toast(`${id}: ${route}`, 'ok');
+	} catch (err) {
+		// A 409 names the holder: the mux was taken since the table was read
+		toast(err.message, 'danger');
+	}
+	await refreshMuxes().catch(err => toast(err.message, 'danger'));
+}
 
 // --- BMC Reboot & Time Sync ---
 // The BMC reboots without answering, and the request may not fail for
