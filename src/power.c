@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <zephyr/sys/util.h>
+#include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 
@@ -1200,6 +1201,103 @@ static int cmd_power_force_off(const struct shell *sh, size_t argc, char **argv)
 	return rc;
 }
 
+#ifdef CONFIG_APP_BOARD_TEST
+/*
+ * power hold <rail>: the rails up to it, the host in reset, as a
+ * borrower has them, for a bench check that needs a rail up with the
+ * host off; power release takes them down. Only in the test build.
+ */
+static bool shell_holds;
+/*
+ * The UART and websocket shells run their handlers on two threads: one
+ * command at a time, so that a release cannot pass the check of
+ * shell_holds twice and end a borrower's lockout that is not its own.
+ */
+static K_MUTEX_DEFINE(shell_hold_lock);
+
+static int power_hold_locked(const struct shell *sh, size_t argc, char **argv)
+{
+	unsigned int i;
+	int rc;
+
+	ARG_UNUSED(argc);
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+	for (i = 0; i < ARRAY_SIZE(power_on_sequence); i++) {
+		if (!strcmp(power_on_sequence[i]->name, argv[1]))
+			break;
+	}
+	if (i == ARRAY_SIZE(power_on_sequence)) {
+		shell_error(sh, "No rail %s in the power-on sequence", argv[1]);
+		return -ENOENT;
+	}
+	if (shell_holds) {
+		shell_error(sh, "rails are held: power release first");
+		return -EBUSY;
+	}
+	rc = host_power_lockout(true);
+	if (rc) {
+		shell_error(sh, "host power could not be locked out (err=%d)", rc);
+		return rc;
+	}
+	rc = power_hold_rails(power_on_sequence, i + 1);
+	if (rc) {
+		host_power_lockout(false);
+		shell_error(sh, "the rails could not be held (err=%d)", rc);
+		return rc;
+	}
+	shell_holds = true;
+
+	return 0;
+}
+
+static int power_release_locked(const struct shell *sh)
+{
+	int rc;
+
+	if (!shell_holds) {
+		shell_error(sh, "no rails are held by the shell");
+		return -EPERM;
+	}
+	rc = power_hold_rails(NULL, 0);
+	shell_holds = false;
+	host_power_lockout(false);
+	/* An enable left on: as after a failed power off, power off is the retry */
+	if (rc)
+		shell_error(sh, "the rails could not be taken down (err=%d): power off to retry", rc);
+
+	return rc;
+}
+
+static int cmd_power_hold(const struct shell *sh, size_t argc, char **argv)
+{
+	int rc;
+
+	k_mutex_lock(&shell_hold_lock, K_FOREVER);
+	rc = power_hold_locked(sh, argc, argv);
+	k_mutex_unlock(&shell_hold_lock);
+
+	return rc;
+}
+
+static int cmd_power_release(const struct shell *sh, size_t argc, char **argv)
+{
+	int rc;
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	k_mutex_lock(&shell_hold_lock, K_FOREVER);
+	rc = power_release_locked(sh);
+	k_mutex_unlock(&shell_hold_lock);
+
+	return rc;
+}
+#endif /* CONFIG_APP_BOARD_TEST */
+
 static int cmd_power_state(const struct shell *sh, size_t argc, char **argv)
 {
 	int state;
@@ -1229,6 +1327,10 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_power_cmds,
 	SHELL_CMD(off,       NULL, "Power off (short press).", cmd_power_off),
 	SHELL_CMD(force-off, NULL, "Force off (long press).",  cmd_power_force_off),
 	SHELL_CMD(state,     NULL, "Show host power state.",   cmd_power_state),
+#ifdef CONFIG_APP_BOARD_TEST
+	SHELL_CMD_ARG(hold,  NULL, "<rail>: the rails up to it, the host in reset.", cmd_power_hold, 2, 0),
+	SHELL_CMD(release,   NULL, "Take down the rails held.", cmd_power_release),
+#endif
 	SHELL_SUBCMD_SET_END
 );
 
