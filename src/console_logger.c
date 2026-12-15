@@ -146,9 +146,33 @@ static int uart_baud_set(const struct device *uart, uint32_t baud)
 	return uart_configure(uart, &cfg);
 }
 
+/* The rates: console_baud_set() saves them all under it, see console_bauds_hold() */
+static K_MUTEX_DEFINE(bauds_lock);
+
+#ifdef CONFIG_APP_BOARD_TEST
+int console_uart_baud(struct console *c, uint32_t baud)
+{
+	int rc = uart_baud_set(c->uart, baud);
+
+	if (!rc)
+		c->baud = baud;
+
+	return rc;
+}
+
+int console_bauds_hold(void)
+{
+	return k_mutex_lock(&bauds_lock, K_MSEC(100)) ? -EBUSY : 0;
+}
+
+void console_bauds_release(void)
+{
+	k_mutex_unlock(&bauds_lock);
+}
+#endif /* CONFIG_APP_BOARD_TEST */
+
 int console_baud_set(struct console *c, uint32_t baud)
 {
-	static K_MUTEX_DEFINE(lock);
 	uint32_t was;
 	int rc, saved;
 
@@ -157,7 +181,7 @@ int console_baud_set(struct console *c, uint32_t baud)
 	if (!c->ready)
 		return -ENODEV;
 
-	k_mutex_lock(&lock, K_FOREVER);
+	k_mutex_lock(&bauds_lock, K_FOREVER);
 	was = c->baud;
 	rc = uart_baud_set(c->uart, baud);
 	if (rc == -ENOSYS) {
@@ -188,7 +212,7 @@ int console_baud_set(struct console *c, uint32_t baud)
 			LOG_INF("%s console: %u baud", c->name, (unsigned int)baud);
 		}
 	}
-	k_mutex_unlock(&lock);
+	k_mutex_unlock(&bauds_lock);
 
 	return rc;
 }
