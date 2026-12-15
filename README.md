@@ -370,6 +370,20 @@ says ``held-only`` is routed that way alone: it stays on its default
 route, its member says ``HeldOnly``, and the shell, a PATCH, wallabmctl
 and the web UI refuse to move it. See [the bindings](dts/bindings/).
 
+### Board validation
+
+``scripts/bringup/board-test.py`` checks a board's MCU pins and buses through the
+BMC shell, over the network or the console UART: the inputs' idle levels, each mux's select lines on every
+route, the DIP switches, the spare pins at their test points, the I2C
+buses and what answers on them, the TMP117's alert made and seen, the
+JTAG chains and host console UARTs looped at the socket and the UARTs
+wired to each other, the muxes' USB and header routes looped from the
+bench PC, the host power sequence with the PMICs' view of it, the MCU's
+die temperature and its reset button. It
+needs the BMC built as its ``test`` board variant, which adds Zephyr's
+``gpio``, ``i2c`` and ``kernel`` shells and commands of its own. See
+[Board validation](docs/board-test.md).
+
 ### HTTPS certificates
 
 With ``CONFIG_APP_HTTPS`` each BMC generates its own HTTPS key on first boot
