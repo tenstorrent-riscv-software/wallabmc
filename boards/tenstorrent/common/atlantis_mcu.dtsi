@@ -105,9 +105,10 @@
 		};
 
 		/*
-		 * Handshakes to the SoC through 15K/18K dividers (push-pull
-		 * only). Must be low while VDD/VDDIO ramp and asserted only once
-		 * they are good.
+		 * Handshakes to the SoC: the power goods through R864-R867
+		 * beside U61, 200R since rev 1.0 of the SLT, OTP_PWRRDY into
+		 * U85 through R872, drawn NONE (push-pull only). Must be low
+		 * while VDD/VDDIO ramp and asserted only once they are good.
 		 */
 		pwr1_gd_out: pwr1_gd {
 			gpios = <&gpiog 1 GPIO_ACTIVE_HIGH>;

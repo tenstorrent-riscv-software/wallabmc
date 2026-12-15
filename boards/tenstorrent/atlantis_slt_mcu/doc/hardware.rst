@@ -168,13 +168,13 @@ Implemented in WallaBMC
      - PWR1_GD_3V3 / PWR2_GD_3V3
      - ``pwr1_gd_out`` / ``pwr2_gd_out`` + gpio-hogs, rails ``pwr1_gd`` /
        ``pwr2_gd`` (steps 9 / 10)
-     - Power-good handshakes to the SoC through 15K/18K dividers
+     - Power-good handshakes to the SoC through the resistors at U61
        (push-pull only), raised at step 9 / 10 of a power on
    * - PF2
      - OTP_PWRRDY_3V3
      - ``otp_pwrrdy_out`` + gpio-hog, rail ``otp_pwrrdy`` (step 11)
-     - OTP power-ready handshake to the SoC through a 15K/18K divider,
-       raised at step 11 of a power on
+     - OTP power-ready handshake to the SoC, into U85 through R872,
+       which is drawn NONE, raised at step 11 of a power on
    * - PG0
      - TJ_MAX_3V3
      - ``tj_max``, ``fault`` of ``power_sequencer``
@@ -830,11 +830,20 @@ shifters' internal pull-ups once enabled). Those pull-ups also make
 TJ_MAX_3V3 read high whenever the SoC does not drive it, so the
 sequencer acts only on its edges (see Power).
 
-PWR1_GD, PWR2_GD and OTP_PWRRDY do not go through a shifter: 15K/18K
-dividers (R864-R867, R870/R871) replace the
-unfitted 0R links into U61/U85, so the SoC sees 1.8 V when the
-MCU drives 3.3 V and 0 V when the pin is low or floating (MCU unpowered or
-in reset). The pins must be push-pull: open drain would never reach a
+PWR1_GD and PWR2_GD do not go through a shifter channel: R864-R867
+beside U61 (sheet 46) replace the unfitted 0R links R868/R869 into it.
+In revs 0.996 to 0.999 those were 15K/18K dividers, so the SoC saw
+1.8 V when the MCU drove 3.3 V and 0 V when the pin was low or floating
+(MCU unpowered or in reset). Rev 1.0 (change of 2026-11-20) made them
+200R "because the TI chip has an internal pull-up": what the SoC sees
+at AW5 (PWR1_GD) and AV5 (PWR2_GD) while the MCU drives 3.3 V is not
+drawn, so measure it during the first power on. OTP_PWRRDY (sheet 47)
+is drawn into U85's A2 through R872, a 0R link marked NONE, with no
+other resistor on the net; R870/R871, 15K/18K in the same revisions
+and 470R since rev 1.0, are on U85's PCIE_X8_CLKREQ path, not
+OTP_PWRRDY's. As drawn, OTP_PWRRDY_3V3 reaches BC41 only if R872 is
+fitted: check the board, and measure BC41 as well. The
+pins must be push-pull: open drain would never reach a
 high. The shifters' B ports stay attached to the 3.3 V nets, so once
 DVDD_1V8 is up their internal pull-ups lift a floating pin to about 1.5 V
 at the SoC; the gpio-hogs keep the three pins driven low from boot, in
