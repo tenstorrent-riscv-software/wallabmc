@@ -8,7 +8,8 @@ off, and everything on the card is overwritten.
     sd-write.py -k 192.0.2.10 os.img
 
 The BMC is reached over HTTPS; one that serves no HTTPS is given as
-http://address. The admin password is -p, --password-file, $WALLABMC_PASSWORD
+http, which needs --insecure as the password then crosses the network in
+the clear. The admin password is -p, --password-file, $WALLABMC_PASSWORD
 or prompted for. The image is POSTed to /sd/write and the BMC writes it to the
 card as it arrives, then reads the card back. GET /sd says how that went.
 bmc_upload.py, beside this script, is the HTTP client. docs/sd-card.md has the
@@ -131,14 +132,16 @@ def main():
     p = argparse.ArgumentParser(
         description="Write a raw image to the SD card slot of a WallaBMC board. "
                     "The host must be off. EVERYTHING ON THE CARD IS OVERWRITTEN.")
-    p.add_argument("bmc", help="BMC address, or http://address for a BMC that serves no HTTPS")
+    p.add_argument("bmc", help="BMC address: https, or http when only port 80 answers, which needs --insecure")
     p.add_argument("image", help="raw image to write")
     pw = p.add_mutually_exclusive_group()
     pw.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
                     help="BMC admin password (default $WALLABMC_PASSWORD, prompted for if neither)")
     pw.add_argument("--password-file", metavar="FILE",
                     help="file that holds the BMC admin password")
-    p.add_argument("-k", "--insecure", action="store_true", help="do not verify the TLS certificate")
+    p.add_argument("-k", "--insecure", action="store_true",
+                   help="reach the BMC insecurely: over http, the password in the clear, or over https without "
+                   "verifying the TLS certificate")
     p.add_argument("--cafile", help="CA certificate to verify the BMC against")
     p.add_argument("--pieces", type=int, default=0, metavar="BYTES",
                    help="send the image in requests of at most BYTES each, as a browser "
@@ -147,7 +150,7 @@ def main():
     if args.pieces < 0:
         p.error("--pieces must be a number of bytes")
     try:
-        url = bmc_url(args.bmc)
+        url = bmc_url(args.bmc, args.insecure)
     except ValueError as e:
         p.error(str(e))
 

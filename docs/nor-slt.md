@@ -245,7 +245,7 @@ do not type those for a board. That line is not in it: it is drawn
 over when the hold ends.
 
 ```
-$ scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481 hold
+$ scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481 hold
 === 2026-12-11 10:00:13 test-nor http://127.0.0.1:8481, the boot flash path of an Atlantis SLT
         board: hold
     Log: /tmp/test-nor-20261211-100013-w595f9jm/test-nor-results.log
@@ -261,7 +261,7 @@ PASS hold               60.5 s  the mux was turned to the BMC for 60 s
 === PASS: 1 passed, in 1 min 1 s
     Nothing was written to the flash.
     This was not the validation of the board: that is every test of
-        `scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481`, passed in one run.
+        `scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481`, passed in one run.
     Log: /tmp/test-nor-20261211-100013-w595f9jm/test-nor-results.log
 ```
 
@@ -465,7 +465,7 @@ This is a run that passes, again on the simulated board. Its times
 mean nothing.
 
 ```
-$ scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481
+$ scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481
 === 2026-12-11 10:00:01 test-nor http://127.0.0.1:8481, the boot flash path of an Atlantis SLT
         board: probe interlock zero unique reread client erase
     Log: /tmp/test-nor-20261211-100001-6ujv02hb/test-nor-results.log
@@ -609,7 +609,7 @@ Under a `FAIL` the run prints what it knows. This is a board whose
 flash does not answer. It is the simulated board again.
 
 ```
-$ scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481
+$ scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481
 === 2026-12-10 21:22:49 test-nor http://127.0.0.1:8481, the boot flash path of an Atlantis SLT
         board: probe interlock zero unique reread client erase
     Log: /tmp/test-nor-20261210-212249-5c4gb3hi/test-nor-results.log
@@ -637,7 +637,7 @@ FAIL look                2.3 s  the BMC says: no flash (the ID read: none)
          the flash driver's own line before the one of the writer. `SFDP magic ... invalid`: the
          driver asked for the parameter table and what came was none. `the ID reads ...` is the
          writer's, of a driver that had started. The lines are in test-nor-console.log.
-       - `scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481 hold` keeps the mux
+       - `scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481 hold` keeps the mux
          turned to the BMC for a minute, the flash left alone, and writes nothing, with a flash or
          without. Measure then at U21: PE5 (QSPI_MUX_EN) low, PE6 and PE7 (IN1, IN2) high. The
          jumpers J57 and J58 strap IN1 and IN2, and the MCU's outputs must override them.
@@ -650,7 +650,7 @@ FAIL look                2.3 s  the BMC says: no flash (the ID read: none)
          (PF8) and from it (PF9), each side of U21 by itself: the mux passes nothing without its
          supply.
        - With a scope, triggered on PE6 rising while
-         `scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481 probe` runs: the chip
+         `scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481 probe` runs: the chip
          select, the clock and both data lines, at the MCU and at the flash.
      See: docs/nor-slt.md, "Step 2: check that the flash answers"
 NOT RUN: probe interlock zero unique reread client erase (the first look failed)
@@ -1020,7 +1020,7 @@ Boot flash writer on http://127.0.0.1:8481, password sim
 and run the test in another, with that console:
 
 ```
-$ scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481
+$ scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481
 ```
 
 For the power cycle of step 4, start the simulated board with
@@ -1047,7 +1047,7 @@ its options:
   any free one.
 
 `scripts/nor-write.py` writes to the simulated board too: give it
-`http://127.0.0.1:8481` for the BMC and `sim` for the password.
+`--insecure http://127.0.0.1:8481` for the BMC and `sim` for the password.
 
 The simulated board does not run the firmware.
 [Testing the flash writer](nor.md#testing-the-flash-writer) says how

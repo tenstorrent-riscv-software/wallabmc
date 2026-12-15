@@ -22,11 +22,11 @@ image. The host must be off. Everything on the card is overwritten.
 
 | Part of the command | Meaning |
 | --- | --- |
-| `-k`, or `--insecure` | Accept the BMC's self-signed certificate |
+| `-k`, or `--insecure` | Reach the BMC insecurely: over http, which sends the password in the clear, or over https with its self-signed certificate accepted |
 | `--cafile ca.pem` | Check the BMC's certificate against the CA certificate in `ca.pem` instead |
 | `-p PASSWORD` | The BMC's admin password. Without it the tool takes `$WALLABMC_PASSWORD`, and asks for the password if that is not set |
 | `--password-file FILE` | Read the password from `FILE` instead |
-| `BMC` | The BMC's address. A BMC that serves no HTTPS is given as `http://address` |
+| `BMC` | The BMC's address. A BMC that serves no HTTPS is taken as http, which needs `-k` as the password then crosses the network in the clear |
 | `os.img` | The raw image |
 | `--pieces BYTES` | Send the image in requests of at most `BYTES` each, as a browser has to. One request is faster |
 

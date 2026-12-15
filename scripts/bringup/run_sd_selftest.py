@@ -166,6 +166,8 @@ def run(sim, *args, yes=True, password=True, timeout=300, interrupt=None, termin
     if sim and "BMC" in args and "--tty" not in args:
         argv += ["--tty", sim.tty]
     argv += [a.replace("BMC", sim.url).replace("TTY", sim.tty) if sim else a for a in args]
+    if any(a.startswith("http://") for a in argv):  # the simulator is a loopback http:// BMC
+        argv.append("--insecure")
     master = None
     if terminal:
         master, slave = pty.openpty()

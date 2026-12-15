@@ -7,7 +7,8 @@ Upload a firmware image to a WallaBMC with a Redfish HTTP push update.
     fw-upload.py -k 10.0.0.1 build/wallabmc/zephyr/zephyr.signed.bin
 
 The BMC is reached over HTTPS; one that serves no HTTPS, such as the P550's,
-is given as http://address. The image is POSTed over HTTP/1.1 to the
+is http, which needs --insecure as the password then crosses the
+network in the clear. The image is POSTed over HTTP/1.1 to the
 UpdateService's HttpPushUri, written to the socket in pieces of --chunk
 bytes. Over TLS each piece becomes one TLS record, so --chunk bounds the
 record size the BMC has to buffer, which is what MBEDTLS_SSL_IN_CONTENT_LEN
@@ -46,11 +47,13 @@ def check_image(data):
 
 def main():
     p = argparse.ArgumentParser(description="Upload a firmware image to a WallaBMC with a Redfish HTTP push update")
-    p.add_argument("url", help="BMC address, or http://address for a BMC that serves no HTTPS")
+    p.add_argument("url", help="BMC address: https, or http when only port 80 answers, which needs --insecure")
     p.add_argument("image", help="firmware image, the build's zephyr.signed.bin")
     p.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
                    help="BMC admin password (default $WALLABMC_PASSWORD, prompted for if neither)")
-    p.add_argument("-k", "--insecure", action="store_true", help="do not verify the TLS certificate")
+    p.add_argument("-k", "--insecure", action="store_true",
+                   help="reach the BMC insecurely: over http, the password in the clear, or over https without "
+                   "verifying the TLS certificate")
     p.add_argument("--cafile", help="CA certificate to verify the BMC against")
     p.add_argument("-c", "--chunk", type=int, default=CHUNK, metavar="BYTES",
                    help=f"bytes per socket write, and so per TLS record (default {CHUNK}, "
@@ -66,7 +69,7 @@ def main():
     if not 1 <= args.chunk <= TLS_MAX_RECORD:
         p.error(f"--chunk must be between 1 and {TLS_MAX_RECORD}")
     try:
-        url = bmc_url(args.url, "; an upload path goes in --uri")
+        url = bmc_url(args.url, args.insecure, "; an upload path goes in --uri")
     except ValueError as e:
         p.error(str(e))
 

@@ -710,7 +710,7 @@ def tool(name, pw, args, timeout=120):
     env.pop('WALLABMC_PASSWORD', None)
     if pw is not None:
         env['WALLABMC_PASSWORD'] = pw
-    r = run([sys.executable, '-B', '-c', COUNTED, os.path.join(HERE, name)] + args,
+    r = run([sys.executable, '-B', '-c', COUNTED, os.path.join(HERE, name), '--insecure'] + args,
             timeout, 3, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
     return r, (r.stdout + r.stderr).replace('\r', '\n').strip().splitlines()
 
@@ -727,7 +727,7 @@ def gated(pw, args, gate, meanwhile):
         env = dict(os.environ, WALLABMC_PASSWORD=pw,
                    GATE='%d %s' % (door.getsockname()[1], gate))
         p = subprocess.Popen(
-            [sys.executable, '-B', '-c', COUNTED, os.path.join(HERE, 'nor-write.py')] + args,
+            [sys.executable, '-B', '-c', COUNTED, os.path.join(HERE, 'nor-write.py'), '--insecure'] + args,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
             stdin=subprocess.DEVNULL, start_new_session=True)
         try:

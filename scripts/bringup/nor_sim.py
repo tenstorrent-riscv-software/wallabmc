@@ -26,7 +26,7 @@ nothing of a real board's timing or wiring.
 It prints the name of its console. Then, in another terminal, with that
 name for TTY:
 
-    scripts/bringup/test-nor.py --tty TTY http://127.0.0.1:8481
+    scripts/bringup/test-nor.py --tty TTY --insecure http://127.0.0.1:8481
 
 A FAULT is a name, some with =VALUE:
 

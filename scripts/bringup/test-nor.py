@@ -60,9 +60,10 @@ To try it without a board, scripts/bringup/nor_sim.py is a simulated one.
 It does not run the firmware: docs/nor.md, "Testing the flash writer",
 says how a change to src/nor.c is tested.
 
-BMC is the host name or address of the board's BMC. It is taken as https
-unless it starts with http://, and its certificate is not checked. The
-admin password comes from the file of --password-file, or is asked for.
+BMC is the host name or address of the board's BMC. It is taken as https,
+or http when nothing answers on port 443, and so is https:// or http:// in
+front; http needs --insecure, as the password then crosses the network in
+the clear. Its certificate is not checked. The admin password comes from the file of --password-file, or is asked for.
 
 Before anything is written the run takes a first look. It checks that the
 BMC answers and has the boot flash writer, that the host is off and the
@@ -123,6 +124,11 @@ import urllib.parse
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The probe for an address alone is bmc_upload's, in scripts/
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(HERE))
+from bmc_upload import probe_scheme  # noqa: E402
+
 NOR_WRITE = os.path.join(os.path.dirname(HERE), "nor-write.py")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # On the console: the STM32 Ethernet driver out of receive buffers, and a
@@ -182,6 +188,7 @@ class Ctx:
 
 
 X = Ctx()
+X.insecure = False
 
 
 def clock(seconds):
@@ -2091,7 +2098,8 @@ ADVICE = {
               "or its web server is on another port.",
         slt=["Wait for `BMC boot complete` on the BMC's console and run this again.",
              "A firmware built with CONFIG_APP_HTTPS serves port 443 and one built without it "
-             "port 80: the address alone asks 443, `http://{name}` asks 80."],
+             "port 80: the address alone asks 443, then 80, and `http://{name}` asks 80 alone, "
+             "which needs --insecure either way."],
         see="docs/nor-slt.md, Before you start"),
     "login": dict(
         means="The BMC answers and does not take the password (HTTP 401). The endpoints of "
@@ -2545,7 +2553,7 @@ def explain(key, logged=(), again=None, start=False):
              console="the ST-LINK's serial port" if nucleo
                      else "channel C of the USB bridge behind the USB-C port J39, 115200 8N1",
              run="scripts/bringup/test-nor.py " + ("--nucleo " if nucleo else "") +
-                 f"--tty {X.tty or 'DEV'} ")
+                 ("--insecure " if X.insecure else "") + f"--tty {X.tty or 'DEV'} ")
     # Without their times, so that a line that repeats counts once; the
     # first is the nearest to the cause
     lines = list(dict.fromkeys(re.sub(r"^\[[\d:.,]+\] ", "", line) for line in logged))
@@ -2760,8 +2768,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("bmc", nargs="?", metavar="BMC",
-                    help="host name or address of the BMC; https unless it starts\n"
-                         "with http://")
+                    help="host name or address of the BMC; https, or http when only\n"
+                         "port 80 answers, which needs --insecure")
     ap.add_argument("tests", nargs="*", metavar="TEST[:ARG]",
                     help="tests and sets to run in place of the set board")
     ap.add_argument("--list", action="store_true", help="name the tests and the sets, and exit")
@@ -2777,6 +2785,8 @@ def main():
                     help="do not ask before the flash is overwritten")
     ap.add_argument("--password-file", metavar="F",
                     help="file with the admin password; without it, asked for")
+    ap.add_argument("-k", "--insecure", action="store_true",
+                    help="allow an http:// BMC: the password is sent in the clear")
     ap.add_argument("--tty", metavar="DEV",
                     help="the BMC's serial console: the shell's nor commands are\n"
                          "typed there, and what the BMC prints is read")
@@ -2847,8 +2857,19 @@ def main():
         if u.scheme not in ("http", "https") or not u.hostname or u.path.strip("/"):
             raise ValueError
     except ValueError:
-        ap.error(f"{a.bmc}: a host name or an address, with http:// in front for a BMC "
+        ap.error(f"{a.bmc}: a host name or an address, with http:// in front, and --insecure, for a BMC "
                  "without HTTPS and :PORT behind for another port")
+    if "://" not in a.bmc and u.port is None:
+        try:
+            u = urllib.parse.urlsplit(f"{probe_scheme(u.hostname, a.insecure)}://{a.bmc}")
+        except ValueError as e:
+            ap.error(str(e))
+        X.url = u.geturl().rstrip("/")
+        X.port = 443 if u.scheme == "https" else 80
+    if u.scheme == "http" and not a.insecure:
+        ap.error(f"{a.bmc}: http:// sends the admin password in the clear: "
+                 "give --insecure if that is meant")
+    X.insecure = a.insecure
     if not a.tty:
         ap.error("the BMC's serial console is missing: a probe, a hold and an abort are "
                  "typed there, --tty DEV names it")
@@ -3131,7 +3152,8 @@ def finish(done, left, began, stopped, ready=True):
     wrote = list(dict.fromkeys(X.wrote))
     names = [item.partition(":")[0] for item in passed]
     valid = not (failed or cut) and all(test in names for test in SETS["board"])
-    run = (f"scripts/bringup/test-nor.py {'--nucleo ' if X.nucleo else ''}--tty {X.tty} "
+    run = (f"scripts/bringup/test-nor.py {'--nucleo ' if X.nucleo else ''}"
+           f"{'--insecure ' if X.insecure else ''}--tty {X.tty} "
            f"{X.target}")
     if ready:
         if left:

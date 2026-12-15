@@ -12,8 +12,8 @@ muxes, and the BMC's firmware version, reboot and update.
         then  openocd -c 'set BMC 127.0.0.1' -f ascalon-bmc.cfg
               nc 127.0.0.1 5001
 
-A BMC that serves no HTTPS, such as the P550's, is given as http://address:
-everything, the password included, then crosses the network in the clear.
+A BMC that serves no HTTPS, such as the P550's, is given as http://address, or
+as an address alone when nothing answers on port 443, and --insecure: everything, the password included, then crosses the network in the clear.
 
 Up and Down select an endpoint or an action, through all the menus, and
 Enter opens the endpoint's menu, or runs the action after a confirmation.
@@ -72,6 +72,11 @@ import termios
 import time
 import tty
 from urllib.parse import urlsplit
+
+# The probe for an address alone is bmc_upload's, beside this file
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bmc_upload import probe_scheme  # noqa: E402
 
 import websockets
 import websockets.exceptions
@@ -1844,7 +1849,7 @@ class Wallabmctl(App):
         self.image = path
         # The password goes in the environment, not on a command line a process listing shows
         command = [sys.executable, FW_UPLOAD, self.bmc.url, path]
-        if self.bmc.insecure:
+        if self.bmc.insecure or self.bmc.plain:  # http needs it as an unverified certificate does
             command.append("-k")
         env = dict(os.environ, WALLABMC_PASSWORD=self.bmc.password)
         self.suspended = True
@@ -2075,12 +2080,13 @@ class Wallabmctl(App):
 def main():
     parser = argparse.ArgumentParser(description="A terminal UI for a WallaBMC and its host")
     parser.add_argument("bmc", nargs="?", default=os.environ.get("WALLABMC", "wallabmc"),
-                        help="BMC address, or http://address for a BMC that serves no HTTPS "
-                             "(default $WALLABMC or wallabmc)")
+                        help="BMC address: https, or http when only port 80 answers, which "
+                             "needs --insecure (default $WALLABMC or wallabmc)")
     parser.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
                         help="BMC admin password (default $WALLABMC_PASSWORD, else prompted for)")
     parser.add_argument("-k", "--insecure", action="store_true",
-                        help="do not verify the TLS certificate")
+                        help="reach the BMC insecurely: over http, the password in the clear, or over https "
+                             "without verifying the TLS certificate")
     parser.add_argument("--debug", metavar="FILE",
                         help="append link lifecycle events to FILE, to diagnose connection problems")
     args = parser.parse_args()
@@ -2093,6 +2099,14 @@ def main():
         bad = True
     if bad:
         parser.error("give the BMC as an address, https://address or http://address")
+    if "://" not in args.bmc and url.port is None:
+        try:
+            url = urlsplit(f"{probe_scheme(url.hostname, args.insecure)}://{args.bmc}")
+        except ValueError as e:
+            parser.error(str(e))
+    if url.scheme == "http" and not args.insecure:
+        parser.error(f"{args.bmc!r}: http:// sends the admin password in the clear: "
+                     "give --insecure if that is meant")
     if url.path.strip("/") or url.query or url.fragment:
         parser.error(f"{args.bmc!r}: the BMC takes no path")
 

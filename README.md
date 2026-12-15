@@ -185,7 +185,8 @@ scripts/fw-upload.py -k <addr> build/wallabmc/zephyr/zephyr.signed.bin
 ```
 
 The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. A BMC that
-serves no HTTPS is given as ``http://<addr>``.
+serves no HTTPS is http, which needs ``-k``, as the
+password then crosses the network in the clear.
 
 Over plain HTTP, when the BMC serves it, curl works too:
 
@@ -318,7 +319,7 @@ nc 127.0.0.1 5001
 ```
 
 The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for; a BMC that
-serves no HTTPS is given as ``http://<addr>``.
+serves no HTTPS is http, which needs ``-k``.
 
 ### Board muxes
 
@@ -411,7 +412,8 @@ scripts/sd-write.py -k <addr> os.img
 ```
 
 The password is ``-p``, ``--password-file``, ``$WALLABMC_PASSWORD`` or
-prompted for. A BMC that serves no HTTPS is given as ``http://<addr>``.
+prompted for. A BMC that serves no HTTPS is http, which needs
+``-k``, as the password then crosses the network in the clear.
 
 ``os.img`` is the image, and ``-k`` accepts the BMC's self-signed
 certificate. On a terminal the tool shows the progress of the upload,
@@ -473,7 +475,8 @@ scripts/nor-write.py -k --offset <n> <addr> fw.bin
 ```
 
 The password is ``-p``, ``--password-file``, ``$WALLABMC_PASSWORD`` or
-prompted for. A BMC that serves no HTTPS is given as ``http://<addr>``.
+prompted for. A BMC that serves no HTTPS is http, which needs
+``-k``, as the password then crosses the network in the clear.
 
 ``fw.bin`` is the image, and ``-k`` accepts the BMC's self-signed
 certificate. ``--offset`` says at which byte of the flash the image

@@ -9,7 +9,8 @@ image, and the rest of it is kept.
     nor-write.py -k 192.0.2.10 fw.bin
 
 The BMC is reached over HTTPS; one that serves no HTTPS is given as
-http://address. The admin password is -p, --password-file, $WALLABMC_PASSWORD
+http, which needs --insecure as the password then crosses the network in
+the clear. The admin password is -p, --password-file, $WALLABMC_PASSWORD
 or prompted for. The image is POSTed to /nor/write and the BMC writes it to the
 flash as it arrives, a sector at a time, each read back. GET /nor says how that
 went. bmc_upload.py, beside this script, is the HTTP client. docs/nor.md has
@@ -153,14 +154,16 @@ def main():
         description="Write an image to the host's boot flash through a WallaBMC board. "
                     "The host must be off. THE FLASH IS OVERWRITTEN from --offset for the "
                     "length of the image; the rest of it is kept.")
-    p.add_argument("bmc", help="BMC address, or http://address for a BMC that serves no HTTPS")
+    p.add_argument("bmc", help="BMC address: https, or http when only port 80 answers, which needs --insecure")
     p.add_argument("image", help="image to write")
     pw = p.add_mutually_exclusive_group()
     pw.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
                     help="BMC admin password (default $WALLABMC_PASSWORD, prompted for if neither)")
     pw.add_argument("--password-file", metavar="FILE",
                     help="file that holds the BMC admin password")
-    p.add_argument("-k", "--insecure", action="store_true", help="do not verify the TLS certificate")
+    p.add_argument("-k", "--insecure", action="store_true",
+                   help="reach the BMC insecurely: over http, the password in the clear, or over https without "
+                   "verifying the TLS certificate")
     p.add_argument("--cafile", help="CA certificate to verify the BMC against")
     p.add_argument("--offset", type=number, default=0, metavar="N",
                    help="where in the flash the image goes, in bytes: decimal, or "
@@ -172,7 +175,7 @@ def main():
     if args.pieces < 0:
         p.error("--pieces must be a number of bytes")
     try:
-        url = bmc_url(args.bmc)
+        url = bmc_url(args.bmc, args.insecure)
     except ValueError as e:
         p.error(str(e))
 

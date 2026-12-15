@@ -239,7 +239,7 @@ do not type those for a board. That line is not in it: it is drawn
 over when the hold ends.
 
 ```
-$ scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480 hold
+$ scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480 hold
 === 2026-12-04 18:09:18 test-sd http://127.0.0.1:8480, the SD card path of an Atlantis SLT board:
         hold
     Log: /tmp/test-sd-20261204-180918-ear_svzi/test-sd-results.log
@@ -257,7 +257,7 @@ PASS hold               60.3 s  the slot was held for 60 s; card detect said pre
 === PASS: 1 passed, in 1 min 1 s
     Nothing was written to the card.
     This was not the validation of the board: that is every test of
-        `scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480`, passed in one run.
+        `scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480`, passed in one run.
     Log: /tmp/test-sd-20261204-180918-ear_svzi/test-sd-results.log
 ```
 
@@ -415,7 +415,7 @@ This is a run that passes, again on the simulated board. Its times
 and rates mean nothing.
 
 ```
-$ scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480
+$ scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480
 === 2026-12-04 18:10:19 test-sd http://127.0.0.1:8480, the SD card path of an Atlantis SLT board:
         probe detect patterns client interlock big
     Log: /tmp/test-sd-20261204-181019-1e6xe_x9/test-sd-results.log
@@ -554,7 +554,7 @@ first rail does not report power good. It is the simulated board
 again.
 
 ```
-$ scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480
+$ scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480
 === 2026-12-04 18:11:15 test-sd http://127.0.0.1:8480, the SD card path of an Atlantis SLT board:
         probe detect patterns client interlock big
     Log: /tmp/test-sd-20261204-181115-tz9uzvbl/test-sd-results.log
@@ -583,7 +583,7 @@ FAIL look                1.5 s  the BMC says: slot power failed
          POWER_5V_EN, PG_PH1 (PC7) for VCORE_0V8_EN, MPM54304_GPIO (PF10) for MPM54304_EN. Its
          bring-up checklist says what to measure for the last two, where the LED DS2 can hold PG_PH1
          too low for the MCU to read, and that the jumper J17 must give the VCORE enable to the MCU.
-       - `scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480 probe` tries again:
+       - `scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480 probe` tries again:
          each try holds the rails that do come up for up to a second, long enough to measure.
      See: boards/tenstorrent/atlantis_slt_mcu/doc/hardware.rst, "SoC rails controlled by the MCU"
 NOT RUN: probe detect patterns client interlock big (the first look failed)
@@ -864,7 +864,7 @@ SD card writer on http://127.0.0.1:8480, password sim
 and run the test in another, with that console:
 
 ```
-$ scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480
+$ scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480
 ```
 
 When `detect` asks you to take the card out, take the simulated card
