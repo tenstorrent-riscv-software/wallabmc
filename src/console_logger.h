@@ -33,10 +33,6 @@ struct console {
 	int size;
 	struct k_spinlock rx_lock;
 
-	/* For the legacy synchronous write path */
-	struct k_mutex tx_mutex;
-	struct k_sem tx_done;
-
 	uint8_t tx_buf[CONSOLE_TX_BUF_SIZE];
 	struct ring_buf tx_ring_buf;
 	struct k_spinlock tx_lock;
@@ -93,7 +89,6 @@ ssize_t console_read_async(struct console *c, uint8_t *data, size_t size, uint64
 void console_read_consume(struct console *c, size_t size, uint64_t *ppos);
 int console_seek_end(struct console *c, uint64_t *ppos);
 ssize_t console_write_async(struct console *c, const uint8_t *data, size_t size);
-ssize_t console_write(struct console *c, const uint8_t *data, size_t size);
 
 /* The path of the console's websocket, with APP_WEB_TERMINAL_HOST_SERIAL */
 const char *console_ws_path(const struct console *c);

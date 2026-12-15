@@ -310,7 +310,6 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 			len = ring_buf_get_ptr(&c->tx_ring_buf, &data, 0);
 			if (len == 0) {
 				uart_irq_tx_disable(dev);
-				k_sem_give(&c->tx_done);
 			} else {
 				int nr = uart_fifo_fill(dev, data, len);
 				if (nr < 0) {
@@ -422,41 +421,6 @@ ssize_t console_write_async(struct console *c, const uint8_t *data, size_t size)
 	uart_irq_tx_enable(c->uart);
 
 	return ret;
-}
-
-ssize_t console_write(struct console *c, const uint8_t *data, size_t size)
-{
-	size_t written = 0;
-
-	k_mutex_lock(&c->tx_mutex, K_FOREVER);
-	k_sem_reset(&c->tx_done);
-
-	while (written < size) {
-		ssize_t ret;
-
-		ret = console_write_async(c, data + written, size - written);
-		if (ret < 0) {
-			if (ret != -EAGAIN) {
-				k_mutex_unlock(&c->tx_mutex);
-				return written ? written : ret;
-			}
-
-			if (k_sem_take(&c->tx_done, K_MSEC(200 + size * 10 * 1000 / c->baud)) < 0) {
-				LOG_WRN("%s console: TX timed out after %u of %u bytes", c->name,
-					(unsigned int)written, (unsigned int)size);
-				k_mutex_unlock(&c->tx_mutex);
-				return written ? written : -ETIMEDOUT;
-			}
-
-			continue;
-		}
-
-		written += ret;
-	}
-
-	k_mutex_unlock(&c->tx_mutex);
-
-	return written;
 }
 
 int console_seek_end(struct console *c, uint64_t *ppos)
