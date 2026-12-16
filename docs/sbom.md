@@ -64,3 +64,17 @@ and its copyright notices.
   `gnu/<toolchain>/share/licenses/picolibc/`.
 - It describes `zephyr.elf`, not the binaries derived from it such as
   `zephyr.signed.bin`.
+
+## In CI
+
+On `main`, CI generates the SBOM for each board, for the wallabmc image, and on
+sysbuild boards the mcuboot image too, and uploads it as the
+`wallabmc-sbom-<board>` artefact alongside the firmware.
+
+The namespace of each document identifies the build it describes, eg.
+
+```
+https://github.com/tenstorrent-riscv-software/wallabmc/sbom/<commit>/<run>-<attempt>/<board>/<image>/zephyr
+```
+
+where `<run>` and `<attempt>` identify the GitHub Actions workflow run.

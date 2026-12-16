@@ -129,7 +129,11 @@ jobs:
         working-directory: workspace
         shell: bash
         run: |
-          west build --sysbuild -p always -b "$BOARD" ../wallabmc 2>&1 | tee build.log
+          # BUILD_OUTPUT_META makes the build request the CMake file API
+          # reply that west spdx reads, it doesn't change the images.
+          west build --sysbuild -p always -b "$BOARD" ../wallabmc -- \
+            -DCONFIG_BUILD_OUTPUT_META=y -Dmcuboot_CONFIG_BUILD_OUTPUT_META=y \
+            2>&1 | tee build.log
           for report in rom_report ram_report; do
             west build -t $report --domain wallabmc > $report.log 2>&1 || {
               echo "::warning::$report failed for $BOARD"
@@ -140,21 +144,15 @@ jobs:
             --board ${{ matrix.name }} --log build.log \
             --image wallabmc=build/wallabmc --image mcuboot=build/mcuboot \
             -o size-${{ matrix.name }}.json
-          mv build/mcuboot/zephyr/zephyr.hex build/mcuboot.hex
-          mv build/mcuboot/zephyr/zephyr.bin build/mcuboot.bin
-          mv build/mcuboot/zephyr/zephyr.elf build/mcuboot.elf
-          mv build/wallabmc/zephyr/zephyr.hex build/wallabmc.hex
-          mv build/wallabmc/zephyr/zephyr.bin build/wallabmc.bin
-          mv build/wallabmc/zephyr/zephyr.elf build/wallabmc.elf
-          mv build/wallabmc/zephyr/zephyr.signed.hex build/wallabmc.signed.hex
-          mv build/wallabmc/zephyr/zephyr.signed.bin build/wallabmc.signed.bin
 
       - name: Build WallaBMC (no-sysbuild boards)
         if: ${{ !matrix.sysbuild }}
         working-directory: workspace
         shell: bash
         run: |
-          west build -p always -b "$BOARD" ../wallabmc 2>&1 | tee build.log
+          # See the sysbuild build step for BUILD_OUTPUT_META.
+          west build -p always -b "$BOARD" ../wallabmc -- \
+            -DCONFIG_BUILD_OUTPUT_META=y 2>&1 | tee build.log
           for report in rom_report ram_report; do
             west build -t $report > $report.log 2>&1 || {
               echo "::warning::$report failed for $BOARD"
@@ -165,6 +163,59 @@ jobs:
             --board ${{ matrix.name }} --log build.log \
             --image wallabmc=build \
             -o size-${{ matrix.name }}.json
+
+      - name: Generate SBOM
+        if: ${{ github.ref == 'refs/heads/main' }}
+        working-directory: workspace
+        shell: bash
+        run: |
+          # west spdx in Zephyr v4.5.0 doesn't work with reuse 6.3, so install
+          # the reuse Zephyr's compliance requirements ask for: a snapshot of
+          # reuse in v4.5.0, or reuse >= 6.3.0 from v4.5.1, where it's fixed.
+          # See https://github.com/zephyrproject-rtos/zephyr/issues/125113
+          pip install "$(grep -m1 -E '^reuse( |@|<|>|=|~|$)' \
+                         zephyr/scripts/requirements-compliance.txt)"
+          # SPDX document namespaces must be unique. Include the commit, so
+          # an SBOM identifies what it describes, and the run, attempt, board
+          # and image, so every document generated is unique.
+          ns="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/sbom/$GITHUB_SHA"
+          ns="$ns/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/${{ matrix.name }}"
+          # Also list the headers the sources include, from Zephyr, the
+          # modules and the SDK, as their inline code is in the images too.
+          if ${{ matrix.sysbuild }}; then
+            images="wallabmc=build/wallabmc mcuboot=build/mcuboot"
+          else
+            images="wallabmc=build"
+          fi
+          for image in $images; do
+            img=${image%%=*}
+            west spdx -d "${image#*=}" -s sbom/$img -n "$ns/$img" \
+              --analyze-includes --include-sdk
+            # If reuse can't read the licenses, west spdx still succeeds but
+            # reports none, so check it found some.
+            lic=$(awk '/^PackageName: zephyr-sources$/ {p = 1}
+                       p && /^PackageLicenseConcluded:/ {print $2; exit}' \
+                  sbom/$img/zephyr.spdx)
+            case "$lic" in
+            "" | NOASSERTION | NONE)
+              echo "::error::west spdx found no licenses for $img"
+              exit 1
+              ;;
+            esac
+          done
+
+      - name: Collect Sysbuild Firmware
+        if: ${{ matrix.sysbuild }}
+        working-directory: workspace
+        run: |
+          mv build/mcuboot/zephyr/zephyr.hex build/mcuboot.hex
+          mv build/mcuboot/zephyr/zephyr.bin build/mcuboot.bin
+          mv build/mcuboot/zephyr/zephyr.elf build/mcuboot.elf
+          mv build/wallabmc/zephyr/zephyr.hex build/wallabmc.hex
+          mv build/wallabmc/zephyr/zephyr.bin build/wallabmc.bin
+          mv build/wallabmc/zephyr/zephyr.elf build/wallabmc.elf
+          mv build/wallabmc/zephyr/zephyr.signed.hex build/wallabmc.signed.hex
+          mv build/wallabmc/zephyr/zephyr.signed.bin build/wallabmc.signed.bin
 
       - name: Upload Size Data
         uses: actions/upload-artifact@v7
@@ -186,6 +237,13 @@ jobs:
             workspace/build/wallabmc.elf
             workspace/build/wallabmc.signed.hex
             workspace/build/wallabmc.signed.bin
+
+      - name: Upload SBOM
+        if: ${{ github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: wallabmc-sbom-${{ matrix.name }}
+          path: workspace/sbom/
 
       - name: Upload No-Sysbuild Firmware
         if: ${{ !matrix.sysbuild }}
