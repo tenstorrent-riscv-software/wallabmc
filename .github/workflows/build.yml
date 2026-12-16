@@ -130,7 +130,7 @@ jobs:
             -o size-${{ matrix.name }}.json
 
       - name: Generate SBOM
-        if: ${{ github.ref == 'refs/heads/main' && matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
+        if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/mpe/fix-notice-and-sbom') && matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
         working-directory: workspace
         shell: bash
         run: |
@@ -208,7 +208,7 @@ jobs:
             workspace/build/wallabmc.signed.bin
 
       - name: Upload SBOM
-        if: ${{ github.ref == 'refs/heads/main' && matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
+        if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/mpe/fix-notice-and-sbom') && matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
         uses: actions/upload-artifact@v7
         with:
           name: wallabmc-sbom-${{ matrix.name }}
