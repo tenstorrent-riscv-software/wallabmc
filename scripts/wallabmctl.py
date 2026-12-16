@@ -256,7 +256,7 @@ class Ymodem:
                 return b
         return None
 
-    async def exchange(self, ws, block, wait=True, first=False):
+    async def exchange(self, ws, block, wait=True, first=False, eot=False):
         """Send a block until the receiver ACKs it. None, or why it failed.
 
         The receiver keeps the time: it NAKs a block that didn't come, or
@@ -271,6 +271,12 @@ class Ymodem:
         all from the receiver in YMODEM_TIMEOUT, a dead one; a CAN ends
         it; an abort is seen within half a second. The wait starts once the
         block has gone out of the UART, which a console's pong tells.
+
+        eot: the block is the EOT, which a receiver NAKs the first time, as
+        the answer to send it again at once, not after the hold: a receiver
+        that NAKs it goes on NAKing every second or so, draining the line
+        before each, so a copy held for a second can arrive in the drain
+        and be lost, time after time.
         """
         hold = YMODEM_SETTLE if self.paced else YMODEM_RAW_SETTLE
         copies = 0
@@ -305,6 +311,8 @@ class Ymodem:
                     return None
                 if b == CAN:
                     return "the receiver cancelled"
+                if b == NAK and eot:
+                    break  # the copy asked for, now
                 if b in ASKS:
                     if again is None:
                         again = time.monotonic() + hold
@@ -383,7 +391,7 @@ class Ymodem:
             # socket buffers hold, which at 9600 baud can outlast the wait here
             # while the transfer still goes through: raw ports and G mode matter
             # too little for now to pace them by the socket's own queue
-            failed = await self.exchange(ws, bytes([EOT]))
+            failed = await self.exchange(ws, bytes([EOT]), eot=True)
             if failed:
                 return await self.give_up(ws, failed, f"{name}: {failed} after the last block")
             if await self.asked(ws, YMODEM_NEXT_TIMEOUT) is not None:
