@@ -15,12 +15,17 @@ limitations under the License.
 
 ================================================================================
 
-This product includes software from the Zephyr Project (https://zephyrproject.org/)
-Copyright (c) 2015-2024 Intel Corporation and other contributors
-Licensed under the Apache License, Version 2.0
+Code derived from the Zephyr Project
 
-The sample development certificates in src/certs/ are from the Zephyr Project
-and are provided as examples for development purposes only.
+The following source files are derived from samples in the Zephyr Project
+(https://github.com/zephyrproject-rtos/zephyr), which are licensed under the
+Apache License, Version 2.0:
+
+  src/button.c
+  src/dhcp.c
+  src/http.c
+  src/ntp.c
+  src/web.c
 
 ================================================================================
 
@@ -31,7 +36,7 @@ source projects. Please refer to their respective licenses:
 
 1. Zephyr RTOS - https://github.com/zephyrproject-rtos/zephyr
    License: Apache License 2.0
-   Copyright: (c) 2015-2024 Intel Corporation and contributors
+   Copyright: The Zephyr Project Contributors
 
 Additional third-party dependencies may be included through Zephyr's module
 system. Please refer to the Zephyr documentation and the west.yml manifest
