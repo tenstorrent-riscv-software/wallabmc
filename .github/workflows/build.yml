@@ -113,7 +113,11 @@ jobs:
         working-directory: workspace
         shell: bash
         run: |
-          west build --sysbuild -p always -b "$BOARD" ../wallabmc 2>&1 | tee build.log
+          # BUILD_OUTPUT_META makes the build request the CMake file API
+          # reply that west spdx reads, it doesn't change the images.
+          west build --sysbuild -p always -b "$BOARD" ../wallabmc -- \
+            -DCONFIG_BUILD_OUTPUT_META=y -Dmcuboot_CONFIG_BUILD_OUTPUT_META=y \
+            2>&1 | tee build.log
           for report in rom_report ram_report; do
             west build -t $report --domain wallabmc > $report.log 2>&1 || {
               echo "::warning::$report failed for $BOARD"
@@ -124,6 +128,36 @@ jobs:
             --board ${{ matrix.name }} --log build.log \
             --image wallabmc=build/wallabmc --image mcuboot=build/mcuboot \
             -o size-${{ matrix.name }}.json
+
+      - name: Generate SBOM
+        if: ${{ github.ref == 'refs/heads/main' && matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
+        working-directory: workspace
+        shell: bash
+        run: |
+          # reuse 6.3 breaks west spdx in Zephyr v4.5, use Zephyr's pinned version
+          pip install "$(grep -m1 '^reuse @' zephyr/scripts/requirements-compliance.txt)"
+          # SPDX document namespaces must be unique. Include the commit, so
+          # an SBOM identifies what it describes, and the run, attempt, board
+          # and image, so every document generated is unique.
+          ns="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/sbom/$GITHUB_SHA"
+          ns="$ns/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/${{ matrix.name }}"
+          for img in wallabmc mcuboot; do
+            west spdx -d build/$img -s sbom/$img -n "$ns/$img"
+            # If reuse can't read the licenses, west spdx still succeeds but
+            # reports none, so check it found some.
+            lic=$(awk '/^PackageName: zephyr-sources$/ {p = 1}
+                       p && /^PackageLicenseConcluded:/ {print $2; exit}' \
+                  sbom/$img/zephyr.spdx)
+            if [ -z "$lic" ] || [ "$lic" = NOASSERTION ]; then
+              echo "::error::west spdx found no licenses for $img"
+              exit 1
+            fi
+          done
+
+      - name: Collect Sysbuild Firmware
+        if: ${{ matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
+        working-directory: workspace
+        run: |
           mv build/mcuboot/zephyr/zephyr.hex build/mcuboot.hex
           mv build/mcuboot/zephyr/zephyr.bin build/mcuboot.bin
           mv build/mcuboot/zephyr/zephyr.elf build/mcuboot.elf
@@ -172,6 +206,13 @@ jobs:
             workspace/build/wallabmc.elf
             workspace/build/wallabmc.signed.hex
             workspace/build/wallabmc.signed.bin
+
+      - name: Upload SBOM
+        if: ${{ github.ref == 'refs/heads/main' && matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: wallabmc-sbom-${{ matrix.name }}
+          path: workspace/sbom/
 
       - name: Upload No-Sysbuild Firmware
         if: ${{ matrix.name == 'qemu_cortex_m3' || matrix.name == 'xiao_esp32c6' }}
