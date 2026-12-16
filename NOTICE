@@ -41,3 +41,35 @@ source projects. Please refer to their respective licenses:
 Additional third-party dependencies may be included through Zephyr's module
 system. Please refer to the Zephyr documentation and the west.yml manifest
 for a complete list of dependencies and their respective licenses.
+
+Firmware images built from this repository include parts of Zephyr and those
+dependencies. Which parts are included depends on the board and
+configuration, and may include:
+
+- Zephyr RTOS: mostly Apache-2.0, with some files under BSD-3-Clause or MIT.
+- MCUboot (https://github.com/mcu-tools/mcuboot), on boards built with
+  sysbuild: Apache-2.0, with TinyCrypt under BSD-2-Clause and BSD-3-Clause.
+- Mbed TLS and TF-PSA-Crypto (https://github.com/Mbed-TLS):
+  Apache-2.0 OR GPL-2.0-or-later.
+- Board support code, such as the STM32Cube HAL (BSD-3-Clause), CMSIS
+  (Apache-2.0) and the Espressif HAL and binary blobs (mostly Apache-2.0).
+- picolibc, from the Zephyr SDK: BSD-3-Clause and other permissive licenses.
+
+Copyright is held by the authors named in each project. A software bill of
+materials listing the files in a particular build, with their licenses and
+copyright notices, can be generated as described in docs/sbom.md.
+
+MCUboot is distributed with the following NOTICE, which applies to firmware
+images that include it:
+
+  Apache Mynewt
+  Copyright 2015-2017 The Apache Software Foundation
+
+  This product includes software developed at
+  The Apache Software Foundation (http://www.apache.org/).
+
+  Portions of this software were developed at
+  Runtime Inc, copyright 2015.
+
+  Portions of this software were developed at
+  Arm Limited, copyright 2019-2021.

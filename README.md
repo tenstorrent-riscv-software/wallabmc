@@ -559,3 +559,7 @@ This project is licensed under the terms described in:
 * [LICENSE](LICENSE) – code license
 * [LICENSE_understanding.txt](LICENSE_understanding.txt) – license summary and clarification
 * [LICENSE-DOCS](LICENSE-DOCS) – Creative Commons license for all documentation and logos
+* [NOTICE](NOTICE) – attribution for third-party code
+
+To list the third-party code in a particular firmware build, generate a
+software bill of materials, see [docs/sbom.md](docs/sbom.md).
