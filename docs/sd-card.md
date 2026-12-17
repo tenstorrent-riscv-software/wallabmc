@@ -181,6 +181,17 @@ Things a client should know:
   a connection, which is what curl and browsers speak over HTTPS. An
   upload that asks for a protocol that the web server does not have
   gets the server's 426, and nothing of it is taken either.
+- **A 204 comes with a chunked coding.** Over HTTP/1.1 Zephyr's web
+  server gives every answer that the BMC makes at these endpoints a
+  `Transfer-Encoding: chunked` header, a 204 too, which must not have
+  one, and sends the empty chunk that ends a 204 a moment behind its
+  headers. A client that ends a 204 at its headers and keeps the
+  connection can take that chunk for the answer to its next request.
+  curl does, with two pieces in one run over plain HTTP: on QEMU it
+  failed in 5 of 65 such runs (2026-12-10). `sd-write.py` reads the
+  chunk. HTTP/2, which curl and browsers speak over HTTPS, has no
+  chunks. Zephyr's development branch has ended a 204 at its headers
+  since November 2026, after the release 4.5 that the BMC is built on.
 - **Check the CRC-32.** The BMC knows a piece only by its offset and by
   the size of the image. It cannot tell a piece of another image of the
   same size from the right one. `"crc32"` is the CRC-32 of the bytes
