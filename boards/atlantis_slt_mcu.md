@@ -40,6 +40,26 @@ long the SoC may be held in that state. Its steps are also the SD card
 items of the bring-up checklist in the
 [hardware reference](tenstorrent/atlantis_slt_mcu/doc/hardware.rst).
 
+### Boot flash
+
+With the host off the BMC can write an image to the SoC's boot flash,
+U19: [Writing the boot flash](../README.md#writing-the-boot-flash) in
+the README, with `scripts/nor-write.py` as the client. The flash is
+behind the mux U21, which the BMC turns to the MCU for the length of a
+write and back to the SoC afterwards. The flash has power whenever the
+board has, so a write brings up no host rail. Host power on is refused
+until it is done. The writer has not run on an Atlantis board:
+[Testing the flash writer](../docs/nor.md#testing-the-flash-writer)
+says what it has run on.
+
+On a new board, validate the boot flash path before the first write:
+[docs/nor-slt.md](../docs/nor-slt.md) is the procedure, with
+`scripts/bringup/test-nor.py`, which overwrites the whole flash. It
+starts with questions to ask, since nothing in this repository says
+what supplies the mux while the host is off. Its steps are also the
+boot flash items of the bring-up checklist in the
+[hardware reference](tenstorrent/atlantis_slt_mcu/doc/hardware.rst).
+
 ### Building
 ```
 cd wallabmc

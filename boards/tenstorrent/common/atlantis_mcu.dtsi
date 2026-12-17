@@ -396,6 +396,38 @@
 		     &quadspi_bk1_io2_pf7 &quadspi_bk1_io3_pf6>;
 	pinctrl-names = "default";
 	status = "disabled";
+
+	mx25l12833f: flash@0 {
+		compatible = "st,stm32-qspi-nor";
+		reg = <0>;
+		size = <DT_SIZE_M(128)>;	/* bits */
+		qspi-max-frequency = <DT_FREQ_M(8)>;
+		st,read-id-dummy-cycles = <0>;
+		/*
+		 * One clock of CS# high between commands. Keep it, and at 1:
+		 * Zephyr 4.5's driver puts this number less one into the low
+		 * bits of the controller's configuration register, where the
+		 * SPI mode is, and not into the field for the time. So any
+		 * value gives one clock, an even one SPI mode 3, and the
+		 * default is 8. Check the flash's deselect time before
+		 * raising the frequency. No spi-bus-width here: the driver
+		 * then uses one data line for every transfer.
+		 */
+		cs-high-time = <1>;
+		/* The mux gives the flash to the SoC at boot: src/nor.c initialises it */
+		zephyr,deferred-init;
+		status = "disabled";
+	};
+};
+
+/* With nothing driving it IO1 reads 0: an absent flash is never "busy" */
+&quadspi_bk1_io1_pf9 {
+	bias-pull-down;
+};
+
+/* The chip select stays high while nothing drives it */
+&quadspi_bk1_ncs_pb6 {
+	bias-pull-up;
 };
 
 /* SD slot S2 through mux U20 */

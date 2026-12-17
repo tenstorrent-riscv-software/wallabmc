@@ -21,3 +21,32 @@
 &flash0 {
     erase-block-size = <DT_SIZE_K(256)>;
 };
+
+/*
+ * WallaBMC's second image slot and its scratch area are partitions of
+ * the SoC's boot flash (boards/tenstorrent/common/atlantis_wallabmc.dtsi),
+ * for a firmware update that MCUboot cannot do yet: it has no driver for
+ * that flash, and is built for one slot. Its code names the flash of any
+ * slot1_partition all the same, so the two nodes go, here only.
+ */
+/delete-node/ &slot1_partition;
+/delete-node/ &scratch_partition;
+
+/*
+ * The host's boot flash, on the QUADSPI, is for the application alone
+ * (src/nor.c): MCUboot does not read or write it. All three nodes go:
+ * the flash would build its driver into the bootloader, the QUADSPI
+ * interrupt would lengthen its vector table, and the writer's node
+ * must not name a flash that is disabled.
+ */
+&quadspi {
+    status = "disabled";
+};
+
+&mx25l12833f {
+    status = "disabled";
+};
+
+&boot_nor {
+    status = "disabled";
+};

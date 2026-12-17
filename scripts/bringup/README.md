@@ -3,11 +3,16 @@
 What is run against a board when it is brought up, to validate its
 hardware from the outside, and what tries those tests without a board.
 The clients that a BMC's user runs, such as
-[sd-write.py](../sd-write.py), and the tests of the firmware on QEMU,
-such as [run_qemu_sd.py](../run_qemu_sd.py), are in `scripts`.
+[sd-write.py](../sd-write.py) and [nor-write.py](../nor-write.py), and
+the tests of the firmware on QEMU, such as
+[run_qemu_sd.py](../run_qemu_sd.py) and
+[run_qemu_nor.py](../run_qemu_nor.py), are in `scripts`.
 
 | Script | What it is |
 | --- | --- |
 | [test-sd.py](test-sd.py) | Validates the SD card slot of an Atlantis SLT board, over the network and on the BMC's serial console. **It overwrites the card**, and every run powers part of the host. Read [docs/sd-slt.md](../../docs/sd-slt.md) first: it has the steps in order, and what to ask before the first one |
 | [sd_sim.py](sd_sim.py) | A simulated board for `test-sd.py`, to try the test without a board and to see what a failure looks like: [Try it without a board](../../docs/sd-slt.md#try-it-without-a-board) |
 | [run_sd_selftest.py](run_sd_selftest.py) | Runs `test-sd.py` against simulated boards and checks what it says of each. It tests the test, not the firmware: [Testing the card writer](../../docs/sd-card.md#testing-the-card-writer) says what does. Run it after a change to `test-sd.py` or `sd_sim.py` |
+| [test-nor.py](test-nor.py) | Validates the boot flash path of an Atlantis SLT board, over the network and on the BMC's serial console. **It overwrites the boot flash.** Read [docs/nor-slt.md](../../docs/nor-slt.md) first: it has the steps in order, and what to ask before the first one |
+| [nor_sim.py](nor_sim.py) | A simulated board for `test-nor.py`, to try the test without a board and to see what a failure looks like: [Try it without a board](../../docs/nor-slt.md#try-it-without-a-board) |
+| [run_nor_selftest.py](run_nor_selftest.py) | Runs `test-nor.py` against simulated boards and checks what it says of each. It tests the test, not the firmware: [Testing the flash writer](../../docs/nor.md#testing-the-flash-writer) says what does. Run it after a change to `test-nor.py` or `nor_sim.py` |

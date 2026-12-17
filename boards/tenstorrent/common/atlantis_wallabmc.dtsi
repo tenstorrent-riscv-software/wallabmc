@@ -1,11 +1,5 @@
 // WallaBMC configuration shared by the Atlantis SLT and EVB MCU boards
 
-/*
- * No-access MPU placeholder over the QSPI memory-mapped window. The QSPI
- * driver does not use it; deleting it frees an MPU region.
- */
-/delete-node/ &quadspi_memory;
-
 / {
 	chosen {
 		zephyr,code-partition = &slot0_partition;
@@ -208,9 +202,9 @@
 	 * IN2 where they were. The driver parks EN high when it starts, until
 	 * the hog below puts it low again, while the SoC is in reset; the
 	 * selects' inactive state is the SoC's, which the hogs hold through
-	 * MCUboot too. Routed by its holders only: a change by hand under a
-	 * running SoC takes its flash away, and nothing holds it yet, so it
-	 * stays on the SoC until a flash layer takes it for a while.
+	 * MCUboot too. Routed by its holder only, the boot flash writer
+	 * below, on a board that enables it: a change by hand under a
+	 * running SoC takes its flash away.
 	 */
 	boot_flash_mux: boot-flash-mux-controller {
 		compatible = "gpio-mux";
@@ -229,6 +223,21 @@
 		default-route = "SoC";
 		host-route = "SoC";
 		held-only;
+	};
+
+	/*
+	 * The boot flash writer's flash, behind the mux above. The BMC
+	 * takes the flash only while the host is off, so the flash and
+	 * U21 must have power then. Disabled here: a board enables it in
+	 * its overlay.
+	 */
+	boot_nor: boot-nor {
+		compatible = "wallabmc,nor";
+		label = "boot-flash";
+		flash = <&mx25l12833f>;
+		mux = <&boot_flash>;
+		mux-route = "BMC";
+		status = "disabled";
 	};
 
 	/*
@@ -393,6 +402,39 @@
 		slot0_partition: partition@40000 {
 			label = "image-0";
 			reg = <0x00040000 DT_SIZE_K(768)>;
+		};
+	};
+};
+
+/*
+ * WallaBMC's part of the SoC's boot flash: a megabyte for the second
+ * image slot and the scratch area of a firmware update of the BMC, as
+ * boards/nucleo_f767zi_atlantis.overlay sketches them. It ends 128 KiB
+ * below the end of the flash. The rest is left to the host.
+ * Neither the layout of the host's part nor how much of the flash
+ * WallaBMC is to have is settled: this megabyte may move, and may grow.
+ *
+ * Nothing uses the two partitions yet, and nothing keeps anybody out of
+ * them. MCUboot has no driver for this flash, and its overlays delete
+ * the nodes. The boot flash writer (src/nor.c) writes where it is told
+ * to, and the host has the whole flash while it runs.
+ */
+&mx25l12833f {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* 768 kbytes for the upgrade image, the size of image-0 */
+		slot1_partition: partition@ee0000 {
+			label = "image-1";
+			reg = <0x00ee0000 DT_SIZE_K(768)>;
+		};
+
+		/* 256 kbytes for the scratch partition */
+		scratch_partition: partition@fa0000 {
+			label = "image-scratch";
+			reg = <0x00fa0000 DT_SIZE_K(256)>;
 		};
 	};
 };

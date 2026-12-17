@@ -19,6 +19,7 @@ WallaBMC is designed for embedded systems requiring BMC capabilities without the
 * **Host Power Control**: Power on/off management for host systems
 * **Host Consoles**: Serial console access
 * **SD Card Imaging**: Write a raw image to a host SD card over the network ([Writing an SD card](#writing-an-sd-card))
+* **Boot Flash Writing**: Write an image to the host's boot flash over the network ([Writing the boot flash](#writing-the-boot-flash))
 
 ### Hardware Support
 
@@ -394,6 +395,9 @@ certificates](docs/https-certificates.md).
 * ``sd`` shows what the writer of the host's SD card is doing, probes
   the card and stops a job; see
   [Writing an SD card](#writing-an-sd-card).
+* ``nor`` shows what the writer of the host's boot flash is doing,
+  probes the flash and stops a job; see
+  [Writing the boot flash](#writing-the-boot-flash).
 
 ### Writing an SD card
 
@@ -454,6 +458,73 @@ types the shell's ``sd`` commands:
 
 ```
 scripts/bringup/test-sd.py --tty <tty> <bmc> hold
+```
+
+### Writing the boot flash
+
+The BMC can write an image to the host's boot flash while the host is
+off. **The flash is overwritten from the image's offset for the length
+of the image**, and the rest of it is kept.
+[nor-write.py](scripts/nor-write.py) sends the image and checks the
+result:
+
+```
+scripts/nor-write.py -k --offset <n> <addr> fw.bin
+```
+
+The password is ``-p``, ``--password-file``, ``$WALLABMC_PASSWORD`` or
+prompted for. A BMC that serves no HTTPS is given as ``http://<addr>``.
+
+``fw.bin`` is the image, and ``-k`` accepts the BMC's self-signed
+certificate. ``--offset`` says at which byte of the flash the image
+goes, as a decimal number or as a hexadecimal one behind ``0x``:
+without it the image goes at the start of the flash. On a terminal the
+tool shows the progress of the upload. When the BMC has written the
+last sector of the image, each sector read back as it was written, the
+tool prints its last line: ``ok, crc32`` and a number, then how many
+sectors the BMC had to write and how many already held the image's
+bytes.
+
+In the BMC shell, ``power state`` says whether the host is off and
+``power off`` turns it off. ``nor status`` shows the progress of a
+write and the last result, ``nor probe`` checks that the flash answers
+without writing to it, and ``nor abort`` stops a write.
+
+* Host power on is refused until the write is over.
+* A flash that holds part of an image has the sectors that were
+  written and, behind them, what it held before: nothing marks it as
+  incomplete. After a write that failed or was stopped, write the
+  image again before the host is powered on. A write that fails
+  before the BMC has written anything leaves the flash as it was.
+* If the tool ends with ``nor-write:`` and a reason such as ``no
+  flash``, or ``nor status`` says that a write has stalled, see
+  [When a write fails or stalls](docs/nor.md#when-a-write-fails-or-stalls).
+
+The Atlantis SLT has its boot flash behind a mux that the BMC turns
+([atlantis_slt_mcu.md](boards/atlantis_slt_mcu.md#boot-flash)).
+The Atlantis EVB describes the same flash and keeps it disabled: the
+flash and its mux have no power while the host is off.
+On an Atlantis SLT whose flash the BMC has never written, validate the
+boot flash path first: see
+[below](#validating-the-boot-flash-path-at-board-bring-up).
+
+[The boot flash writer](docs/nor.md) has the rest: what the BMC does
+during a write, the HTTP endpoints, and how to test a change to the
+writer.
+
+### Validating the boot flash path at board bring-up
+
+On a new Atlantis SLT board, validate the boot flash path before the
+first write. [docs/nor-slt.md](docs/nor-slt.md) is the procedure, and
+its scripts are in [scripts/bringup](scripts/bringup/). The validation
+overwrites the whole flash. Read the procedure's "Before you start"
+first: its questions are about the board, and need somebody who knows
+it. The first step then turns the mux to the BMC for a meter and
+writes nothing. ``<tty>`` is the BMC's serial console, where the test
+types the shell's ``nor`` commands:
+
+```
+scripts/bringup/test-nor.py --tty <tty> <bmc> hold
 ```
 
 ## Contributing

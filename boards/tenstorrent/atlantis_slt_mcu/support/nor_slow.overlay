@@ -1,0 +1,27 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Test-only overlay, application image only: the boot flash at 1 MHz
+ * and with softer edges, where the board has 8 MHz. For telling a
+ * problem of the signals from one of the firmware when writes fail to
+ * verify: on the jumper wires of the NUCLEO-F756ZG stand-in (see
+ * docs/nor-nucleo.md), or on an Atlantis SLT board at bring-up. Pass
+ * last in the application's EXTRA_DTC_OVERLAY_FILE.
+ */
+
+&mx25l12833f {
+	qspi-max-frequency = <DT_FREQ_M(1)>;
+};
+
+&quadspi_clk_pb2 {
+	slew-rate = "low-speed";
+};
+
+&quadspi_bk1_ncs_pb6 {
+	slew-rate = "low-speed";
+};
+
+&quadspi_bk1_io0_pf8 {
+	slew-rate = "low-speed";
+};

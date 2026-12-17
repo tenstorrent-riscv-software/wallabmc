@@ -42,3 +42,38 @@
 &sdmmc1 {
 	status = "okay";
 };
+
+/*
+ * The boot flash, U19 behind mux U21, for the BMC's boot flash writer
+ * (src/nor.c). The flash has power whenever the board has. The
+ * STM32F7 devicetree's quadspi_memory node makes the MPU refuse access
+ * to the QUADSPI memory-mapped window and has to stay: a Cortex-M7 can
+ * read speculatively from normal memory it has access to, and a read of
+ * the window while the controller is enabled and idle starts a transfer
+ * that nothing collects, which leaves the controller busy.
+ */
+&boot_nor {
+	status = "okay";
+};
+
+&quadspi {
+	status = "okay";
+};
+
+&mx25l12833f {
+	status = "okay";
+};
+
+/*
+ * The flash's chip select. The QUADSPI drives it once the flash driver
+ * has started, at the first probe or write, and the mux can be at the
+ * MCU before that: for a hold, and for a moment in the first job. So
+ * the MCU pulls the pin up from boot, in MCUboot as well.
+ */
+&gpiob {
+	qspi_ncs_hog: qspi_ncs_hog {
+		gpio-hog;
+		gpios = <6 GPIO_PULL_UP>;
+		input;
+	};
+};

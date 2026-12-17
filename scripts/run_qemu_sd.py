@@ -97,12 +97,13 @@ class Qemu:
         end = time.time() + timeout
         while time.time() < end:
             t = self.text()[start:].replace('\r', '')
-            # A long line is echoed with a line break where the terminal wraps
-            flat = t.replace('\n', '')
-            if line in flat and t.count('\n') >= 1 + len(line) // 70 and \
-               t.rstrip(' ').endswith('uart:~$'):
+            # Look for the command with its line end, and return what
+            # follows. A log line that comes while the command is typed
+            # brings a prompt of its own, before the command has run
+            echo = t.find(line + '\n')
+            if echo >= 0 and t.rstrip(' ').endswith('uart:~$'):
                 log.append('> %s' % t)
-                return t
+                return t[echo + len(line):]
             time.sleep(0.05)
         raise RuntimeError('%r did not finish: %r' % (line, self.text()[start:]))
 
@@ -808,6 +809,8 @@ def main():
               and st['error'] == 'upload stalled' and 55 < took < 70, '%.0f s %s' % (took, st))
         out = q.cmd('power on')
         check('power on works after it', 'power on failed' not in out, out.strip())
+        out = q.cmd('power state')
+        check('and the host is on', 'Host power state: on' in out, out.strip())
         q.cmd('power off')
 
         # a sender that goes away, and what it leaves on the card
@@ -1232,7 +1235,12 @@ def main():
                       '%.1f s rc=%d %s' % (took, r.returncode, (r.stdout + r.stderr).strip()[-200:]))
                 ok, detail = written(data)
                 check('and an upload works after those', ok, detail)
-                # two pieces in one run of curl, which may keep the connection
+                # Two pieces in one run of curl. Over HTTP/1.1 the web server
+                # gives its 204 a chunked coding, and sends the empty chunk a
+                # moment behind the headers. curl ends a 204 at its headers.
+                # If it then keeps the connection, it takes that chunk for
+                # the answer to the second piece and fails. The BMC has both
+                # pieces either way, so the check is of what the BMC did.
                 halves = [os.path.join(d, 'a.img'), os.path.join(d, 'b.img')]
                 open(halves[0], 'wb').write(data[:750])
                 open(halves[1], 'wb').write(data[750:])
@@ -1243,8 +1251,8 @@ def main():
                         + common + ['-H', 'Content-Range: bytes 750-1499/1500',
                                     '--data-binary', '@' + halves[1], URL + '/sd/write'])
                 st = wait_state('idle')
-                check('curl with two pieces in one run: 204 each, then ok',
-                      r.stdout.split() == ['204', '204'] and st['result'] == 'ok'
+                check('curl with two pieces in one run: 204 to the first, both taken, then ok',
+                      r.stdout.split()[:1] == ['204'] and st['result'] == 'ok'
                       and st['crc32'] == crc, (r.stdout + r.stderr).strip()[-300:])
         else:
             print('     (no curl: HTTP as curl speaks it not tried)', flush=True)
@@ -1298,8 +1306,33 @@ def main():
             lingering()
             check('sd-write.py while another client holds the endpoint, after a failed job',
                   r.returncode == 1 and lines[-1].startswith(
-                      'sd-write: the BMC turned the write down with the host off and the slot idle'),
+                      'sd-write: the BMC turned the write down with the host off and the slot idle')
+                  and "the BMC's boot flash writer has a job" in lines[-1],
                   ' | '.join(lines[-3:]))
+            # While another client is inside a request to /sd, the web
+            # server answers every GET /sd itself, with 409. The tool asks
+            # again a second later, up to five times. This client goes
+            # after two seconds
+            room()
+            other = socket.create_connection(('127.0.0.1', HTTP), timeout=10)
+            other.sendall(b'POST /sd HTTP/1.1\r\nHost: bmc\r\nContent-Length: 1\r\n\r\n')
+            answer = other.recv(4096)
+            timer = threading.Timer(2, other.close)
+            timer.start()
+            r, lines = tool('sd-write.py', pw, [URL, img])
+            # A tool that gave up at once has left that client where it
+            # was: it goes now, and the web server needs a moment for that
+            timer.cancel()
+            other.close()
+            lingering()
+            for attempt in range(50):
+                if req('/sd')[0] != 409:
+                    break
+                time.sleep(0.2)
+            check('sd-write.py while another client is inside a request to /sd: it asks again, '
+                  'then ok', answer.startswith(b'HTTP/1.1 405') and r.returncode == 0
+                  and lines[-2:-1] == ['ok, crc32 %s' % crc] and lines[-1] != 'connections 1',
+                  ' | '.join(lines[-4:]))
             r, lines = tool('sd-write.py', 'wrong', [URL, img])
             check('sd-write.py with a wrong password', r.returncode == 1
                   and lines[-1] == 'sd-write: wrong password', ' | '.join(lines[-3:]))

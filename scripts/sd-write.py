@@ -71,6 +71,13 @@ class Slot:
             # Try once more, on a new connection. The BMC closes a connection
             # that was idle for too long.
             code, body = self.request("GET", "/sd")
+        for _ in range(5):
+            if code != 409:
+                break
+            # The web server's own answer while another client is inside a
+            # request to /sd: that passes
+            time.sleep(1)
+            code, body = self.request("GET", "/sd")
         if code == 401:
             fail("wrong password")
         if code == 308:
@@ -100,14 +107,21 @@ def refused(code, st, size, at):
             # The BMC ended the write itself when it gave the upload up
             fail("the card took no data for 5 s and the BMC gave the upload up")
         fail(st["error"])
-    if code == 500 and st["state"] != "idle":
+    if code == 500 and st["state"] != "idle" and st["size"] == size:
         fail(f"the card took no data for 5 s and the BMC gave the upload up; "
              f"its job is still {st['state']}")
+    if (code == 409 and at and st["state"] != "idle" and st["result"] == "none"
+            and st["size"] == size):
+        # This upload's own write, which still waits for the piece
+        fail(f"the BMC did not take the piece at byte {at}: another client was inside a "
+             "request to /sd/write. The write waits a minute for the piece and then "
+             "fails: write the image again")
     if busy(st):
         fail(busy(st))
     if code == 409:
         fail("the BMC turned the write down with the host off and the slot idle: another "
              "client is uploading or a host power operation was in progress (try again), "
+             "the BMC's boot flash writer has a job (nor status in its shell shows it), "
              "or a host power off did not complete or the card writer did not start (see "
              "the BMC's log)")
     fail(f"POST /sd/write: HTTP {code}")
@@ -186,7 +200,10 @@ def main():
 
     while True:
         st = slot.status()
-        if st["state"] == "idle":
+        # Idle, or another job has the slot by now. The status names no job:
+        # one of this image's size is taken for this write, and the CRC-32
+        # below then says whether the card holds this image
+        if st["state"] == "idle" or st["size"] != size:
             break
         if st["stalled"]:
             fail(f"the BMC is still {st['state']} and has not moved for a while (stalled)")
@@ -196,7 +213,7 @@ def main():
     if sys.stdout.isatty():
         print()
 
-    if st["result"] == "none":
+    if st["state"] == "idle" and st["result"] == "none":
         fail("the BMC knows of no write: it has reset since it took the image")
     if st["size"] != size:
         fail("another job has run on the slot since this write, and the BMC keeps the "

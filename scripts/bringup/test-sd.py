@@ -1913,11 +1913,13 @@ ADVICE = {
         see="docs/sd-card.md, What the BMC does during a write"),
     "power-busy": dict(
         means="The BMC did not take the job, and its slot was idle: a host power on or power "
-              "off was running in it at that moment. The BMC also turns an upload down so, "
-              "with HTTP 409, while another client's upload is on its way to it, where the "
-              "card writer did not start when the BMC booted, and after a host power off that "
-              "did not complete.",
-        slt=["Run this again in a few seconds.",
+              "off was running in it at that moment, or its boot flash writer had a job, "
+              "which holds host power for as long as it lasts: host power has one borrower "
+              "at a time. The BMC also turns an upload down so, with HTTP 409, while another "
+              "client's upload is on its way to it, where the card writer did not start when "
+              "the BMC booted, and after a host power off that did not complete.",
+        slt=["Run this again in a few seconds, or once the boot flash writer's job is over: "
+             "`nor status` in the BMC's shell says whether it has one, and what it is doing.",
              "If it stays so: the boot log on the BMC's console ({console}) has `SD init "
              "failed` where the writer did not start, a fault of the firmware or its "
              "devicetree.",

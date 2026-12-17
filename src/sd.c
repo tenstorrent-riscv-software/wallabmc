@@ -207,7 +207,8 @@ K_THREAD_STACK_ARRAY_DEFINE(sd_stacks, NSD, CONFIG_APP_SD_STACK_SIZE);
  * A slot's buffer for image data, and the image's sector 0 behind it,
  * aligned so the driver can DMA. Where the devicetree has a DTCM they
  * go there, to spare the main RAM: on the STM32F7 boards that memory
- * only holds the Ethernet driver's buffers.
+ * holds little else, the buffers of the Ethernet driver and of the boot
+ * flash writer.
  */
 #if DT_NODE_HAS_STATUS_OKAY(DT_CHOSEN(zephyr_dtcm))
 #define SD_BUF_SECTION __dtcm_bss_section
@@ -755,8 +756,9 @@ static void sd_thread_fn(void *a, void *b, void *c)
 /*
  * Hand a job to the sd thread: a write of size bytes, a hold of hold
  * seconds, or a probe if both are 0. Returns at once: 0, -EALREADY if a
- * job is running, -EBUSY if a host power operation is in progress,
- * -EPERM if the host is not off, -ENODEV if sd_slot_init() failed.
+ * job is running, -EBUSY if a host power operation is in progress or
+ * another borrower has locked out host power, -EPERM if the host is not
+ * off, -ENODEV if sd_slot_init() failed.
  */
 static int sd_start(struct sd_slot *slot, uint64_t size, unsigned int hold)
 {

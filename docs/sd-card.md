@@ -47,6 +47,10 @@ The BMC shell has the commands that need no image:
 
 - **It keeps the host off.** A write starts only while the host is
   off, and host power on is refused until the write is over.
+- **It keeps the boot flash writer out.** The BMC lends host hardware
+  to one job at a time. In an image that has both writers, a job of
+  the boot flash writer is refused while the card writer has a job,
+  and the other way round.
 - **It powers the slot if the slot needs that.** A slot that has no
   power while the host is off lists the host rails that feed it. The
   BMC brings them up, with the host held in reset, for as long as it
@@ -142,7 +146,7 @@ image too.
 | --- | --- |
 | 401 | No login |
 | 400, 411, 416 | A bad request, no `Content-Length`, a bad `Content-Range` |
-| 409 | Not now: the host is not off, a host power operation is in progress, a job has the slot, or the piece is not the next one. It is also the answer after a host power off that did not complete, and when the slot did not initialise. The web server gives the same answer while another client is inside a request to `/sd/write`: it lets one client at a time use the endpoint |
+| 409 | Not now: the host is not off, a host power operation is in progress, a job has the slot, the boot flash writer has a job, or the piece is not the next one. It is also the answer after a host power off that did not complete, and when the slot did not initialise. The web server gives the same answer while another client is inside a request to `/sd/write`: it lets one client at a time use the endpoint |
 | 500 | The write has failed and `GET /sd` says why. This is also the answer when the card took no data for 5 s and the BMC gave the upload up |
 
 Things a client should know:
@@ -181,6 +185,17 @@ Things a client should know:
   a connection, which is what curl and browsers speak over HTTPS. An
   upload that asks for a protocol that the web server does not have
   gets the server's 426, and nothing of it is taken either.
+- **A 204 comes with a chunked coding.** Over HTTP/1.1 Zephyr's web
+  server gives every answer that the BMC makes at these endpoints a
+  `Transfer-Encoding: chunked` header, a 204 too, which must not have
+  one, and sends the empty chunk that ends a 204 a moment behind its
+  headers. A client that ends a 204 at its headers and keeps the
+  connection can take that chunk for the answer to its next request.
+  curl does, with two pieces in one run over plain HTTP: on QEMU it
+  failed in 5 of 65 such runs (2026-12-10). `sd-write.py` reads the
+  chunk. HTTP/2, which curl and browsers speak over HTTPS, has no
+  chunks. Zephyr's development branch has ended a 204 at its headers
+  since November 2026, after the release 4.5 that the BMC is built on.
 - **Check the CRC-32.** The BMC knows a piece only by its offset and by
   the size of the image. It cannot tell a piece of another image of the
   same size from the right one. `"crc32"` is the CRC-32 of the bytes
@@ -227,7 +242,7 @@ enabled.
 | Test | What it needs | What it covers | Does CI run it |
 | --- | --- | --- | --- |
 | [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build | The jobs that need no card image, on a RAM disk: a probe, a hold, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
-| [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` build with the Redfish server | The HTTP endpoints over plain HTTP: card images that are sent whole, in pieces, cut, aborted or turned down, HTTP/2, the shell's `sd` commands during an upload, and `sd-write.py` | no |
+| [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` build with the Redfish server and without the boot flash writer | The HTTP endpoints over plain HTTP: card images that are sent whole, in pieces, cut, aborted or turned down, HTTP/2, the shell's `sd` commands during an upload, and `sd-write.py` | no |
 | [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card, over HTTPS: the tests of the set `firmware`, which `test-sd.py --list` names | no |
 | [run_sd_selftest.py](../scripts/bringup/run_sd_selftest.py) | No board. pyserial, as the test itself | `test-sd.py` itself, against the simulated board [sd_sim.py](../scripts/bringup/sd_sim.py). It does not run `src/sd.c` | no |
 

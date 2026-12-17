@@ -351,7 +351,7 @@ It checks that:
 
 | The look finds | The run |
 | --- | --- |
-| The BMC does not answer, the console is not its console, the host is on, somebody else is using the slot, or this firmware has no card-detect line, as on the stand-in | Stops as `NOT READY`. Put it right and run again |
+| The BMC does not answer, the console is not its console, the host is on, somebody else is using the slot, the BMC's boot flash writer has a job, or this firmware has no card-detect line, as on the stand-in | Stops as `NOT READY`. Put it right and run again |
 | A rail does not come up, the slot is empty, or the card does not answer | Fails, and says what to check |
 
 In both cases nothing has been written.
@@ -904,7 +904,7 @@ simulated board.
 
 | What | Where it has run |
 | --- | --- |
-| The card writer and the test as they are now, with a real card and over HTTPS: the validation, the set `firmware`, `hold`, and every test of the set `all` except `detect`, `hoston` and `stacks`. The 64 MiB of `big` took 118 s | The stand-in, on 2026-12-10: [sd-nucleo.md](sd-nucleo.md#6-what-it-measured) |
+| The card writer and the test as they were when the writer drove its mux lines itself, with a real card and over HTTPS: the validation, the set `firmware`, `hold`, and every test of the set `all` except `detect`, `hoston` and `stacks`. The 64 MiB of `big` took 118 s | The stand-in, on 2026-12-10, on its image as it was before the boot flash writer was in the Atlantis SLT image, and again on 2026-12-11 with both writers in the image, when `hoston` and `stacks` ran as well: [sd-nucleo.md](sd-nucleo.md#6-what-it-measured) |
 | An earlier form of the card writer, with a real card and over HTTPS, an image in one request and in records of 4 KiB, and the test in a form that started a probe and a hold with HTTP requests: every test of the set `all` except `detect`, and `hold`. The 64 MiB of `big` took 100 to 104 s | The stand-in, on 2026-12-02 and 2026-12-04: [sd-nucleo.md](sd-nucleo.md#6-what-it-measured) |
 | The card writer and the test in the form before this one, with a real card and over HTTPS: an image in one request and in pieces, in records of 3 KiB, with the probe, the hold and the abort typed on the console. In that form the BMC answered an upload when the card had the image, with the status of the slot. The validation, every test of that form's set `all` except `detect`, and `hold`. The 64 MiB of `big` took 104 to 105 s | The stand-in, on 2026-12-08: [sd-nucleo.md](sd-nucleo.md#6-what-it-measured) |
 | An earlier form of the card writer, which took the image on a TCP port: the card at 24 MHz, and an image of 1 GiB | The stand-in, on 2026-11-30 |
