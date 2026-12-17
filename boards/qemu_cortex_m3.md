@@ -73,3 +73,35 @@ them CI runs the writer's jobs that need no image, a probe and a hold.
 In each job the writer holds the mux on the BMC, as the `mux` command
 then shows, and host power on is refused. CI also checks that a job of
 one writer keeps the other writer's jobs out.
+[The boot flash writer](../docs/nor.md) describes the writer, and its
+section [Testing the flash writer](../docs/nor.md#testing-the-flash-writer)
+lists the tests.
+
+An image comes over HTTP, and the build that CI tests has no HTTP
+server. [scripts/run_qemu_nor.py](../scripts/run_qemu_nor.py) writes
+the simulated flash through the writer's HTTP endpoints, and reads the
+flash's bytes out of the machine's memory to check them. It needs a
+build of its own: that of `scripts/run_qemu_sd.py`, above, with the SD
+card writer left out in place of the boot flash writer:
+
+```
+west build -p always -b qemu_cortex_m3 -- -DCONFIG_REDFISH=y \
+    -DCONFIG_APP_HTTPS=n -DCONFIG_APP_SD=n -DCONFIG_PSA_CRYPTO=y \
+    -DCONFIG_HTTP_SERVER_MAX_CLIENTS=4 \
+    '-DCONFIG_DEFAULT_ADMIN_PASSWORD="testpw"' -DCONFIG_NET_MAX_CONTEXTS=10 \
+    -DCONFIG_NET_BUF_RX_COUNT=20 -DCONFIG_NET_BUF_TX_COUNT=20 \
+    -DCONFIG_SHELL_BACKEND_TELNET=n -DCONFIG_SHELL_TELNET_SUPPORT_COMMAND=n \
+    -DCONFIG_MAIN_STACK_SIZE=3072 -DCONFIG_NET_LOG=y \
+    -DCONFIG_NET_HTTP_SERVER_LOG_LEVEL_WRN=y
+scripts/run_qemu_nor.py build/zephyr/zephyr.elf
+```
+
+The run needs `qemu-system-arm`. It takes a free port of this computer
+by itself. It tests HTTP/2 with frames that it makes itself and, if
+curl is installed, with curl. `-v` prints the BMC's console at the
+end.
+
+That build has no TLS, because the machine has no room for it. So this
+test does not send an image over HTTPS.
+
+CI does not make that build or run that test.

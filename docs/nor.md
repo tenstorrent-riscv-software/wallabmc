@@ -1,0 +1,350 @@
+# The boot flash writer
+
+The BMC can write an image to the host's boot flash while the host is
+off. This page describes how to write an image, what the BMC does
+meanwhile, the HTTP endpoints, the boards whose flash the BMC can
+reach and the tests.
+
+- To write an image you only need the command in the README:
+  [Writing the boot flash](../README.md#writing-the-boot-flash).
+
+## Writing an image
+
+```
+scripts/nor-write.py -k --offset N BMC fw.bin
+```
+
+[nor-write.py](../scripts/nor-write.py) sends the image to the BMC,
+waits for the BMC to write the last sector and compares the result
+with the image. The host must be off. The flash is overwritten from
+byte `N` for the length of the image, and the rest of it is kept.
+
+| Part of the command | Meaning |
+| --- | --- |
+| `-k`, or `--insecure` | Accept the BMC's self-signed certificate |
+| `--cafile ca.pem` | Check the BMC's certificate against the CA certificate in `ca.pem` instead |
+| `-p PASSWORD` | The BMC's admin password. Without it the tool takes `$WALLABMC_PASSWORD`, and asks for the password if that is not set |
+| `--password-file FILE` | Read the password from `FILE` instead |
+| `--offset N` | Where in the flash the image goes, in bytes: a decimal number, or a hexadecimal one behind `0x`. Without it the image goes at the start of the flash |
+| `BMC` | The BMC's address. A BMC that serves no HTTPS is given as `http://address` |
+| `fw.bin` | The image |
+| `--pieces BYTES` | Send the image in requests of at most `BYTES` each, as a browser has to. One request is faster |
+
+The tool prints the image's size, its CRC-32 and its offset, then, on
+a terminal, how far the upload is. Its last line is `ok, crc32 <crc>
+(<n> sectors written, <m> unchanged)` with the same CRC-32, the
+sectors that the BMC had to write and those that already held the
+image's bytes. No request reads the flash: to check that it holds an
+image, write the image again. Nothing is written then, and every
+sector is counted as unchanged.
+
+An image can go at any offset. Where it covers only part of a sector,
+the rest of that sector is kept. The writer has no layout of the
+flash built in: the offsets of the host's boot images come with its
+boot firmware.
+Each image is a write of its own, and nothing checks that two images
+do not overlap.
+
+The BMC shell has the commands that need no image:
+
+| Command | What it does |
+| --- | --- |
+| `nor status` | Shows progress and the last result |
+| `nor probe` | Checks that the flash answers and shows its ID and size, without writing to it |
+| `nor hold [seconds]` | Turns the mux to the BMC and leaves the flash alone, so that the board can be measured. It holds the flash for 60 s, or for the number of seconds given (600 at most) |
+| `nor abort` | Stops a job |
+
+## What the BMC does during a write
+
+- **It keeps the host off.** A write starts only while the host is
+  off, and host power on is refused until the write is over.
+- **It keeps the SD card writer out.** The BMC lends host hardware to
+  one job at a time. In an image that has both writers, a job of the
+  [SD card writer](sd-card.md) is refused while the flash writer has
+  a job, and the other way round.
+- **It takes the flash.** A board whose flash is behind
+  a mux names the mux and its route to the MCU. The BMC holds the mux
+  on that route for as long as it has the flash, and the mux goes back
+  to the host's route afterwards. The mux is open for the moment in
+  which its select lines change. For as long as a job has the flash,
+  the shell's `mux` command, Redfish, wallabmctl and the web UI show
+  the mux on its route to the MCU with the flash's name as its holder,
+  and none of them moves it: [Board muxes](../README.md#board-muxes)
+  in the README. A job of the flash writer brings up no host rail, so
+  host power off is not refused meanwhile.
+- **It starts the flash driver.** While the mux is at the host, as it
+  is when the BMC boots, the driver cannot reach the flash. So the
+  first probe or write after a boot of the BMC starts the driver.
+  Every probe and every write then reads the flash's JEDEC ID, where
+  the driver has one to give, before anything is written, and holds
+  the third byte of the ID against the size that the board's
+  devicetree gives the flash. No size is taken from the flash itself.
+  A hold only turns the mux.
+- **It writes a sector at a time, as the image arrives.** A sector is
+  what the flash erases at a time, 4 KiB on the boards. A sector that
+  already holds its bytes is left alone. Any other sector is erased
+  only if one of its bits has to go from 0 to 1. Then its pages of
+  256 bytes that differ are programmed. Only the image's bytes
+  change: where the first or the last sector of an image is the
+  image's only in part, the rest of that sector keeps what it held.
+  So a flash that holds part of an image has the sectors that were
+  written and, behind them, what it held before: nothing marks it, as
+  the zeroed sector 0 marks a card. A write that ends before the BMC
+  has written anything, such as an upload that is cut in its first
+  bytes, leaves the flash as it was.
+- **It reads each sector back.** A sector that was written is read
+  back and compared before the next one is begun: the flash driver
+  reports neither a failed erase nor a flash that is write-protected.
+  There is no read-back of the whole image at the end. After the last
+  sector the BMC reads the flash's ID once more, because a flash that
+  has stopped answering reads as all zeroes or all ones, and an image
+  of such bytes would compare equal.
+- **It finishes a sector that it has begun.** An abort, a sender that
+  has gone and a sender that is silent are acted on between two
+  sectors: stopped between its erase and its write, a sector would
+  lose the bytes around the image's. No sector is begun once an abort
+  has been asked for. An abort that comes once the last sector has
+  begun changes nothing, and the write ends well.
+- **It makes the sender wait for the flash.** The web server has one
+  thread. That thread hands each part of the image to the writer and
+  waits while the flash is busy, 5 s at most. It answers other
+  requests between two parts.
+- **It keeps buffers free for other connections.** The connection
+  that brings an image gets a smaller TCP receive window than the
+  BMC's other connections, so that an image that waits for the flash
+  does not use up the network buffers.
+
+## When a write fails or stalls
+
+A job that failed has `"result":"failed"` in `GET /nor`, and the reason
+in `"error"`. `nor status` shows the same, and for a write how far it
+came.
+
+| `"error"` | What went wrong |
+| --- | --- |
+| `flash mux held` | Another part of the BMC holds the mux that the flash is behind, so the job could not take the flash. `mux` in the BMC's shell names the holder. Nothing else in this firmware holds that mux, so this is a fault of the firmware, not of the board |
+| `flash mux not routed` | The BMC could not put that mux on its route to the MCU, so the job did not reach the flash. The BMC's log has the reason: an error of the mux subsystem, logged with the job or when the BMC booted. `mux` in the BMC's shell then says `lines on no route`: the BMC does not know where the mux is. Reset the BMC before the host is powered on: on the Atlantis boards a reset puts the mux back at the SoC, and a power on tries the route once more where the mux's controller was ready at boot, and only warns in the log if the mux is still on no route |
+| `no flash` | The flash driver could not start, or the flash's ID read as 00 or ff in its first byte: nothing answers. A write that reads such an ID after its last sector ends with this error too, and what it read back before is then not to be trusted |
+| `unsupported flash` | The flash driver does not report sectors of `CONFIG_APP_NOR_SECTOR_SIZE` bytes, or the third byte of the ID is not the size of the flash as a power of two (`18` for 16 MiB). The BMC's log has what was held against what: the size and the sectors that the driver reported, the writer's sectors and, where the driver gave one, the ID |
+| `image beyond the flash` | The image does not fit into the flash at its offset. Nothing was written |
+| `read failed`, `erase failed`, `write failed` | The flash driver reported an error |
+| `unstable read` | A byte around the image, in a sector that the image covers only in part, read as two different values. Nothing of that sector was erased or written |
+| `verify mismatch` | A sector read back differently from what was written: write protection, or cells that do not take the data |
+| `upload ended early` | The sender's connection closed before the image was complete. The web server also closes a connection that sends nothing for 30 s (10 s in a build without the web UI). The BMC gives the same error after it gave an upload up because the flash took no data for 5 s (answer 500), and after a request whose body was shorter than its `Content-Length` or that was sent before the answer to the one before it (answer 400) |
+| `upload stalled` | No data for 60 s: the next piece of an image in pieces did not come |
+| `aborted` | `nor abort` |
+
+`nor status` and `GET /nor` say that a job has stalled when it has not
+moved for 15 s. The cause is a flash that never reads as ready: the
+flash driver of the Atlantis SLT waits for it without a time limit.
+`nor abort` does not end such a job, because an abort is acted on
+between two sectors. Only a reset of the BMC gives the flash back:
+`bmc reboot` in its shell, the Redfish action `Manager.Reset`, or the
+board's reset button. That is how the sources read: no run of the
+firmware has had a flash that stops answering in the middle of a job.
+
+A write that failed or was stopped leaves no mark in the flash. The
+flash holds the image's first `"done"` bytes, as `GET /nor` counts
+them, and behind them what it held before. Write the image again
+before the host is powered on. A BMC that resets with auto power-on
+enabled powers the host on, whatever the flash holds:
+`config host auto_poweron disable` in its shell turns that off.
+
+After `read failed`, `erase failed`, `write failed` or `verify
+mismatch`, and after a reset of the BMC or a loss of power during a
+write, the sector that was being written may hold neither its old
+bytes nor the new ones, those around the image's included. After a
+loss of power, write a file of zeroes of the image's size at the
+image's offset first, then the image. A sector whose erase was cut
+short may still read as blank, or as what it held, and the BMC erases
+only where a 0 has to become a 1. Zeroes are programmed without an
+erase, and the image then forces one.
+
+## HTTP endpoints
+
+Both endpoints need the admin login and are built with
+`CONFIG_APP_NOR_HTTP`.
+
+**`GET /nor`** returns the state of the flash and of its last job:
+
+| Field | What it holds |
+| --- | --- |
+| `"flash"` | The flash's name |
+| `"state"` | `idle`, or what the job is doing: `starting`, `writing` or `holding` |
+| `"stalled"` | `true` when the job has not moved for 15 s |
+| `"host_off"` | `true` when the host is off |
+| `"size"`, `"offset"`, `"done"` | The size of the image in bytes, the byte of the flash at which the image starts, and how many of the image's bytes are in the sectors that are finished: written and read back, or found unchanged |
+| `"flash_size"` | The bytes of the flash, once a probe or a write has found a flash that the BMC can write. It is the size that the board's devicetree gives the flash, against which the BMC holds the third byte of the ID. 0 again after a hold, and after a job that found no such flash |
+| `"result"` | How the last job ended: `ok` or `failed`. `none` while a job runs, and after a boot of the BMC |
+| `"error"` | The reason, when the result is `failed` |
+| `"crc32"` | The CRC-32 of the image as the BMC received it. It is `00000000` until the last sector of the image is finished |
+| `"flash_id"` | The flash's JEDEC ID as the last probe or write read it, such as `c2 20 18`. Empty after a hold, and where the flash driver has no ID to give, as that of QEMU's simulated flash |
+| `"sectors_written"`, `"sectors_unchanged"` | The sectors that the job had to write, and those that already held the image's bytes |
+
+**`POST /nor/write[?offset=N]`** takes an image. The body is the image,
+or one piece of it when the request has a `Content-Range: bytes
+first-last/total` header. This is how the firmware upload takes its
+image too. The image goes into the flash at byte `N`, or at byte 0
+without the query. `N` is a decimal number with no leading zero, or a
+hexadecimal one behind `0x`.
+
+- A request without the header, or with a range that starts at 0,
+  starts a write. Any other request continues the write that is under
+  way and must bring the bytes that come next, with the same `N`.
+- The flash stays taken between two pieces. A write that gets no data
+  for 60 s fails.
+- 204 means that the BMC has the bytes of this request. It is not the
+  result of the write: after the last byte of the image the BMC
+  finishes the last sector. Poll `GET /nor` until `"state"` is `idle`,
+  then check that `"result"` is `ok` and that `"crc32"` is the
+  image's.
+- Any other answer means that the request failed. A 500, and a 400
+  for a body that ended short or for a request that was sent before
+  the answer to the one before it, can come after part of the body
+  was taken. Both end the write:
+
+| Answer | Why |
+| --- | --- |
+| 401 | No login |
+| 400, 411, 416 | A bad request, a query that is not `offset=N` or a request that was sent before the answer to the one before it; no `Content-Length`; a bad `Content-Range` |
+| 409 | Not now: the host is not off, a host power operation is in progress, a job has the flash, the SD card writer has a job, or the piece is not the next one of the write at this offset. It is also the answer after a host power off that did not complete, and when the writer did not initialise. The web server gives the same answer while another client is inside a request to `/nor/write`: it lets one client at a time use the endpoint |
+| 500 | The write has failed and `GET /nor` says why. This is also the answer when the flash took no data for 5 s and the BMC gave the upload up |
+
+Things a client should know:
+
+- **Over HTTPS, send small TLS records.** The BMC takes no TLS record
+  larger than 4 KiB (`CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN`).
+  `nor-write.py` sends records of 3 KiB. curl and browsers send records
+  of up to 16 KiB, so over HTTPS they must send the image in pieces
+  that fit.
+- **Stop sending when a refusal comes.** The BMC answers a request that
+  it turns down as soon as it has the headers. The web server sends the
+  end of that answer only when the request has ended. So when the
+  status line comes, stop sending and close the connection, as
+  `nor-write.py` does. curl does so with `-f`. Without `-f` curl waits
+  for the end of the answer until the BMC drops the silent connection,
+  30 s later (10 s in a build without the web UI).
+- **One upload at a time.** While one client is inside a request to
+  `/nor/write`, the web server answers every other client's request to
+  `/nor/write` with a 409 of its own and closes that client's
+  connection. A request that the BMC has turned down also counts, until
+  its sender ends it or closes the connection, or the BMC drops the
+  connection as silent. The BMC needs a moment to see a close: a client
+  that tries again at once on a new connection can meet this 409. Over
+  HTTP/2 a request whose stream the client resets counts as well, until
+  that connection closes or sends its next request to `/nor/write`: to
+  cancel an upload, close the connection. So another client's request
+  can delay the next piece of a write in pieces, and a write that gets
+  no data for 60 s fails. A write in one request can only be kept from
+  starting: once it has begun, its client is inside the request until
+  the last byte.
+- **A slow sender keeps the flash.** A write has no time limit as long
+  as its sender sends something. `nor abort` ends such a write.
+- **No upgrade from HTTP/1.1 to HTTP/2.** The BMC closes a connection
+  that sends an upload with `Upgrade: h2c`, which `curl --http2` does
+  over plain HTTP. HTTP/1.1 works, and so does HTTP/2 from the start of
+  a connection, which is what curl and browsers speak over HTTPS. An
+  upload that asks for a protocol that the web server does not have
+  gets the server's 426, and nothing of it is taken either.
+- **A 204 comes with a chunked coding.** Over HTTP/1.1 Zephyr's web
+  server gives every answer that the BMC makes at these endpoints a
+  `Transfer-Encoding: chunked` header, a 204 too, which must not have
+  one, and sends the empty chunk that ends a 204 a moment behind its
+  headers. A client that ends a 204 at its headers and keeps the
+  connection can take that chunk for the answer to its next request.
+  curl does, with two pieces in one run over plain HTTP: on QEMU it
+  failed in 35 of 165 such runs (2026-12-10). In 60 of those runs the
+  job's result was read as well, the 12 in which curl failed among
+  them, and the BMC had taken both pieces and written the image in all
+  60. `nor-write.py` reads the chunk. HTTP/2, which curl and browsers
+  speak over HTTPS, has no chunks. Zephyr's development branch has
+  ended a 204 at its headers since November 2026, after the release
+  4.5 that the BMC is built on.
+- **One request at a time on a connection.** Send a request only when
+  the one before it on the same connection has its answer, as
+  `nor-write.py` does. Over HTTP/1.1 the web server can take a request
+  that comes sooner for more of the one before it: it runs the two
+  URLs together and passes the second body on as the first one's. The
+  BMC then answers 400, and the write ends as `upload ended early`.
+- **Check the CRC-32.** The BMC knows a piece only by its place in the
+  image, by the size of the image and by the image's offset in the
+  flash. It cannot tell a piece of another image of the same size and
+  offset from the right one. `"crc32"` is the CRC-32 of the bytes that
+  the BMC received: compare it with the CRC-32 of the image.
+
+Over plain HTTP, when the BMC serves it, curl can send an image whole.
+`-T` makes curl read the file as it sends it:
+
+```
+curl -f -u admin:$PW -H 'Content-Type: application/octet-stream' \
+  -X POST -T fw.bin "http://$BMC/nor/write?offset=$N"  # prints nothing: 204
+curl -u admin:$PW http://$BMC/nor               # "result":"ok" once "state":"idle"
+```
+
+## Boards, devicetree and Kconfig
+
+A board describes its boot flash with a `wallabmc,nor` devicetree
+node: the flash and, where the board has one, the mux the flash is
+behind.
+[The binding](../dts/bindings/wallabmc,nor.yaml) has the properties.
+
+| Board | Its flash |
+| --- | --- |
+| `qemu_cortex_m3` | A simulated flash of four sectors of 512 bytes: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#boot-flash-writer) |
+
+`CONFIG_APP_NOR` builds the writer, and is on wherever such a node is
+enabled.
+
+- It needs a board where the BMC drives the host's power level. With
+  a momentary power button (`CONFIG_APP_HOST_POWER_PULSE`) the BMC
+  cannot keep the host off, and the option is not offered.
+- A flash behind a mux needs the mux subsystem, `CONFIG_APP_MUXES`,
+  which is on wherever a board has a mux. Without it the writer does
+  not start.
+- `CONFIG_APP_NOR_HTTP` builds the HTTP endpoints and needs the web
+  server (`CONFIG_APP_HTTP` or `CONFIG_APP_HTTPS`). Without it the
+  writer only has its shell command.
+- `CONFIG_APP_NOR_SECTOR_SIZE` is the size of a sector: 4096 bytes,
+  unless a board sets another, as `qemu_cortex_m3` does.
+- The writer's buffer, a sector and a page of 256 bytes, is in the
+  DTCM on the STM32F7 boards, to spare their main RAM.
+
+## Testing the flash writer
+
+| Test | What it needs | What it covers | Does CI run it |
+| --- | --- | --- | --- |
+| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build | The jobs that need no image, on a simulated flash: a probe, a hold, the mux held meanwhile, as its lines and the `mux` command show, host power on refused meanwhile, and a job of either writer that keeps the other writer's jobs out | yes |
+| [run_qemu_nor.py](../scripts/run_qemu_nor.py) | A `qemu_cortex_m3` build with the Redfish server and without the SD card writer | The HTTP endpoints over plain HTTP: images that are sent whole, in pieces, at an offset, cut, aborted or turned down, with the simulated flash read out of the machine's memory and compared with what was sent, HTTP/2, the shell's `nor` commands during an upload, and `nor-write.py` | no |
+
+To test a change to `src/nor.c` or `src/nor_http.c` without a board:
+
+```
+west build -p always -b qemu_cortex_m3
+scripts/run_qemu_ci.py build/zephyr/zephyr.elf
+```
+
+That run needs `qemu-system-arm` and `telnet`, and this computer's
+port 5023 free. Then make the build for `run_qemu_nor.py` and run that
+test: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#boot-flash-writer)
+has both lines. That build has no TLS, so neither QEMU test sends an
+image over HTTPS. The simulated flash has no ID, always answers and
+never fails, and its sectors are of 512 bytes. So no QEMU test takes
+the firmware through an ID and its size check, a sector of 4 KiB, a
+flash that does not answer, a failed transfer or a read-back that
+differs. No test makes the firmware end a job with `flash mux held`
+or `flash mux not routed` either: each was made to happen by hand,
+on QEMU, on 2026-12-17.
+
+The writer has run on QEMU, on 2026-12-17: `run_qemu_ci.py` against
+the build that CI tests, and `run_qemu_nor.py` against the build made
+for it, over plain HTTP. Built as a Linux program (Zephyr's
+`native_sim`), on a bed that is not in this repository, it took images
+over HTTPS on the same day, from `nor-write.py` and from curl. On both
+beds the flash is behind a board mux whose lines drive nothing. The
+form before this one, which drove the mux lines itself where this one
+holds the mux through the BMC's mux subsystem, wrote the flash module
+of a NUCLEO-F756ZG that stands in for the Atlantis SLT on 2026-12-11,
+with images over HTTPS. An earlier form, with the same per-sector
+logic behind another interface, had written that module on 2026-11-27
+and 2026-11-30. No Atlantis board has run any form of it, and no
+board the present one.
