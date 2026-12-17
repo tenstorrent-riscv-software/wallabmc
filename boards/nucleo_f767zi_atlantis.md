@@ -83,7 +83,11 @@ are the same on all three, but for the firmware update, which only the
 plain `nucleo_f767zi` has, and for the SD card writer (`CONFIG_APP_SD`):
 both Nucleo builds have it for a card breakout on CN8, and it takes about
 4 KiB of RAM and 4.5 KiB of the DTCM. An Atlantis board has it where its
-`sd-slot` node is enabled.
+`sd-slot` node is enabled. The boot flash writer (`CONFIG_APP_NOR`) is
+on the Atlantis SLT alone: neither Nucleo build has a `wallabmc,nor`
+node. On the SLT image it takes 16.8 KiB of flash, 2.7 KiB of RAM and
+4.25 KiB of the DTCM, so a build that fits this variant has that much
+less room on the SLT.
 
 ### Keeping the boards in sync
 
@@ -125,7 +129,8 @@ Rules:
    to `stm32f765.dtsi` or `stm32f767.dtsi`.
 5. Do not use this variant to work around a limit. If something does not
    fit, it will not fit on Atlantis either, unless that board leaves out
-   the SD card writer above.
+   the SD card writer above. What only just fits may still not fit on
+   the SLT, which has the boot flash writer besides.
 6. Update the tables in this file in the same commit as the change.
 
 To check, build both and compare:

@@ -500,6 +500,11 @@ without writing to it, and ``nor abort`` stops a write.
   flash``, or ``nor status`` says that a write has stalled, see
   [When a write fails or stalls](docs/nor.md#when-a-write-fails-or-stalls).
 
+The Atlantis SLT has its boot flash behind a mux that the BMC turns
+([atlantis_slt_mcu.md](boards/atlantis_slt_mcu.md#boot-flash)).
+The Atlantis EVB describes the same flash and keeps it disabled: the
+flash and its mux have no power while the host is off.
+
 [The boot flash writer](docs/nor.md) has the rest: what the BMC does
 during a write, the HTTP endpoints, and how to test a change to the
 writer.

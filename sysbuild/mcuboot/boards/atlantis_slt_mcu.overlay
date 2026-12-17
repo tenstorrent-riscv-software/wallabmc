@@ -31,3 +31,22 @@
  */
 /delete-node/ &slot1_partition;
 /delete-node/ &scratch_partition;
+
+/*
+ * The host's boot flash, on the QUADSPI, is for the application alone
+ * (src/nor.c): MCUboot does not read or write it. All three nodes go:
+ * the flash would build its driver into the bootloader, the QUADSPI
+ * interrupt would lengthen its vector table, and the writer's node
+ * must not name a flash that is disabled.
+ */
+&quadspi {
+    status = "disabled";
+};
+
+&mx25l12833f {
+    status = "disabled";
+};
+
+&boot_nor {
+    status = "disabled";
+};

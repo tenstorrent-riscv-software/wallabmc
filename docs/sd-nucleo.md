@@ -218,7 +218,9 @@ sd-slt.md.
 ## 6. What it measured
 
 On 2026-12-10 the writer and the test ran on this bench in the form
-that is in this repository, on the image of section 3: a 16 GB card,
+of that day, in which the writer drove its mux lines itself, on the
+image of section 3 as it was before the boot flash writer was in the
+Atlantis SLT image: a 16 GB card,
 SDMMC1 on four data lines at 12 MHz, the CPU caches on, and images
 over HTTPS, in one request or in pieces, in the 3 KiB records that the
 tools send. The probe, the hold and the abort are typed on the

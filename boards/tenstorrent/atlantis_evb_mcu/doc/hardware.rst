@@ -777,6 +777,7 @@ the MCU. The node, ``quadspi`` and ``mx25l12833f`` are disabled, and on
 this board they stay so, and nothing holds the mux: the writer takes the
 flash only while the host is off, and U21 and the flash have no power
 then, because P3V3 exists only after PS_ON.
+The SLT enables them.
 
 I2C buses
 =========

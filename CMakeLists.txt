@@ -206,6 +206,8 @@ if(CONFIG_PERSISTENT_STORAGE)
   if(CONFIG_CODE_DATA_RELOCATION_SRAM AND CONFIG_SOC_FLASH_STM32)
     include(${ZEPHYR_BASE}/cmake/modules/extensions.cmake)
     FILE(GLOB flash_driver ${ZEPHYR_BASE}/drivers/flash/flash_stm32*.c)
+    # The QUADSPI driver does not write the flash it runs from
+    list(FILTER flash_driver EXCLUDE REGEX "flash_stm32_qspi\\.c$")
     zephyr_code_relocate(FILES ${flash_driver} LOCATION RAM)
   elseif(CONFIG_SOC_FLASH_ESP32)
     # ESP32 flash driver disables the XIP cache internally; no relocation needed.

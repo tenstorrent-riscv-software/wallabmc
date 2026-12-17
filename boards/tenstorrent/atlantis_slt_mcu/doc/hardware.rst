@@ -217,7 +217,14 @@ Implemented in WallaBMC
    * - PE5, PE6, PE7
      - QSPI_MUX_EN, IN1, IN2
      - ``boot_flash_mux``, the ``BootFlash`` mux, + gpio-hogs
-     - Boot flash to the SoC by default (all low), see Boot flash and SD muxes
+     - Boot flash to the SoC by default (all low), see Boot flash and SD
+       muxes; the ``boot-nor`` node's mux, held on the MCU for a job
+   * - PF6-PF9, PB2, PB6
+     - STM_QSPI_*
+     - ``quadspi``, ``mx25l12833f``; PB6 + gpio-hog
+     - MCU access to the boot flash when the mux selects it;
+       ``mx25l12833f`` is the ``flash`` of the ``boot-nor`` node. The
+       hog pulls the chip select, PB6, up from boot
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sd_mux``, the ``SD`` mux, + gpio-hogs
@@ -251,11 +258,6 @@ Defined in the DTS, not yet used
      - Bidir
      - SoC GPIO_DATA[2/8/11/12] through auto-direction shifters. GPIO11/12
        also on header J53 pins 3/1
-   * - PF6-PF9, PB2, PB6
-     - STM_QSPI_*
-     - ``quadspi`` (disabled)
-     -
-     - MCU access to the boot flash when the mux selects it
    * - PA8
      - SDIO0_DET
      - ``sdio0_det``
@@ -692,10 +694,9 @@ Boot flash and SD muxes
   as its ``BootFlash`` mux, with the routes ``SoC`` and ``BMC`` and the
   state ``Off`` (EN high) and ``SoC`` the default and the host's route.
   The mux is held-only: the shell and Redfish show it and refuse to move
-  it, since a change under a running SoC takes its flash away, and
-  nothing holds it yet, so it stays on the SoC. The ``quadspi`` node is
-  defined but disabled; programming the flash from the BMC is a
-  follow-up, which will hold the mux for the length of the job.
+  it, since a change under a running SoC takes its flash away. The boot
+  flash writer holds it on ``BMC`` for a job, and nothing else moves it.
+  U19 is on P3V3 and has power whenever the board has.
 - **SD**: slot S1 is wired straight to SoC SDIO0 (the MCU sees only its
   card detect on PA8). Slot S2 is behind U20 with the same control scheme
   (PE8 EN, PG3/PG4 IN); WallaBMC hogs them low so S2 belongs to SoC SDIO1,
@@ -749,6 +750,41 @@ The writer has not run on this board. ``docs/sd-slt.md`` is the
 procedure that validates the path, with
 ``scripts/bringup/test-sd.py``: the SD card items of the bring-up
 checklist below are its steps.
+
+The ``boot-nor`` node in
+``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` describes U19 for
+the BMC's boot flash writer (``nor`` shell command,
+``scripts/nor-write.py``): the flash ``mx25l12833f`` on ``quadspi``,
+single-line at 8 MHz, and the ``BootFlash`` mux and its route to the
+MCU, held for the length of a write, a probe or a hold, with U21 opened
+(EN high) while IN1 and IN2 change. ``boards/atlantis_slt_mcu.overlay``
+enables it, ``quadspi`` and ``mx25l12833f``.
+
+The writer takes the flash only while the host is off. U19 has power
+then, so a job brings up no rail. ``power state`` says off throughout
+and ``power on`` is refused until the job is over; ``power off`` is
+not refused. What supplies U21 is not documented here.
+
+The flash driver cannot reach the flash while U21 is at the SoC, as it
+is when the BMC boots. So the flash's node has
+``zephyr,deferred-init``, and the first probe or write starts the
+driver. Until then the QUADSPI does not drive its pins, while a hold,
+or the start of that first job, already has U21 at the MCU: so the MCU
+pulls the chip select, PB6, up from boot, in MCUboot as well. The MCU
+also pulls the flash's data output, PF9, down: a flash that does not
+answer then reads as ready and as zeroes, and its job fails where it
+would otherwise stand still. ``nor hold`` takes the flash and leaves it
+alone, so that the mux lines and the chip select can be measured.
+
+A write lasts as long as its sender takes: ``nor abort`` ends such a
+job. A job whose flash never reads as ready does not end, and U21 stays
+at the MCU until the BMC is reset. A BMC that stops on a fatal error
+during a job leaves U21 there as well. A reset gives the flash back:
+the hogs set U21 in MCUboot as in the app. The board files must not
+delete the ``quadspi_memory`` node of the STM32F7 devicetree, which
+makes the MPU refuse access to the QUADSPI memory-mapped window:
+``docs/nor.md`` has the reason under "Known issues and open questions",
+with what else is open about this path.
 
 I2C buses
 =========
@@ -891,6 +927,13 @@ Flash layout
      - 0x40000
      - 768 KB
      - ``image-0``
+
+The devicetree also marks a megabyte of the SoC's boot flash, U19, for a
+firmware update of the BMC: ``image-1`` (768 KB) at 0xee0000 and
+``image-scratch`` (256 KB) at 0xfa0000. Nothing uses them yet, and neither
+where WallaBMC's part lies nor how large it is to be is settled. Nothing
+protects them either: the boot flash writer takes an image for any
+offset.
 
 Known issues
 ============
@@ -1056,6 +1099,5 @@ Feature work
    brought back after a BMC reset, which powers it off.
 #. TMP117 and EEPROM support on ``i2c2`` (board temperature, identity).
 #. PMBus telemetry over ``i2c4`` when J67/J68 give the bus to the MCU.
-#. QSPI flash programming through its mux.
 #. RTC on the LSE crystal once Y13 is verified.
 #. Report the fault inputs and the last trip in the shell and Redfish.
