@@ -1,11 +1,5 @@
 // WallaBMC configuration shared by the Atlantis SLT and EVB MCU boards
 
-/*
- * No-access MPU placeholder over the QSPI memory-mapped window. The QSPI
- * driver does not use it; deleting it frees an MPU region.
- */
-/delete-node/ &quadspi_memory;
-
 / {
 	chosen {
 		zephyr,code-partition = &slot0_partition;
