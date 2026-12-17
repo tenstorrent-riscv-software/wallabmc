@@ -504,10 +504,28 @@ The Atlantis SLT has its boot flash behind a mux that the BMC turns
 ([atlantis_slt_mcu.md](boards/atlantis_slt_mcu.md#boot-flash)).
 The Atlantis EVB describes the same flash and keeps it disabled: the
 flash and its mux have no power while the host is off.
+On an Atlantis SLT whose flash the BMC has never written, validate the
+boot flash path first: see
+[below](#validating-the-boot-flash-path-at-board-bring-up).
 
 [The boot flash writer](docs/nor.md) has the rest: what the BMC does
 during a write, the HTTP endpoints, and how to test a change to the
 writer.
+
+### Validating the boot flash path at board bring-up
+
+On a new Atlantis SLT board, validate the boot flash path before the
+first write. [docs/nor-slt.md](docs/nor-slt.md) is the procedure, and
+its scripts are in [scripts/bringup](scripts/bringup/). The validation
+overwrites the whole flash. Read the procedure's "Before you start"
+first: its questions are about the board, and need somebody who knows
+it. The first step then turns the mux to the BMC for a meter and
+writes nothing. ``<tty>`` is the BMC's serial console, where the test
+types the shell's ``nor`` commands:
+
+```
+scripts/bringup/test-nor.py --tty <tty> <bmc> hold
+```
 
 ## Contributing
 

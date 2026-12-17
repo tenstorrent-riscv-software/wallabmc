@@ -52,6 +52,14 @@ until it is done. The writer has not run on an Atlantis board:
 [Testing the flash writer](../docs/nor.md#testing-the-flash-writer)
 says what it has run on.
 
+On a new board, validate the boot flash path before the first write:
+[docs/nor-slt.md](../docs/nor-slt.md) is the procedure, with
+`scripts/bringup/test-nor.py`, which overwrites the whole flash. It
+starts with questions to ask, since nothing in this repository says
+what supplies the mux while the host is off. Its steps are also the
+boot flash items of the bring-up checklist in the
+[hardware reference](tenstorrent/atlantis_slt_mcu/doc/hardware.rst).
+
 ### Building
 ```
 cd wallabmc

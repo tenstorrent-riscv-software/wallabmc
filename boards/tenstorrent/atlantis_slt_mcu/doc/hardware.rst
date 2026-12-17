@@ -786,6 +786,11 @@ makes the MPU refuse access to the QUADSPI memory-mapped window:
 ``docs/nor.md`` has the reason under "Known issues and open questions",
 with what else is open about this path.
 
+The writer has not run on this board. ``docs/nor-slt.md`` is the
+procedure that validates the path, with
+``scripts/bringup/test-nor.py``: the boot flash items of the bring-up
+checklist below are its steps.
+
 I2C buses
 =========
 
@@ -1085,6 +1090,40 @@ Bring-up checklist
    in the README says, and have the SoC read it from slot S2: the only
    proof that the mux gives the slot back. Which J42 setting boots from
    SD, and from which slot, is not documented here.
+#. Boot flash U19: this item and the four after it. ``docs/nor-slt.md``
+   has them as steps, with what the commands need, what they print and
+   what to do when one fails; ``<bmc>`` is the BMC's address. Before
+   the first job of the boot flash writer, ask what supplies U21, a
+   TS3A27518E, while the host is off: the writer takes the flash only
+   then, a hold puts 3.3 V on IN1 and IN2, and the MCU's pull-up is on
+   the chip select from boot. Ask too whether the write-protect and
+   reset pins of U19 are tied straight to a rail: PF7 and PF6 reach
+   them through U21, and from the first probe or write on the QUADSPI
+   drives PF7 low and PF6 high. Have the SoC's boot images at hand: the
+   validation erases the flash, and nothing reads it first.
+#. With the host off, reset the BMC and run
+   ``scripts/bringup/test-nor.py --tty <tty> <bmc> hold``, with the
+   BMC's console for ``<tty>``: the BMC turns the mux and leaves the
+   flash alone for a minute, or with ``hold:300`` for five. Measure
+   meanwhile: PE5 low, PE6 and PE7 high, and the chip select high at
+   PB6 and at U19, where nothing but the MCU's pull-up holds it before
+   the first probe. Before and after: PE5, PE6 and PE7 low.
+#. Reset the BMC again and run ``scripts/bringup/test-nor.py --tty
+   <tty> <bmc> probe``: the BMC also starts its flash driver and reads
+   the ID of U19, four times, and the run says what to look at when
+   that fails. The first probe after a boot is the one to watch: do
+   this three times. Nothing is written.
+#. Run ``scripts/bringup/test-nor.py --tty <tty> <bmc>``: it overwrites
+   the whole flash, with zeroes, with data that differs in every page
+   and with ``ff``, and leaves it blank. Then run it with ``unique``
+   behind the address, take the board's power away with B1 and give it
+   back, and run it with ``reread``: the flash must have kept the data.
+   With ``erase`` it leaves the flash blank again.
+#. Write the SoC's boot images with ``scripts/nor-write.py``, as
+   "Writing the boot flash" in the README says, and have the SoC boot
+   from them: the only proof that the mux gives the flash back. Which
+   J42 setting boots from the flash, and where in the flash each image
+   goes, is not documented here.
 
 Feature work
 ============

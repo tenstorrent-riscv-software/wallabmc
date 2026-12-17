@@ -7,6 +7,8 @@ reach and the tests.
 
 - To write an image you only need the command in the README:
   [Writing the boot flash](../README.md#writing-the-boot-flash).
+- To validate the boot flash path of a new Atlantis SLT board at
+  bring-up, see [nor-slt.md](nor-slt.md).
 
 ## Writing an image
 
@@ -358,6 +360,8 @@ the writer took there on 2026-12-11.
 | --- | --- | --- | --- |
 | [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build | The jobs that need no image, on a simulated flash: a probe, a hold, the mux held meanwhile, as its lines and the `mux` command show, host power on refused meanwhile, and a job of either writer that keeps the other writer's jobs out | yes |
 | [run_qemu_nor.py](../scripts/run_qemu_nor.py) | A `qemu_cortex_m3` build with the Redfish server and without the SD card writer | The HTTP endpoints over plain HTTP: images that are sent whole, in pieces, at an offset, cut, aborted or turned down, with the simulated flash read out of the machine's memory and compared with what was sent, HTTP/2, the shell's `nor` commands during an upload, and `nor-write.py` | no |
+| [test-nor.py](../scripts/bringup/test-nor.py) `--tty TTY BMC firmware` | A board whose flash the BMC can reach, and its console. **The flash is overwritten** | What the writer does with requests, on hardware and with a real flash, over HTTPS: the tests of the set `firmware`, which `test-nor.py --list` names | no |
+| [run_nor_selftest.py](../scripts/bringup/run_nor_selftest.py) | No board. pyserial, as the test itself | `test-nor.py` itself, against the simulated board [nor_sim.py](../scripts/bringup/nor_sim.py). It does not run `src/nor.c` | no |
 
 To test a change to `src/nor.c` or `src/nor_http.c` without a board:
 
@@ -378,6 +382,13 @@ differs. No test makes the firmware end a job with `flash mux held`
 or `flash mux not routed` either: each was made to happen by hand,
 on QEMU, on 2026-12-17.
 
+With a board, run `scripts/bringup/test-nor.py --tty TTY BMC firmware`.
+`BMC` is the BMC's address and `TTY` its serial console, where the
+test types the shell's `nor` commands. [nor-slt.md](nor-slt.md) says
+what the run needs and how to read its result, and
+[nor-nucleo.md](nor-nucleo.md) describes the bench that stands in for
+the Atlantis SLT: a NUCLEO-F756ZG with a flash module on jumper wires.
+
 The writer has run on QEMU, on 2026-12-17: `run_qemu_ci.py` against
 the build that CI tests, and `run_qemu_nor.py` against the build made
 for it, over plain HTTP. Built as a Linux program (Zephyr's
@@ -391,3 +402,18 @@ with images over HTTPS. An earlier form, with the same per-sector
 logic behind another interface, had written that module on 2026-11-27
 and 2026-11-30. No Atlantis board has run any form of it, and no
 board the present one.
+The board test, `test-nor.py`, has run on that stand-in, against the
+firmware on QEMU and against that Linux program:
+[nor-slt.md](nor-slt.md#what-has-run-where) has the detail.
+
+After a change to `scripts/bringup/test-nor.py` or to `nor_sim.py`, run
+`scripts/bringup/run_nor_selftest.py`. It runs the test against
+simulated boards, a healthy one and one or more for each fault, and
+checks the verdicts, the explanations and what the simulated board was
+left with. It takes about two minutes, and under three with `--slow`,
+which adds, among others, the only case for the fault `busy`; its
+`--help` says more. A pass says that the test reports what the
+simulated board does. The simulated board was written from the
+same reading of `src/nor.c` as the test and knows nothing of a real
+board's wiring or timing, and no self-test can say that an explanation
+is true.
