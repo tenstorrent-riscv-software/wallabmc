@@ -117,16 +117,21 @@
         #address-cells = <1>;
         #size-cells = <1>;
 
+        /*
+         * Where boards/tenstorrent/common/atlantis_wallabmc.dtsi has the
+         * two on the SoC's boot flash.
+         */
+
         /* (12*64kbytes) for the upgrade image */
-        slot1_partition: partition@0 {
+        slot1_partition: partition@ee0000 {
             label = "image-1";
-            reg = <0x00000000 DT_SIZE_K(768)>;
+            reg = <0x00ee0000 DT_SIZE_K(768)>;
         };
 
         /* (4*64kbytes) for the scratch partition */
-        scratch_partition: partition@C0000 {
+        scratch_partition: partition@fa0000 {
             label = "image-scratch";
-            reg = <0xC0000 DT_SIZE_K(256)>;
+            reg = <0x00fa0000 DT_SIZE_K(256)>;
         };
     };
 };

@@ -252,7 +252,8 @@ Implemented in WallaBMC
    * - PE5, PE6, PE7
      - QSPI_MUX_EN, IN1, IN2
      - ``boot_flash_mux``, the ``BootFlash`` mux, + gpio-hogs
-     - Boot flash to the SoC by default (all low), see Boot flash and SD muxes
+     - Boot flash to the SoC by default (all low), see Boot flash and SD
+       muxes; also the mux of the disabled ``boot-nor`` node
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sd_mux``, the ``SD`` mux, + gpio-hogs
@@ -283,9 +284,10 @@ Defined in the DTS, not yet used
        is also wired to header J52 pin 18 (see Known issues)
    * - PF6-PF9, PB2, PB6
      - STM_QSPI_*
-     - ``quadspi`` (disabled)
+     - ``quadspi``, ``mx25l12833f`` (disabled)
      -
-     - MCU access to the boot flash when the mux selects it
+     - MCU access to the boot flash when the mux selects it;
+       ``mx25l12833f`` is the ``flash`` of the disabled ``boot-nor`` node
    * - PC8-PC12, PD2
      - STM_SDIO_*
      - ``sdmmc1`` (disabled)
@@ -767,6 +769,15 @@ in ``boards/atlantis_evb_mcu.overlay``, where the slot's sequence starts
 with the ATX supply, and run the SD card checks of the SLT's bring-up
 checklist.
 
+The ``boot-nor`` node in
+``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` describes the boot
+flash for the BMC's boot flash writer (``docs/nor.md``): the flash
+``mx25l12833f`` on ``quadspi``, the ``BootFlash`` mux and its route to
+the MCU. The node, ``quadspi`` and ``mx25l12833f`` are disabled, and on
+this board they stay so, and nothing holds the mux: the writer takes the
+flash only while the host is off, and U21 and the flash have no power
+then, because P3V3 exists only after PS_ON.
+
 I2C buses
 =========
 
@@ -872,6 +883,12 @@ Flash layout
 
 Identical to the SLT: MCUboot in sectors 0-1, NVS storage in sectors 2-3,
 sector 4 unallocated, ``image-0`` (768 KB) in sectors 5-7.
+
+The devicetree also marks a megabyte of the SoC's boot flash for a
+firmware update of the BMC: ``image-1`` (768 KB) at 0xee0000 and
+``image-scratch`` (256 KB) at 0xfa0000. Nothing uses them yet, and neither
+where WallaBMC's part lies nor how large it is to be is settled. On this
+board the BMC cannot reach that flash while the host is off.
 
 Known issues
 ============
@@ -1022,7 +1039,7 @@ Feature work
    use the board ID straps to tell EVB and SLT apart if one image serves
    both.
 #. PMBus telemetry over ``i2c4`` after the R930-R933 rework.
-#. QSPI flash programming through its mux.
+#. QSPI flash programming, which needs P3V3 up with the SoC held off.
 #. Enable the ``sd-slot`` node once the path has been validated on an
    SLT.
 #. RTC on the LSE crystal once Y13 is verified.

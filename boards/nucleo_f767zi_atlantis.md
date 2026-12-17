@@ -138,6 +138,8 @@ west build -p --sysbuild -b atlantis_evb_mcu -d build-atlantis
 - The `FLASH`, `RAM` and `DTCM` region sizes the linker prints for the
   `wallabmc` and `mcuboot` images should be the same in both builds.
 - The `partition@` nodes in `build/wallabmc/zephyr/zephyr.dts` should have
-  the same `reg` values.
+  the same `reg` values. Atlantis has two more, `image-1` and
+  `image-scratch`, on the SoC's boot flash: the variant's overlay has
+  the two in the part that is switched off.
 - `CONFIG_FLASH_SIZE`, `CONFIG_SRAM_SIZE` and `CONFIG_BOOT_MAX_IMG_SECTORS`
   should match.
