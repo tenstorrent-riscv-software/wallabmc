@@ -32,7 +32,7 @@ own, which fits the Redfish server into the machine's 64 KB of RAM:
 
 ```
 west build -p always -b qemu_cortex_m3 -- -DCONFIG_REDFISH=y \
-    -DCONFIG_APP_HTTPS=n -DCONFIG_PSA_CRYPTO=y \
+    -DCONFIG_APP_HTTPS=n -DCONFIG_APP_NOR=n -DCONFIG_PSA_CRYPTO=y \
     -DCONFIG_HTTP_SERVER_MAX_CLIENTS=4 \
     '-DCONFIG_DEFAULT_ADMIN_PASSWORD="testpw"' -DCONFIG_NET_MAX_CONTEXTS=10 \
     -DCONFIG_NET_BUF_RX_COUNT=20 -DCONFIG_NET_BUF_TX_COUNT=20 \
@@ -46,6 +46,12 @@ scripts/run_qemu_sd.py build/zephyr/zephyr.elf
 for each client that a service accepts at a time (`N_HTTP_CLIENTS` in
 `Kconfig`). `Kconfig` sets it only for a build with the web UI, and
 with fewer slots Zephyr stops the build.
+`CONFIG_APP_NOR=n` leaves the boot flash writer out: the machine has
+no room for both writers beside the web server. A build that leaves a
+writer out prints a Kconfig warning for the option that
+`boards/qemu_cortex_m3.conf` sets for that writer:
+`CONFIG_APP_NOR_SECTOR_SIZE` here, and `CONFIG_APP_SD_CHUNK_SIZE` in
+a build without the SD card writer. The warning does no harm.
 
 The last two options build the web server's warnings in: the test looks
 for one of them. The run needs `qemu-system-arm` and port 8080 of this
@@ -57,3 +63,13 @@ That build has no TLS, because the machine has no room for it. So this
 test does not send a card image over HTTPS.
 
 CI does not make that build or run that test.
+
+### Boot flash writer
+
+The overlay also gives the machine a simulated flash of four sectors
+of 512 bytes as the host's boot flash, and puts the flash behind a
+board mux of three lines, `BootFlash`. The lines drive nothing. With
+them CI runs the writer's jobs that need no image, a probe and a hold.
+In each job the writer holds the mux on the BMC, as the `mux` command
+then shows, and host power on is refused. CI also checks that a job of
+one writer keeps the other writer's jobs out.

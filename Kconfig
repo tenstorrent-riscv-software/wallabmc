@@ -776,6 +776,43 @@ config APP_SD_STACK_SIZE
 
 endif
 
+config APP_NOR
+	bool "Write images to the host's boot flash"
+	depends on DT_HAS_WALLABMC_NOR_ENABLED
+	depends on !APP_HOST_POWER_PULSE
+	default y
+	select FLASH
+	select CRC
+	select FLASH_JESD216_API if FLASH_JESD216
+	select FLASH_SIMULATOR_DOUBLE_WRITES if FLASH_SIMULATOR
+	help
+	  Write an image to the flash in the wallabmc,nor devicetree node,
+	  the host's boot flash, while the host is off. Host power on is
+	  refused while a job has the flash. The BMC can keep the host off
+	  only on a board where it drives the host power level. So this
+	  option is not offered with a momentary power button
+	  (APP_HOST_POWER_PULSE).
+
+	  The nor shell command probes the flash.
+	  It also shows the writer's state.
+	  docs/nor.md describes the writer.
+
+if APP_NOR
+
+config APP_NOR_SECTOR_SIZE
+	int "Bytes per sector of the flash"
+	default 4096
+	help
+	  What the flash erases at a time. The writer's buffer is one
+	  sector, and it is the only copy of the image data the BMC holds.
+	  Must be a multiple of 256, and 8192 at most.
+
+config APP_NOR_STACK_SIZE
+	int "NOR thread stack size"
+	default 2048
+
+endif
+
 # use `kernel thread stack` shell command
 config APP_STACK_DEBUG
 	bool

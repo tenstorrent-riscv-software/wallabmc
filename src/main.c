@@ -26,6 +26,7 @@ LOG_MODULE_REGISTER(wallabmc, LOG_LEVEL_INF);
 #include "muxes.h"
 #include "jtag.h"
 #include "sd.h"
+#include "nor.h"
 #include "console_logger.h"
 #include "console_bridge.h"
 #include "console_bridge_ws.h"
@@ -501,6 +502,12 @@ int main(void)
 	LOG_DBG("SD init");
 	if (sd_slot_init() < 0) {
 		LOG_ERR("SD init failed");
+		fail_status = true;
+	}
+
+	LOG_DBG("NOR init");
+	if (nor_flash_init() < 0) {
+		LOG_ERR("NOR init failed");
 		fail_status = true;
 	}
 
