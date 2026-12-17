@@ -1308,6 +1308,30 @@ def main():
                   r.returncode == 1 and lines[-1].startswith(
                       'sd-write: the BMC turned the write down with the host off and the slot idle'),
                   ' | '.join(lines[-3:]))
+            # While another client is inside a request to /sd, the web
+            # server answers every GET /sd itself, with 409. The tool asks
+            # again a second later, up to five times. This client goes
+            # after two seconds
+            room()
+            other = socket.create_connection(('127.0.0.1', HTTP), timeout=10)
+            other.sendall(b'POST /sd HTTP/1.1\r\nHost: bmc\r\nContent-Length: 1\r\n\r\n')
+            answer = other.recv(4096)
+            timer = threading.Timer(2, other.close)
+            timer.start()
+            r, lines = tool('sd-write.py', pw, [URL, img])
+            # A tool that gave up at once has left that client where it
+            # was: it goes now, and the web server needs a moment for that
+            timer.cancel()
+            other.close()
+            lingering()
+            for attempt in range(50):
+                if req('/sd')[0] != 409:
+                    break
+                time.sleep(0.2)
+            check('sd-write.py while another client is inside a request to /sd: it asks again, '
+                  'then ok', answer.startswith(b'HTTP/1.1 405') and r.returncode == 0
+                  and lines[-2:-1] == ['ok, crc32 %s' % crc] and lines[-1] != 'connections 1',
+                  ' | '.join(lines[-4:]))
             r, lines = tool('sd-write.py', 'wrong', [URL, img])
             check('sd-write.py with a wrong password', r.returncode == 1
                   and lines[-1] == 'sd-write: wrong password', ' | '.join(lines[-3:]))
