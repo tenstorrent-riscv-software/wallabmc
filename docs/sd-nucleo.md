@@ -107,6 +107,10 @@ west build -p --sysbuild -b atlantis_slt_mcu -- \
     -Dmcuboot_EXTRA_DTC_OVERLAY_FILE=$S/nucleo_f756zg_test.overlay
 ```
 
+The image that this builds has the boot flash writer as well, for a
+flash module on other pins of the MCU: [nor-nucleo.md](nor-nucleo.md)
+is the page of that bench.
+
 Flash MCUboot and the signed application with the on-board ST-LINK:
 
 ```
@@ -248,6 +252,16 @@ The write is about a tenth slower than in the runs over HTTPS below,
 and the read-back about a fifth. The writer hands the card 4 KiB at a
 time now, and handed it 8 KiB in those runs. No run has compared the
 two sizes with this form of the writer.
+
+On 2026-12-11 the image had both writers, and a flash module was on
+the bench beside the card:
+[nor-nucleo.md](nor-nucleo.md#6-what-it-measured). The validation and
+the set `firmware` passed as in the table, in 2 min 23 s and
+1 min 22 s. On a build for `hoston` and `stacks` the set `all` took
+6 min 59 s: 20 tests pass, those two among them, and `detect` is
+skipped. The 64 MiB were written at 654 and 671 KiB/s and read back
+at 3557 and 3547 KiB/s, and the sd thread had used 484 of the 2048
+bytes of its stack.
 
 Everything below was measured with earlier forms of the writer and of
 the test. In the form of the table above the BMC answers an upload

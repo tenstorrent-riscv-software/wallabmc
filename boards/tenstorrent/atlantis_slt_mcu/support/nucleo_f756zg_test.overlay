@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Test-only overlay: run the atlantis_slt_mcu image on a NUCLEO-F756ZG
- * standing in for the board (see docs/sd-nucleo.md). Pass as
- * EXTRA_DTC_OVERLAY_FILE to the application and to MCUboot.
+ * standing in for the board (see docs/sd-nucleo.md and
+ * docs/nor-nucleo.md). Pass as EXTRA_DTC_OVERLAY_FILE to the
+ * application and to MCUboot.
  */
 
 / {

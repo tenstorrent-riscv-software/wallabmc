@@ -292,6 +292,7 @@ behind.
 | --- | --- |
 | Atlantis SLT | U19, behind the mux U21: [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md#boot-flash) |
 | Atlantis EVB | The same flash and mux. The flash is described and kept disabled: the two have no power while the host is off |
+| A NUCLEO-F756ZG that runs the Atlantis SLT image | A flash module on jumper wires, and no mux: [nor-nucleo.md](nor-nucleo.md) |
 | `qemu_cortex_m3` | A simulated flash of four sectors of 512 bytes: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#boot-flash-writer) |
 
 `CONFIG_APP_NOR` builds the writer, and is on wherever such a node is
@@ -340,11 +341,16 @@ read.
 | Who can write the flash | Whoever has the BMC's admin login can replace the host's boot firmware while the host is off, and have host power on refused for as long as a job runs. `CONFIG_APP_NOR=n` removes the writer |
 | The EVB is not served | Its flash and mux are on a rail that is up only while the host has power: the flash cannot be written with the host off, and the board keeps its node for the flash disabled |
 | Whose flash is it? | The BMC owns the flash while the host is off. When the host is powered on, the host owns the flash. The plan for the BMC's own firmware update on Atlantis keeps its second image on a SPI NOR outside the MCU (`boards/nucleo_f767zi_atlantis.overlay` has that layout, switched off), and the only SPI NOR on the SLT is this one. So the flash is to be shared. The devicetree of the Atlantis boards marks a megabyte of it for that update, the partitions `image-1` and `image-scratch` from 0xee0000 to 0xfdffff. Neither where WallaBMC's part lies nor how large it is to be is settled, because the layout of the host's part is not. Nothing uses the megabyte yet, and nothing protects it: MCUboot has no driver for this flash, the host has the whole flash while it runs, and the writer takes an image for any offset, that megabyte included |
-| The QUADSPI data lines IO2 and IO3 | They reach the flash's write-protect and reset pins through the mux. In the single-line transfers that the writer makes, the QUADSPI drives IO2 low and IO3 high: ST's reference manuals say so. So a job has the flash's write-protect pin low. Whether the SLT's flash can be written like that has not been tried |
+| The QUADSPI data lines IO2 and IO3 | They reach the flash's write-protect and reset pins through the mux. In the single-line transfers that the writer makes, the QUADSPI drives IO2 low and IO3 high: ST's reference manuals say so, and the two pins read so at the MCU of the stand-in on 2026-12-11, where nothing is wired to them. So a job has the flash's write-protect pin low. Whether the SLT's flash can be written like that has not been tried |
 | The chip select before the first job | The QUADSPI drives the flash's chip select only once the flash driver has started, at the first probe or write after a boot. That job, or a hold before it, connects the flash to the MCU's pin earlier. On the Atlantis SLT the MCU pulls the pin up from boot for that reason. It is not known whether the board has a pull-up of its own on the flash side of the mux |
 | The state that the SoC's firmware leaves the flash in | The flash keeps its supply while the host is off, and the BMC does not reset it. Left in a mode that single-line commands do not reach, such as QPI, it would not answer until the board's power is cycled |
-| The nor thread's stack | It has 2 KiB (`CONFIG_APP_NOR_STACK_SIZE`). What it uses on an Atlantis board has not been measured |
-| Sizes and times | On the Atlantis SLT image the writer takes 16.8 KiB of flash, 2.7 KiB of the main RAM and 4.25 KiB of the DTCM: two builds compared by their sections, on 2026-12-17. How long a write takes on an Atlantis board and how much it slows the BMC's other work have not been measured |
+| The nor thread's stack | It has 2 KiB (`CONFIG_APP_NOR_STACK_SIZE`). On the stand-in it had used 720 bytes after every test of the board test but `reboot`, on 2026-12-11, when the writer drove the mux lines itself. What it uses on an Atlantis board has not been measured |
+| Sizes and times | On the Atlantis SLT image the writer takes 16.8 KiB of flash, 2.7 KiB of the main RAM and 4.25 KiB of the DTCM: two builds compared by their sections, on 2026-12-17. On the stand-in, on 2026-12-11, with the image coming over HTTPS, a sector of 4 KiB took 26 ms to program, 58 ms to erase and 70 ms to erase and program, and the BMC went on answering pings and `GET /nor`: [nor-nucleo.md](nor-nucleo.md#6-what-it-measured). How long a write takes on an Atlantis board and how much it slows the BMC's other work have not been measured |
+
+An earlier form of the writer met the busy controller on the stand-in
+on 2026-11-27, in an image without the node:
+[nor-nucleo.md](nor-nucleo.md#6-what-it-measured) has that, and what
+the writer took there on 2026-12-11.
 
 ## Testing the flash writer
 
