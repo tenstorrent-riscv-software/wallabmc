@@ -39,9 +39,9 @@ words.
 | Step | Command | What it does | Writes to the flash |
 | --- | --- | --- | --- |
 | [Before you start](#before-you-start) | | Questions to ask, the BMC's console, and what you need | |
-| [1](#step-1-hold-the-flash-and-measure) | `scripts/bringup/test-nor.py -k --tty TTY BMC hold` | Turns the mux to the BMC for a minute, so that you can measure the board. Needs no flash | no |
+| [1](#step-1-hold-the-flash-and-measure) | `scripts/bringup/test-nor.py -k --tty TTY BMC hold` | Turns the mux to the BMC for a minute, so that you can measure the board. Needs no flash, and the BMC built as the board's `test` variant | no |
 | [2](#step-2-check-that-the-flash-answers) | `scripts/bringup/test-nor.py -k --tty TTY BMC probe` | After a reset of the BMC, checks that the flash answers: once in the first look, then three more times | no |
-| [3](#step-3-run-the-validation) | `scripts/bringup/test-nor.py -k --tty TTY BMC` | The validation: about 12 minutes by its own estimate. It asks before it writes | **yes**: all of it, and leaves it blank |
+| [3](#step-3-run-the-validation) | `scripts/bringup/test-nor.py -k --tty TTY BMC` | The validation: about 12 minutes by its own estimate, in full on the `test` variant alone. It asks before it writes | **yes**: all of it, and leaves it blank |
 | [4](#step-4-power-cycle-and-reread) | `scripts/bringup/test-nor.py -k --tty TTY BMC unique`, the board's power off and on, then the same line with `reread` | Checks that the flash keeps its data without power | **yes**: all of it |
 | [5](#step-5-have-the-soc-boot-from-the-flash) | `scripts/nor-write.py --insecure --offset N BMC IMAGE` for each boot image, then power the host on | Writes the boot images. The SoC must then boot from them | **yes** |
 
@@ -210,7 +210,14 @@ prints.
 
 The BMC turns the mux to itself for as long as you ask. It sends the
 flash nothing: this step works where no flash answers, and writes
-nothing.
+nothing. The hold is a command of the board validation build,
+`nor hold`, so for this step the BMC runs the board's `test` variant,
+`atlantis_slt_mcu/stm32f746xx/test`
+([board-test.md](board-test.md)). Step 3's `interlock` test is a hold
+too, so that step passes in full on the test build alone: on the
+production build the run skips it and ends as `INCOMPLETE`. The other
+steps run on either build. The test build serves plain HTTP, so
+the runs on it take `--insecure`.
 
 Have the answer to question 1 first. Then reset the BMC, so that the
 readings are those of a BMC that has not used the flash since it
@@ -306,7 +313,8 @@ Things to know:
   to stop the hold, and the mux goes back to the SoC.
 - **Without the test**, `nor hold` in the BMC's shell does the same
   for a minute and `nor hold 300` for five, and `nor abort` ends it:
-  they are what the test types. `mux BootFlash BMC` does not: the BMC
+  they are what the test types. A production image has no `nor hold`:
+  the run then says so, and which build to flash. `mux BootFlash BMC` does not: the BMC
   routes this mux for a job only, and refuses to route it by hand.
 
 ## Step 2: check that the flash answers

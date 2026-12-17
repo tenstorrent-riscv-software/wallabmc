@@ -34,9 +34,9 @@ words.
 | Step | Command | What it does | Writes to the card |
 | --- | --- | --- | --- |
 | [Before you start](#before-you-start) | | Questions to ask, the BMC's console, and what you need | |
-| [1](#step-1-power-the-slot-and-measure) | `scripts/bringup/test-sd.py -k --tty TTY BMC hold` | Powers the slot and turns the mux to the BMC for a minute, so that you can measure the board. Needs no card | no |
+| [1](#step-1-power-the-slot-and-measure) | `scripts/bringup/test-sd.py -k --tty TTY BMC hold` | Powers the slot and turns the mux to the BMC for a minute, so that you can measure the board. Needs no card, and the BMC built as the board's `test` variant | no |
 | [2](#step-2-check-that-a-card-answers) | `scripts/bringup/test-sd.py -k --tty TTY BMC probe` | Checks that a card answers: once in the first look, then three more times | no |
-| [3](#step-3-run-the-validation) | `scripts/bringup/test-sd.py -k --tty TTY BMC` | The validation: about three minutes by its own estimate. It asks before it writes | **yes** |
+| [3](#step-3-run-the-validation) | `scripts/bringup/test-sd.py -k --tty TTY BMC` | The validation: about three minutes by its own estimate, in full on the `test` variant alone. It asks before it writes | **yes** |
 | [4](#step-4-read-the-card-in-another-reader) | `sudo scripts/bringup/test-sd.py --check-card /dev/sdX` | With the card in a card reader on your computer: checks that the card holds the data that the BMC was sent | no |
 | [5](#step-5-have-the-soc-read-a-card) | `scripts/sd-write.py --insecure BMC os.img`, then power the host on | Writes a real image. The SoC must then read it | **yes** |
 
@@ -207,7 +207,14 @@ prints.
 
 The BMC powers the slot and turns the mux to itself for as long as
 you ask. It leaves the card alone: this step needs no card and writes
-nothing.
+nothing. The hold is a command of the board validation build,
+`sd hold`, so for this step the BMC runs the board's `test` variant,
+`atlantis_slt_mcu/stm32f746xx/test`
+([board-test.md](board-test.md)). Step 3's `interlock` test is a hold
+too, so that step passes in full on the test build alone: on the
+production build the run skips it and ends as `INCOMPLETE`. The other
+steps run on either build. The test build serves plain HTTP, so
+the runs on it take `--insecure`.
 
 Have the answer to question 1 first. Before you start the run, take
 the readings of the column `Before and after` in the table below, and
@@ -300,7 +307,8 @@ Things to know:
   to stop the hold, and the rails go down.
 - **Without the test**, `sd hold` in the BMC's shell does the same
   for a minute and `sd hold 300` for five, and `sd abort` ends it:
-  they are what the test types.
+  they are what the test types. A production image has no `sd hold`:
+  the run then says so, and which build to flash.
 
 ## Step 2: check that a card answers
 

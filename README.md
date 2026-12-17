@@ -455,8 +455,10 @@ in [scripts/bringup](scripts/bringup/). The validation overwrites the
 card. Read the procedure's "Before you start" first: every use of
 the slot powers part of the host, with the SoC in reset, and that needs
 somebody's leave. The first step then powers the slot for a meter and
-writes nothing. ``<tty>`` is the BMC's serial console, where the test
-types the shell's ``sd`` commands:
+writes nothing; its ``sd hold`` is a command of the board validation
+build, so the BMC runs the board's ``test`` variant for it
+([docs/board-test.md](docs/board-test.md)). ``<tty>`` is the BMC's
+serial console, where the test types the shell's ``sd`` commands:
 
 ```
 scripts/bringup/test-sd.py -k --tty <tty> <bmc> hold
@@ -523,8 +525,10 @@ its scripts are in [scripts/bringup](scripts/bringup/). The validation
 overwrites the whole flash. Read the procedure's "Before you start"
 first: its questions are about the board, and need somebody who knows
 it. The first step then turns the mux to the BMC for a meter and
-writes nothing. ``<tty>`` is the BMC's serial console, where the test
-types the shell's ``nor`` commands:
+writes nothing; its ``nor hold`` is a command of the board validation
+build, so the BMC runs the board's ``test`` variant for it
+([docs/board-test.md](docs/board-test.md)). ``<tty>`` is the BMC's
+serial console, where the test types the shell's ``nor`` commands:
 
 ```
 scripts/bringup/test-nor.py -k --tty <tty> <bmc> hold

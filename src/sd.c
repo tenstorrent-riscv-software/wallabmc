@@ -674,10 +674,12 @@ static int sd_probe(struct sd_slot *slot, const char **error)
 	return ret;
 }
 
+#ifdef CONFIG_APP_BOARD_TEST
 /*
  * Keep the slot powered and its mux at the MCU for a while and leave
- * the card alone, so that the board can be measured. Card detect is
- * read every second.
+ * the card alone, so that the board can be measured: the board
+ * validation build's job, for its bring-up procedure (docs/sd-slt.md).
+ * Card detect is read every second.
  */
 static int sd_hold(struct sd_slot *slot, const char **error)
 {
@@ -699,6 +701,16 @@ static int sd_hold(struct sd_slot *slot, const char **error)
 
 	return 0;
 }
+#else
+/* Only that build's sd hold starts a hold: not reached */
+static int sd_hold(struct sd_slot *slot, const char **error)
+{
+	ARG_UNUSED(slot);
+	*error = "no hold in this build";
+
+	return -ENOTSUP;
+}
+#endif
 
 static void sd_thread_fn(void *a, void *b, void *c)
 {
@@ -1053,6 +1065,7 @@ static int cmd_sd_probe(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+#ifdef CONFIG_APP_BOARD_TEST
 static int cmd_sd_hold(const struct shell *sh, size_t argc, char **argv)
 {
 	unsigned long seconds = 60;
@@ -1104,6 +1117,7 @@ static int cmd_sd_hold(const struct shell *sh, size_t argc, char **argv)
 
 	return 0;
 }
+#endif /* CONFIG_APP_BOARD_TEST */
 
 static int cmd_sd_abort(const struct shell *sh, size_t argc, char **argv)
 {
@@ -1124,11 +1138,13 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_sd_cmds,
 	SHELL_CMD(status, NULL, "Show the slot and the last job.", cmd_sd_status),
 	SHELL_CMD(probe,  NULL, "Initialise the card and read sector 0.",
 		  cmd_sd_probe),
+#ifdef CONFIG_APP_BOARD_TEST
 	SHELL_CMD_ARG(hold, NULL,
 		      "Power the slot and take its mux, the card left alone,\n"
 		      "to measure the board.\n"
 		      "Usage: sd hold [<seconds>]",
 		      cmd_sd_hold, 1, 1),
+#endif
 	SHELL_CMD(abort,  NULL, "Stop the running job.", cmd_sd_abort),
 	SHELL_SUBCMD_SET_END
 );

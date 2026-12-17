@@ -19,8 +19,10 @@ west build -p always -b qemu_cortex_m3
 The overlay gives the machine a RAM disk of four sectors as its SD card
 slot. It also gives the slot a host rail and the host a reset line.
 Neither line drives anything. With them CI runs the writer's jobs that
-need no card image, a probe and a hold. In each job the rail is held up
-with the host in reset, and host power on is refused.
+need no card image, a probe and a hold, which is a command of the
+board validation build, `CONFIG_APP_BOARD_TEST`, set in this build's
+`boards/qemu_cortex_m3.conf`. In each job the rail is held up with the
+host in reset, and host power on is refused.
 [The SD card writer](../docs/sd-card.md) describes the writer, and its
 section [Testing the card writer](../docs/sd-card.md#testing-the-card-writer)
 lists the tests.
@@ -72,7 +74,9 @@ board mux of three lines, `BootFlash`. The lines drive nothing. With
 them CI runs the writer's jobs that need no image, a probe and a hold.
 In each job the writer holds the mux on the BMC, as the `mux` command
 then shows, and host power on is refused. CI also checks that a job of
-one writer keeps the other writer's jobs out.
+one writer keeps the other writer's jobs out. The hold is a command of
+the board validation build ([docs/board-test.md](../docs/board-test.md)),
+which this build is configured as.
 [The boot flash writer](../docs/nor.md) describes the writer, and its
 section [Testing the flash writer](../docs/nor.md#testing-the-flash-writer)
 lists the tests.

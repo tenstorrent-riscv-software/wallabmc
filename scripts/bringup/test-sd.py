@@ -493,6 +493,7 @@ TURNED_DOWN = {
     "a job is already running": "busy", "host is not off": "host-on",
     "host power operation in progress": "power-busy",
     "SD slot not initialised": "firmware",
+    "sd hold is not in this image": "testbuild",
 }
 
 
@@ -611,7 +612,8 @@ class Bmc:
         X.con.send(command)
         end = time.monotonic() + timeout
         while True:
-            hit = X.con.wait(rf"{done}|sd {name} failed: |sd {name} still ", 1, mark)
+            hit = X.con.wait(rf"{done}|sd {name} failed: |sd {name} still |"
+                             "specify a subcommand|command not found", 1, mark)
             if hit:
                 break
             # The shell waits for a probe for up to 30 s. A job that stands
@@ -625,6 +627,9 @@ class Bmc:
             if time.monotonic() > end:
                 raise Fail(f"`{command}` on the console: the BMC's shell said nothing in "
                            f"{timeout} s", "tty")
+        # A command this image does not have: hold is the test build's
+        if "specify a subcommand" in hit or "command not found" in hit:
+            return f"sd {name} is not in this image"
         m = re.search(rf"sd {name} failed: (.*) \(err=-?\d+\)", hit)
         if m and (m.group(1) in TURNED_DOWN or m.group(1).startswith("1 to ")):
             return m.group(1)
@@ -1112,7 +1117,12 @@ def t_interlock(arg):
     off as long as the job holds the slot's rail. The job is a hold:
     nothing is written."""
     mark = X.con.mark()
-    start(X.bmc.hold(60), "sd hold 60")
+    why = X.bmc.hold(60)
+    if why == "sd hold is not in this image":
+        raise Skip("sd hold is a command of the board validation build, and this image has no "
+                   "such command: the interlock is checked with the board's test variant "
+                   "(docs/board-test.md)")
+    start(why, "sd hold 60")
     try:
         st = X.bmc.wait_state(("holding",), 30, stop_on_idle=True)
         if st["state"] != "holding":
@@ -1302,7 +1312,11 @@ def t_shell(arg):
     if not hit or f"last job: ok, {len(data)} bytes, crc32 {crc(data)}" not in hit:
         raise Fail(f"sd status: {hit}", "firmware")
     X.bmc.stall = None      # a job of its own, started on the console
-    hit, _ = con.run("sd hold 30", r"held for 30 s, sd abort|sd hold failed|sd hold still", 40)
+    hit, _ = con.run("sd hold 30", r"held for 30 s, sd abort|sd hold failed|sd hold still|"
+                     r"specify a subcommand|command not found", 40)
+    if hit and ("specify a subcommand" in hit or "command not found" in hit):
+        return ("sd probe and sd status after a write on the shell; sd hold is the test "
+                "build's and not in this image")
     if not hit or "held for" not in hit:
         raise Fail(f"sd hold: {hit}", "firmware")
     con.send("sd abort")
@@ -1409,7 +1423,10 @@ def t_http(arg):
     # A probe, a hold and an abort are the shell's, and not on the network
     for path in ("/sd/probe", "/sd/hold", "/sd/abort"):
         want(404, X.bmc.req("POST", path, {})[0], f"POST {path}")
-    said("1 to 600 seconds", X.bmc.hold(0), "sd hold 0")
+    why = X.bmc.hold(0)
+    no_hold = why == "sd hold is not in this image"  # the test build's: its checks are skipped on another
+    if not no_hold:
+        said("1 to 600 seconds", why, "sd hold 0")
     st = X.bmc.status()
     for key in ("slot", "state", "stalled", "host_off", "size", "done", "card_size",
                 "result", "error", "crc32", "card_detect", "boot_signature"):
@@ -1420,7 +1437,8 @@ def t_http(arg):
     try:
         want(409, turned_down("a second image"), "a second upload meanwhile")
         said("a job is already running", X.bmc.probe(), "sd probe meanwhile")
-        said("a job is already running", X.bmc.hold(5), "sd hold meanwhile")
+        if not no_hold:
+            said("a job is already running", X.bmc.hold(5), "sd hold meanwhile")
         X.bmc.abort()
         st = X.bmc.wait_state(("idle",), 15)
         th.join(15)
@@ -2330,6 +2348,12 @@ ADVICE = {
         slt=["The log has every line of the run, and what the BMC printed is beside it, in "
              "test-sd-console.log."],
         see="docs/sd-slt.md, The log"),
+    "testbuild": dict(
+        means="sd hold is a command of the board validation build, CONFIG_APP_BOARD_TEST, "
+              "and this image has no such command.",
+        slt=["Build the BMC as the board's test variant, atlantis_slt_mcu/stm32f746xx/test, "
+             "and flash that for the hold. The other steps run on either build."],
+        see="docs/board-test.md"),
     "no-image": dict(
         means="The card does not start with the header of an image that names itself, which "
               "the tests `client` and `big` write, however the data lines are swapped. Another "

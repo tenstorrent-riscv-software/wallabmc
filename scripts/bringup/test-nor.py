@@ -487,6 +487,7 @@ TURNED_DOWN = {
     "host power operation in progress": "power-busy",
     "boot flash writer not initialised": "firmware",
     "must wait for boot to finish": "firmware", "another job has the flash": "busy",
+    "nor hold is not in this image": "testbuild",
 }
 
 
@@ -613,8 +614,8 @@ class Bmc:
         end = time.monotonic() + timeout
         while True:
             hit = X.con.wait(rf"{done}|nor {name} failed: |nor {name} still |nor {name} is over "
-                             "and another job has the flash|must wait for boot to finish", 1,
-                             mark)
+                             "and another job has the flash|must wait for boot to finish|"
+                             "specify a subcommand|command not found", 1, mark)
             if hit and "must wait for boot to finish" in hit and time.monotonic() < end:
                 # The BMC has not finished its boot: the command is typed
                 # again until it has
@@ -636,6 +637,9 @@ class Bmc:
                 raise Fail(f"`{command}` on the console: the BMC's shell said nothing in "
                            f"{timeout} s", "tty")
         self.said = hit
+        # A command this image does not have: hold is the test build's
+        if "specify a subcommand" in hit or "command not found" in hit:
+            return f"nor {name} is not in this image"
         m = re.search(rf"nor {name} failed: (.*) \(err=-?\d+\)", hit)
         if m and (m.group(1) in TURNED_DOWN or m.group(1).startswith("1 to ")):
             return m.group(1)
@@ -1094,7 +1098,12 @@ def t_interlock(arg):
     off it takes, and the job goes on: a flash job holds no rail of the
     host. The job is a hold: nothing is written."""
     mark = X.con.mark()
-    start(X.bmc.hold(60), "nor hold 60")
+    why = X.bmc.hold(60)
+    if why == "nor hold is not in this image":
+        raise Skip("nor hold is a command of the board validation build, and this image has no "
+                   "such command: the interlock is checked with the board's test variant "
+                   "(docs/board-test.md)")
+    start(why, "nor hold 60")
     try:
         st = X.bmc.wait_state(("holding",), 30, stop_on_idle=True)
         if st["state"] != "holding":
@@ -1433,8 +1442,11 @@ def t_shell(arg):
     if not hit or want not in hit:
         raise Fail(f"nor status: {hit}, expected `{want}`", "firmware")
     X.bmc.stall = None      # a job of its own, started on the console
-    hit, _ = con.run("nor hold 30", r"held for 30 s, nor abort|nor hold failed|nor hold still",
-                     40)
+    hit, _ = con.run("nor hold 30", r"held for 30 s, nor abort|nor hold failed|nor hold still|"
+                     r"specify a subcommand|command not found", 40)
+    if hit and ("specify a subcommand" in hit or "command not found" in hit):
+        return ("nor probe and nor status after a write on the shell; nor hold is the test "
+                "build's and not in this image")
     if not hit or "held for" not in hit:
         raise Fail(f"nor hold: {hit}", "firmware")
     con.send("nor abort")
@@ -1581,7 +1593,10 @@ def t_http(arg):
     # A probe, a hold and an abort are the shell's, and not on the network
     for path in ("/nor/probe", "/nor/hold", "/nor/abort"):
         want(404, X.bmc.req("POST", path, {})[0], f"POST {path}")
-    said("1 to 600 seconds", X.bmc.hold(0), "nor hold 0")
+    why = X.bmc.hold(0)
+    no_hold = why == "nor hold is not in this image"  # the test build's: its checks are skipped on another
+    if not no_hold:
+        said("1 to 600 seconds", why, "nor hold 0")
     st = X.bmc.status()
     for key in ("flash", "state", "stalled", "host_off", "size", "offset", "done",
                 "flash_size", "result", "error", "crc32", "flash_id", "sectors_written",
@@ -1592,7 +1607,8 @@ def t_http(arg):
     try:
         want(409, turned_down("a second image"), "a second upload meanwhile")
         said("a job is already running", X.bmc.probe(), "nor probe meanwhile")
-        said("a job is already running", X.bmc.hold(5), "nor hold meanwhile")
+        if not no_hold:
+            said("a job is already running", X.bmc.hold(5), "nor hold meanwhile")
         X.bmc.abort()
         st = X.bmc.wait_state(("idle",), 15)
         th.join(15)
@@ -2569,6 +2585,12 @@ ADVICE = {
         slt=["The log has every line of the run, and what the BMC printed is beside it, in "
              "test-nor-console.log."],
         see="docs/nor-slt.md, The log"),
+    "testbuild": dict(
+        means="nor hold is a command of the board validation build, CONFIG_APP_BOARD_TEST, "
+              "and this image has no such command.",
+        slt=["Build the BMC as the board's test variant, atlantis_slt_mcu/stm32f746xx/test, "
+             "and flash that for the hold. The other steps run on either build."],
+        see="docs/board-test.md"),
 }
 
 
