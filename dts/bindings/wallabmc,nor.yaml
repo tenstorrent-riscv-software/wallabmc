@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  The host's boot flash, which the BMC can write an image to. src/nor.c
+  takes the flash for the length of a job: a write, a probe of the
+  flash, or a hold, which leaves the flash alone so that the board can
+  be measured. A job starts only while the host is off. It locks out
+  host power on and holds the board mux (mux) on the MCU. At its end
+  the job gives the flash back.
+
+  A flash behind a board mux names the wallabmc,mux node and the route
+  that reaches the MCU, mux and mux-route: the job holds the mux on
+  that route, the flash's label as the owner, and lets it go at its
+  end. Give such a mux held-only, since a change of route by hand takes
+  the flash from a running host, and hog its lines at the host's route
+  for MCUboot, as the wallabmc,mux binding describes.
+
+  The node has no effect on a board with a momentary power button
+  (CONFIG_APP_HOST_POWER_PULSE), because the BMC cannot keep that host
+  off. Only one node can be enabled. docs/nor.md describes the
+  writer.
+
+  Example:
+
+    boot_nor: boot-nor {
+        compatible = "wallabmc,nor";
+        label = "boot-flash";
+        flash = <&mx25l12833f>;
+        mux = <&boot_flash>;
+        mux-route = "BMC";
+    };
+
+compatible: "wallabmc,nor"
+
+include: base.yaml
+
+properties:
+  label:
+    type: string
+    required: true
+    description: |
+      Name of the flash, such as "boot-flash". Log lines and GET /nor
+      use it.
+
+  flash:
+    type: phandle
+    required: true
+    description: |
+      Node of the flash device, such as a flash on the QUADSPI. It must
+      be enabled. Its driver must report sectors of
+      CONFIG_APP_NOR_SECTOR_SIZE bytes (4 KiB unless set), and the
+      flash is programmed 256 bytes at a time. Where the driver gives a
+      JEDEC ID, the third byte of the ID must be the size that the
+      driver reports for the flash, as a power of two (0x18 for
+      16 MiB): on the QUADSPI that is the size of the flash's node, not
+      one that is read from the flash. The driver cannot reach a flash
+      whose mux is at the host when the BMC boots: give such a node
+      zephyr,deferred-init, and the first probe or write starts the
+      driver.
+
+  mux:
+    type: phandle
+    description: |
+      The wallabmc,mux node of the board mux the flash is behind, when
+      there is one. Held on mux-route for the length of a job. Needs
+      mux-route.
+
+  mux-route:
+    type: string
+    description: |
+      The route of mux that reaches the MCU, one of its mux-state-names.
+      Needs mux.

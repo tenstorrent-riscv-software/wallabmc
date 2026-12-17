@@ -53,4 +53,57 @@
 		disk = <&ramdisk0>;
 		power-on-sequence = <&slot_rail>;
 	};
+
+	/*
+	 * A simulated flash stands in for the host's boot flash in the
+	 * writer's tests: four sectors of 512 bytes, in RAM
+	 */
+	sim_flash: sim-flash {
+		compatible = "zephyr,sim-flash";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		erase-value = <0xff>;
+		/* As a flash behind a mux: the first job starts the driver */
+		zephyr,deferred-init;
+
+		flash@0 {
+			compatible = "soc-nv-flash";
+			reg = <0x0 0x800>;
+			erase-block-size = <512>;
+			write-block-size = <1>;
+		};
+	};
+
+	/*
+	 * The simulated flash's mux, BootFlash as on the Atlantis boards, so
+	 * that CI runs the mux subsystem and the writer's hold of a mux: an
+	 * enable and two selects. The lines drive nothing here. The
+	 * simulated card slot has no mux.
+	 */
+	boot_flash_mux: boot-flash-mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		#mux-state-cells = <1>;
+		mux-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>, <&gpio1 2 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+	};
+
+	boot_flash: boot-flash-mux {
+		compatible = "wallabmc,mux";
+		label = "BootFlash";
+		mux-states = <&boot_flash_mux 0>, <&boot_flash_mux 3>;
+		mux-state-names = "SoC", "BMC";
+		off-state;
+		default-route = "SoC";
+		host-route = "SoC";
+		held-only;
+	};
+
+	boot-nor {
+		compatible = "wallabmc,nor";
+		label = "simflash";
+		flash = <&sim_flash>;
+		mux = <&boot_flash>;
+		mux-route = "BMC";
+	};
 };
