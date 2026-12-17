@@ -135,6 +135,10 @@ target_sources_ifdef(CONFIG_APP_NOR app PRIVATE
 	src/nor.c
 )
 
+target_sources_ifdef(CONFIG_APP_NOR_HTTP app PRIVATE
+	src/nor_http.c
+)
+
 target_sources_ifdef(CONFIG_APP_CONSOLE_LOGGER app PRIVATE
 	src/console_logger.c
 )

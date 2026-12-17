@@ -242,6 +242,7 @@ config APP_HTTP_BULK_UPLOAD
 # need more than 1500 bytes, and a firmware upload is sent in records or
 # requests that fit, see the UpdateService upload handler.
 # An SD card image is sent the same way, see APP_SD_HTTP.
+# So is an image for the boot flash, see APP_NOR_HTTP.
 config MBEDTLS_SSL_IN_CONTENT_LEN
 	int
 	depends on APP_CRYPTO
@@ -795,9 +796,27 @@ config APP_NOR
 
 	  The nor shell command probes the flash.
 	  It also shows the writer's state.
+	  An image comes over HTTP, see APP_NOR_HTTP.
 	  docs/nor.md describes the writer.
 
 if APP_NOR
+
+config APP_NOR_HTTP
+	bool "Take boot flash images as HTTP uploads"
+	depends on APP_HTTP || APP_HTTPS
+	default y
+	select APP_HTTP_BULK_UPLOAD
+	select JSON_LIBRARY
+	select NET_CONTEXT_RCVBUF
+	help
+	  POST /nor/write[?offset=N] takes an image for byte N of the
+	  flash, in one request or in pieces with a Content-Range as the
+	  firmware upload does, and GET /nor shows the writer's state. Both
+	  need the admin login.
+
+	  Over HTTPS a client must send the image in TLS records that fit
+	  MBEDTLS_SSL_IN_CONTENT_LEN, as scripts/nor-write.py does, or in
+	  requests that fit.
 
 config APP_NOR_SECTOR_SIZE
 	int "Bytes per sector of the flash"
