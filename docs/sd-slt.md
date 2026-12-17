@@ -351,7 +351,7 @@ It checks that:
 
 | The look finds | The run |
 | --- | --- |
-| The BMC does not answer, the console is not its console, the host is on, somebody else is using the slot, or this firmware has no card-detect line, as on the stand-in | Stops as `NOT READY`. Put it right and run again |
+| The BMC does not answer, the console is not its console, the host is on, somebody else is using the slot, the BMC's boot flash writer has a job, or this firmware has no card-detect line, as on the stand-in | Stops as `NOT READY`. Put it right and run again |
 | A rail does not come up, the slot is empty, or the card does not answer | Fails, and says what to check |
 
 In both cases nothing has been written.

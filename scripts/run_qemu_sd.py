@@ -1306,7 +1306,8 @@ def main():
             lingering()
             check('sd-write.py while another client holds the endpoint, after a failed job',
                   r.returncode == 1 and lines[-1].startswith(
-                      'sd-write: the BMC turned the write down with the host off and the slot idle'),
+                      'sd-write: the BMC turned the write down with the host off and the slot idle')
+                  and "the BMC's boot flash writer has a job" in lines[-1],
                   ' | '.join(lines[-3:]))
             # While another client is inside a request to /sd, the web
             # server answers every GET /sd itself, with 409. The tool asks

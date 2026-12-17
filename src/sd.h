@@ -49,7 +49,8 @@ int sd_slot_init(void);
  * -EINVAL if size is 0, or no write of size bytes continues at offset
  * -EALREADY if a job has the slot, try again when the state is SD_IDLE
  * -EPERM if the host is not off
- * -EBUSY if a host power operation is in progress, try again
+ * -EBUSY if a host power operation is in progress or another borrower
+ *        has locked out host power, try again
  * -ENODEV if sd_slot_init() failed
  */
 int sd_write_begin(uint64_t size, uint64_t offset);

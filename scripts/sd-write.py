@@ -121,6 +121,7 @@ def refused(code, st, size, at):
     if code == 409:
         fail("the BMC turned the write down with the host off and the slot idle: another "
              "client is uploading or a host power operation was in progress (try again), "
+             "the BMC's boot flash writer has a job (nor status in its shell shows it), "
              "or a host power off did not complete or the card writer did not start (see "
              "the BMC's log)")
     fail(f"POST /sd/write: HTTP {code}")

@@ -31,8 +31,8 @@
  *	    a header that the server did not keep.
  *	409 not now: the host is not off, a host power off did not
  *	    complete, a host power operation is in progress, a job has
- *	    the slot, the piece is not the next one, or the slot did not
- *	    initialise.
+ *	    the slot or another borrower has host hardware, the piece is
+ *	    not the next one, or the slot did not initialise.
  *	500 the write has failed, or the card took no data for 5 s and
  *	    the write was cancelled. GET /sd says why once the job is over.
  *
