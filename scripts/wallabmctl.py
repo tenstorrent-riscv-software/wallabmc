@@ -129,7 +129,7 @@ def dlog(msg):
 # YMODEM, to a receiver on the host such as U-Boot's loady or lrzsz's rb
 SOH, STX, EOT, ACK, NAK, CAN = 1, 2, 4, 6, 0x15, 0x18
 CANCEL = bytes([CAN] * 8 + [8] * 8)  # as lrzsz cancels: the backspaces tidy a terminal
-ASKS = (ord("C"), NAK, ord("G"))  # how a receiver asks for a file: with CRC blocks, checksum ones or streaming
+ASKS = (ord("C"), NAK)  # how a receiver asks for a file: with CRC blocks or checksum ones
 YMODEM_ASKS = 2  # how many times a receiver asks, over at least YMODEM_ASKING seconds, before it is served
 YMODEM_ASKING = 5
 # The receiver keeps the time: it NAKs a block that didn't come, or didn't check, or asks again,
@@ -149,11 +149,6 @@ YMODEM_RETRIES = 10  # copies of a block the receiver NAKs before giving up; an 
 # only when its own 2 s wait for a block has run out, and after 2 s more of silence
 YMODEM_ASK_TIMEOUT = 10
 YMODEM_NEXT_TIMEOUT = 3  # seconds for the receiver to ask for the next file once it has ACKed the EOT; rb asks within one
-# A streaming (G) send puts out this much between the pongs that keep it near the UART. The pong
-# comes once the UART has taken what went before it, so this is less than a PONG_TIMEOUT's worth of
-# the slowest UART: at 9600 baud, the RCPU console's rate until the OTP full-speed option is fused,
-# 4 KiB takes 4.3 s
-YMODEM_STREAM_PACE = 4 * 1024
 
 
 def crc16_table():
@@ -185,8 +180,8 @@ class Ymodem:
     """The sender of a file to a YMODEM receiver on the host, U-Boot's loady or lrzsz's rb.
 
     armed() is the file to send, or None. A receiver asks for a file with
-    C, for blocks with a CRC, NAK, for a checksum, or G, for streaming
-    without an answer per block, every second or so until a sender starts:
+    C, for blocks with a CRC, or NAK, for a checksum, every second or so
+    until a sender starts:
     ask() sees the asking in the host's output, and send() then does the
     transfer on the websocket, which carries nothing else meanwhile; the
     receiver's own progress report on the console is noise to it. Ctrl-C
@@ -256,7 +251,7 @@ class Ymodem:
                 return b
         return None
 
-    async def exchange(self, ws, block, wait=True, first=False, eot=False):
+    async def exchange(self, ws, block, eot=False):
         """Send a block until the receiver ACKs it. None, or why it failed.
 
         The receiver keeps the time: it NAKs a block that didn't come, or
@@ -288,12 +283,6 @@ class Ymodem:
                 return f"{YMODEM_RETRIES} copies sent, none taken"
             await ws.send(block)
             copies += 1
-            if not wait:
-                if first and self.paced and not await pong(ws, PONG_TIMEOUT):
-                    # A streaming receiver ACKs no header, but asks for the data once
-                    # it has the header, and asked() times that from when it has gone
-                    return "no pong from the BMC"
-                return None
             if self.paced:
                 # A 1 KiB block takes over a second to leave a 9600 baud UART, and
                 # the receiver can't answer before it has: the pong says it has
@@ -336,8 +325,8 @@ class Ymodem:
 
     async def send(self, ws, mode, report, paced=False):
         """Send the armed file to the receiver asking with mode. Returns the outcome, a line; report() gets
-        the progress. paced: the console answers a ping once the input before it has gone out, which a
-        streaming send waits for now and then; a raw TCP port answers none and paces by TCP alone."""
+        the progress. paced: the console answers a ping once the input before it has gone out, which
+        times the wait for each block's answer; a raw TCP port answers none and paces by TCP alone."""
         path = self.armed()
         name = os.path.basename(path)
         try:
@@ -353,44 +342,32 @@ class Ymodem:
         self.pending.clear()
         start = time.monotonic()
         try:
-            # The receiver ACKs the file's header block, then asks again for its data; a streaming
-            # receiver asks again with G and ACKs nothing until the EOT
+            # The receiver ACKs the file's header block, then asks again for its data
             info = f"{name}\0{len(data)} {int(stat.st_mtime):o} {stat.st_mode & 0o777:o}".encode()
             info = info.ljust(128 if len(info) <= 128 else 1024, b"\0")
-            failed = await self.exchange(ws, self.block(0, info, mode != NAK), wait=mode != ord("G"), first=True)
+            failed = await self.exchange(ws, self.block(0, info, mode != NAK))
             if failed:
                 return await self.give_up(ws, failed, f"{name}: {failed}")
             mode = await self.asked(ws, YMODEM_ASK_TIMEOUT)
             if mode is None:
                 return await self.give_up(ws, "no answer", f"{name}: the receiver didn't ask for the data")
             crc = mode != NAK
-            streaming = mode == ord("G")
             seq = 1
             sent = 0
             reported = 0
             while sent < len(data):
                 size = 128 if len(data) - sent <= 128 else 1024
                 block = data[sent:sent + size].ljust(size, b"\x1a")
-                failed = await self.exchange(ws, self.block(seq, block, crc), wait=not streaming)
+                failed = await self.exchange(ws, self.block(seq, block, crc))
                 if failed:
                     return await self.give_up(ws, failed, f"{name}: {failed} after {kib(sent)}")
                 sent += len(block)
                 seq += 1
-                if streaming and paced and sent % YMODEM_STREAM_PACE == 0 and not await pong(ws, PONG_TIMEOUT):
-                    # A streaming receiver ACKs nothing, so nothing else keeps the blocks from
-                    # piling up in the socket buffers far ahead of the UART, where the link's
-                    # keepalive ping would wait behind them and declare the link dead, and
-                    # a dead link would go unnoticed until the EOT
-                    return await self.give_up(ws, "no pong", f"{name}: no pong from the BMC after {kib(sent)}")
                 if time.monotonic() - reported > 0.5:
                     reported = time.monotonic()
                     report(f"{name}: {kib(min(sent, len(data)))} of {kib(len(data))}")
             # EOT, which the receiver may NAK once, then its asking for the next
-            # file, which the empty header ends: lrzsz doesn't answer that. On a
-            # raw TCP port a streaming send has run ahead of the UART by what the
-            # socket buffers hold, which at 9600 baud can outlast the wait here
-            # while the transfer still goes through: raw ports and G mode matter
-            # too little for now to pace them by the socket's own queue
+            # file, which the empty header ends: lrzsz doesn't answer that
             failed = await self.exchange(ws, bytes([EOT]), eot=True)
             if failed:
                 return await self.give_up(ws, failed, f"{name}: {failed} after the last block")
