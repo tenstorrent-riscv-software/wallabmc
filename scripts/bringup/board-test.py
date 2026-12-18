@@ -65,8 +65,11 @@ from bmc_upload import probe_scheme  # noqa: E402
 # console UART, at the end of what has arrived; and at the start of a line the shell reprinted
 PROMPT = re.compile(r"\w+:~\$ $")
 PROMPT_LINE = re.compile(r"^\w+:~\$ ")
+PROMPTED = re.compile(r"\w+:~\$ ")  # and anywhere in what has arrived, for typed()
 CMD_TIMEOUT = 10  # seconds for the prompt to come back after a command
+ECHO_TIMEOUT = 2  # seconds for the shell to show a line typed without its Enter, or its prompt on a Ctrl-C
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[0-9@-Z\\-_])")  # VT100 sequences the shell writes
+SGR = re.compile(r"\x1b\[[0-9;]*m")  # of them, the colours the shell gives its prompt and its errors
 # A log line, which shares the shell's channel: on the console UART with its level and a line end,
 # on the websocket as a frame of its own with neither
 LOGLINE = re.compile(r"^\[\d\d:\d\d:\d\d\.\d{3},\d{3}\] ")
@@ -96,7 +99,7 @@ def log_entry(line):
     return h * 3600 + mi * 60 + s + ms / 1000 + us / 1e6, m.group("module"), m.group("msg")
 
 
-KINDS = ("read", "sensor", "mux", "switch", "drive", "loop", "external", "i2c", "jtag", "uart", "power",
+KINDS = ("read", "sensor", "mux", "switch", "drive", "loop", "external", "i2c", "eeprom", "jtag", "uart", "power",
          "reset")
 
 
@@ -105,7 +108,8 @@ class CheckError(Exception):
 
 
 class LinkLost(CheckError):
-    """The shell did not come back after the BMC was reset or unpowered: the run cannot go on."""
+    """The shell did not come back after the BMC was reset or unpowered, or did not show a line of
+    typed() dropped: the run cannot go on."""
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +270,43 @@ class I2cAlert:
 
 
 @dataclass
+class Eeprom:
+    """An EEPROM through the firmware's own driver, with the eeprom shell: its size, as the
+    devicetree has it, then 256 bytes at its start and at its end, each read twice, which must
+    give the same bytes both times. at is the bus address of each end, where the part answers at
+    one a half: the two reads then take both. What the part holds is said, not judged."""
+
+    dev: str  # devicetree node label, as the eeprom shell takes it
+    name: str
+    size: int
+    bus: str  # its bus, which an I2cBus of the table scans
+    at: tuple = ()  # the bus addresses of its first and of its last bytes
+
+
+@dataclass
+class EepromWrite:
+    """A write to that EEPROM, once the operator has said yes: its last four bytes take a marker,
+    which is read back, and are made ff again, which is read back. Only where they are ff, or
+    hold the marker or a part of it, which a run that was cut off leaves and this removes first:
+    anything else there is left alone. Before the question the part's last 256 bytes, and the four
+    where a write lands that loses its top address bit, are read twice, and nothing is written on
+    a bus that gives two answers, nor behind a read check of the same run that did not pass. Every
+    line of the check is typed with Shell.typed(): a write whose offset lost a character would be
+    a write somewhere else. Whatever stops the check between its writes, a refusal, a reply that
+    is lost or the operator's Ctrl-C, a closing step writes ff where a read shows the bytes not
+    blank, and says what they hold then, or that it could not. A Ctrl-C in that step, a lost
+    console or the board's power can leave the marker."""
+
+    dev: str
+    name: str
+    size: int
+
+
+EEPROM_MARK = b"WBMC"  # what the write check puts in an EEPROM's last bytes, and takes out again
+EEPROM_BLANK = b"\xff" * len(EEPROM_MARK)  # and what it leaves there
+
+
+@dataclass
 class JtagLoop:
     """A JTAG chain looped at its far end: each output connected to TDO in turn, and a pattern the
     bit-bang drives read back through "jtag loop", as fast as the GPIOs go."""
@@ -418,6 +459,21 @@ def tmp117_temp(data):
 
 def readable(data):
     return " ".join(f"{b:02x}" for b in data) if data else None
+
+
+def eeprom_holds(head):
+    """What an EEPROM holds at its start, in words."""
+    if head == b"\xff" * len(head):
+        return f"is blank (ff) in its first {len(head)} bytes: the write check is what shows data coming back"
+    if head.startswith(b"TlvInfo\0"):
+        return f"begins with a TlvInfo header (version {head[8]}, length {int.from_bytes(head[9:11], 'big')})"
+    return (f"holds other data: {len(head) - head.count(0xff)} of its first {len(head)} bytes are not ff, and it "
+            f"begins {head[:8].hex(' ')}")
+
+
+def eeprom_marked(data):
+    """Is data the write check's marker, or what a write of it that was cut off leaves."""
+    return data != EEPROM_BLANK and all(byte in (0xff, mark) for byte, mark in zip(data, EEPROM_MARK))
 
 
 # The PMICs on the Atlantis I2C5. Each judge takes a register byte and whether the host is on, and
@@ -716,6 +772,83 @@ class Shell:
             lines.append(line)
         return lines
 
+    async def typed(self, cmd, timeout=CMD_TIMEOUT):
+        """Run a line of which no character may be lost or added, a write's offset among them, and
+        return its output lines as run() does. A Ctrl-C goes first: the shell drops whatever stands
+        on its line, and prompts. The line goes without its Enter, and the Enter only once the
+        shell has sent, since its last prompt, the line's characters and nothing else, colours
+        aside, and gone quiet: the console UART throws away what comes while its receive ring is
+        full, and an offset less a digit is another offset. A log line erases what is typed, and
+        the shell types it again behind a new prompt, which reads the same. A line not shown so
+        within ECHO_TIMEOUT is dropped with Ctrl-C, and a CheckError says that it was not run; so
+        is a line that anything else meets before its answer, the operator's Ctrl-C among it, so
+        that nothing sent next is appended to it. Where the shell does not show the line dropped,
+        the next key there must be Ctrl-C, not Enter: a LinkLost, which ends the run."""
+        loop = asyncio.get_running_loop()
+        text = ""
+
+        def since():
+            """What the shell has sent since its last prompt, colours aside; None before a prompt."""
+            plain = SGR.sub("", text)
+            ends = [m.end() for m in PROMPTED.finditer(plain)]
+            return plain[ends[-1]:] if ends else None
+
+        async def shows(keys, want):
+            """Send keys, then read until the shell has sent want since its last prompt and nothing
+            more comes for 50 ms, which a character doubled at the end would; False when not."""
+            nonlocal text
+            await self.link.send(keys)
+            deadline = loop.time() + ECHO_TIMEOUT
+            while loop.time() < deadline:
+                there = since() == want
+                try:
+                    text += await self.link.recv(0.05 if there else deadline - loop.time())
+                except asyncio.TimeoutError:
+                    return there
+            return False
+
+        await self.flush()
+        if not await shows("\x03", ""):
+            raise CheckError(f"{cmd!r} was not run: no prompt on Ctrl-C: {ANSI.sub('', text)[-80:]!r}")
+        try:
+            if not await shows(cmd, cmd):
+                raise CheckError(f"{cmd!r} was not run: typed, the shell showed {since()!r} for it")
+            await self.link.send("\n")
+            deadline = loop.time() + timeout
+            while True:
+                # The line as the shell ran it has a line end behind it: a prompt before that is a log line's
+                clean = ANSI.sub("", text).replace("\x07", "").replace("\r", "")
+                ran, m = clean.rfind(cmd + "\n"), PROMPT.search(clean)
+                if ran >= 0 and m:
+                    break
+                try:
+                    text += await self.link.recv(deadline - loop.time())
+                except asyncio.TimeoutError:
+                    raise CheckError(f"{cmd!r}: no prompt back within {timeout} s: {clean[-120:]!r}") from None
+        except BaseException as e:
+            # The line stands typed, or a part of it, or was entered and has no answer: dropped, so that
+            # nothing sent next is appended to it. Behind a line that ran, Ctrl-C only brings a prompt.
+            # Only a prompt read from here on shows it: what had arrived before counts for nothing
+            text = ""
+            try:
+                dropped = await shows("\x03", "")
+            except CheckError:
+                dropped = False
+            if not dropped:
+                said = str(e) if isinstance(e, CheckError) else f"{cmd!r} was cut short"
+                raise LinkLost(f"{said}, and no prompt on Ctrl-C: a line may be left typed in the BMC's shell, where the "
+                               "first key must be Ctrl-C, not Enter") from None
+            raise
+        lines = []
+        for line in clean[ran + len(cmd) + 1:m.start()].split("\n"):
+            reprinted = PROMPT_LINE.match(line)  # behind a log line that followed the answer
+            line = line[reprinted.end():].rstrip() if reprinted else line.rstrip()
+            if LOGLINE.match(line):
+                self.link.logs.append(line)
+            elif line:
+                lines.append(line)
+        return lines
+
     async def drain(self, quiet=0.3):
         """Let what is still arriving go by, until the link has been quiet for a while."""
         while True:
@@ -884,6 +1017,7 @@ class Tester:
         # A hold or a release went out without an answer seen: release again. True until start() has
         # released what a run that was killed left behind
         self.hold_sent = True
+        self.eeprom_bad = set()  # the EEPROMs whose read check did not pass in this run: nothing is written to them
 
     async def start(self):
         """Rails a run that was killed left held, released before the idle readings, which the host
@@ -1369,6 +1503,187 @@ class Tester:
             else:
                 self.report(level, "i2c", c.bus, f"at {name}, missing or wrong: " + ", ".join(short))
 
+    # The EEPROM through its driver
+
+    async def eeprom_there(self, c, typed=False):
+        """The eeprom shell has the device, at the table's size: False with a result line when not."""
+        out = await (self.sh.typed if typed else self.sh.run)(f"eeprom size {c.dev}")
+        if f"{c.size} bytes" in out:  # a log line that fell into the echo leaves a line before it
+            return True
+        said = " / ".join(out) or "no answer"
+        if "not found" in said:  # the command, or the device
+            self.report("SKIP", "eeprom", c.dev, f"is not on this build: eeprom size {c.dev} says {said}")
+        else:
+            self.report("FAIL", "eeprom", c.dev, f"is not of {c.size} bytes: eeprom size {c.dev} says {said}")
+        return False
+
+    async def eeprom_read(self, c, offset, count, typed=False):
+        """count bytes of the EEPROM from offset, through eeprom read: the bytes of the rows behind
+        the line that names the offset and the count asked for, the shell's own word for what it
+        ran; a CheckError with what the shell said otherwise. typed: as Shell.typed() types."""
+        cmd = f"eeprom read {c.dev} {offset:#x} {count}"
+        out = await (self.sh.typed if typed else self.sh.run)(cmd)
+        reading = f"Reading {count} bytes from EEPROM, offset {offset}..."
+        out = out[out.index(reading):] if reading in out else out  # not an earlier line's late answer
+        data = b"".join(bytes.fromhex(m.group(1)) for m in map(HEXDUMP.match, out) if m)
+        said = " / ".join(line for line in out if not HEXDUMP.match(line) and line != reading)
+        if reading not in out or (len(data) != count and "EEPROM read failed" not in said):
+            raise CheckError(f"read of {count} bytes at {offset:#x} was not answered as asked: {said or 'no answer'}")
+        if len(data) != count:
+            raise CheckError(f"read of {count} bytes at {offset:#x} gave {len(data)}: {said}")
+        return data
+
+    async def eeprom(self, c):
+        self.eeprom_bad.add(c.dev)  # until both ends have read well
+        if not await self.eeprom_there(c):
+            return
+        got = {}
+        for n, (offset, end) in enumerate(((0, "start"), (c.size - 256, "end"))):
+            where = f"its {end}, {offset:#x}" + (f" (bus address 0x{c.at[n]:02x})" if c.at else "")
+            try:
+                first = await self.eeprom_read(c, offset, 256)
+                again = await self.eeprom_read(c, offset, 256)
+            except LinkLost:
+                raise
+            except CheckError as e:
+                self.report("FAIL", "eeprom", c.dev, f"at {where}: {e}" + (
+                    f"; the scan of {c.bus} says what answers there" if "EEPROM read failed" in str(e) else ""))
+                continue
+            if first != again:
+                at = next(i for i in range(256) if first[i] != again[i])
+                self.report("FAIL", "eeprom", c.dev, f"two reads of 256 bytes at {where} differ, with nothing written "
+                            f"between them: at {offset + at:#x} {first[at]:02x}, then {again[at]:02x}")
+                continue
+            self.report("PASS", "eeprom", c.dev, f"256 bytes at {where} read the same twice")
+            got[end] = first
+        if len(got) == 2:
+            self.eeprom_bad.discard(c.dev)
+        if "start" in got:
+            self.report("INFO", "eeprom", c.dev, eeprom_holds(got["start"]))
+        tail = got.get("end", EEPROM_BLANK)[-4:]
+        if tail != EEPROM_BLANK:
+            self.report("INFO", "eeprom", c.dev, f"holds {tail.hex(' ')} in its last 4 bytes: " + (
+                "the marker of a write check that was cut off, which its next run removes: --test EEPROM"
+                if eeprom_marked(tail)
+                else "not the write check's marker, so it will not write there"))
+
+    async def eeprom_write(self, c):
+        last, alias = c.size - 4, c.size // 2 - 4  # the last four bytes, and where they are without the top address bit
+        # The two lines that write: no other is typed
+        mark, blank = (f"eeprom write {c.dev} {last:#x} " + " ".join(f"{byte:#04x}" for byte in data)
+                       for data in (EEPROM_MARK, EEPROM_BLANK))
+        if c.dev in self.eeprom_bad:  # no write behind reads that went wrong a moment ago
+            self.report("SKIP", "eeprom", c.dev, "not written: its read check did not pass in this run")
+            return
+        if not await self.eeprom_there(c, typed=True):
+            return
+        try:
+            # Read twice before anything is written: no write on a bus that gives two answers, and
+            # what the part holds afterwards is judged against these
+            end, before = await self.eeprom_read(c, c.size - 256, 256, True), await self.eeprom_read(c, alias, 4, True)
+            if (await self.eeprom_read(c, c.size - 256, 256, True), await self.eeprom_read(c, alias, 4, True)) != (end, before):
+                raise CheckError(f"two reads of its last 256 bytes, or of the 4 at {alias:#x}, differ, with nothing "
+                                 "written between them")
+            held = end[-4:]
+            if held != EEPROM_BLANK and not eeprom_marked(held):
+                self.report("SKIP", "eeprom", c.dev, f"not written: its last 4 bytes hold {held.hex(' ')}, not blank and "
+                            "not this check's marker")
+                return
+            holds = "are blank (ff)" if held == EEPROM_BLANK else f"hold {held.hex(' ')}, the marker of a run that was cut off"
+            if sys.stdin.isatty():  # a key pressed before the question stands is no answer to it
+                termios.tcflush(sys.stdin, termios.TCIFLUSH)
+            seen = await self.seen("eeprom", c.dev, f"Its last 4 bytes, at {last:#x}, {holds}: write "
+                                   f"{EEPROM_MARK.hex(' ')} there, and ff again?")
+            if not seen:
+                if seen is False:
+                    self.report("SKIP", "eeprom", c.dev, "not written: not wanted")
+                return
+            # And once more behind the answer, however long it took
+            if (await self.eeprom_read(c, last, 4, True), await self.eeprom_read(c, alias, 4, True)) != (held, before):
+                raise CheckError(f"its last 4 bytes, or the 4 at {alias:#x}, are not what they were before the question")
+        except LinkLost:
+            raise
+        except CheckError as e:
+            self.report("FAIL", "eeprom", c.dev, f"not written: {e}")
+            return
+        lost = done = False
+        # Said before the first line that writes: a run that is killed prints no more
+        self.report("INFO", "eeprom", c.dev, f"is written now: its last 4 bytes may hold {EEPROM_MARK.hex(' ')} until this "
+                    "check says that they are ff again")
+        try:
+            if held != EEPROM_BLANK:  # the marker of a run that was cut off: blank first, so that the new one is a change
+                await self.eeprom_put(c, blank, EEPROM_BLANK, last)
+                self.report("INFO", "eeprom", c.dev, f"the marker that a run which was cut off left, {held.hex(' ')}, "
+                            "is removed: this run's marker is written next")
+            await self.eeprom_put(c, mark, EEPROM_MARK, last)
+            self.report("PASS", "eeprom", c.dev, f"last 4 bytes took {EEPROM_MARK.hex(' ')}, read back")
+            # In here, so that a Ctrl-C while the bytes are made ff still has eeprom_left() to come
+            await self.eeprom_put(c, blank, EEPROM_BLANK, last)
+            self.report("PASS", "eeprom", c.dev, "last 4 bytes are ff again, read back")
+            done = True
+        except LinkLost:
+            raise
+        except CheckError as e:
+            said = str(e)
+            self.report("FAIL", "eeprom", c.dev, said)
+            # A marker that the BMC says went out, and is not what it says or where it says
+            lost = f"write of {EEPROM_MARK.hex(' ')}" in said and ("Verify failed" in said or "that the BMC verified" in said)
+        finally:
+            if not done:  # a write refused, a reply lost, a BMC that restarted, Ctrl-C
+                await self.eeprom_left(c, last, alias, before, blank, lost)
+
+    async def eeprom_put(self, c, line, data, last):
+        """Type a line that writes data to the EEPROM's last four bytes, and read them back, which the
+        shell's own Verify OK does not replace; a CheckError when either is not as it should be."""
+        out = await self.sh.typed(line)
+        if "Verify OK" not in out:
+            said = [text for text in out if text not in (f"Writing {len(data)} bytes to EEPROM...", "Verifying...")]
+            raise CheckError(f"write of {data.hex(' ')} at {last:#x}: {' / '.join(said) or 'no answer'}")
+        got = await self.eeprom_read(c, last, 4, True)
+        if got != data:
+            raise CheckError(f"{last:#x} holds {got.hex(' ')} after a write of {data.hex(' ')} that the BMC verified")
+
+    async def eeprom_left(self, c, last, alias, before, blank, lost):
+        """Behind a write check that did not reach its end: the last four bytes made ff where they
+        are not, and one line of what the part holds then, from reads and not from what the check
+        meant to do. A Ctrl-C in here quits, as anywhere."""
+        why = ""  # what a write of ff said, where the shell did not verify it
+        try:
+            found = now = await self.eeprom_read(c, last, 4, True)
+            if now != EEPROM_BLANK:
+                out = await self.sh.typed(blank)  # judged by the read behind it
+                said = [text for text in out if text not in ("Writing 4 bytes to EEPROM...", "Verifying...")]
+                why = "" if "Verify OK" in out else f" ({' / '.join(said) or 'no answer'})"
+                now = await self.eeprom_read(c, last, 4, True)
+            if now != EEPROM_BLANK:  # twice, before it is said
+                once, now = now, await self.eeprom_read(c, last, 4, True)
+                if now != once:
+                    raise CheckError(f"two reads of them differ: {once.hex(' ')}, then {now.hex(' ')}")
+            after = await self.eeprom_read(c, alias, 4, True)
+            if after != before:  # and so here
+                after = await self.eeprom_read(c, alias, 4, True)
+        except CheckError as e:  # a console that is lost too, which ends the run behind this line
+            self.report("FAIL", "eeprom", c.dev, f"last 4 bytes may hold the marker {EEPROM_MARK.hex(' ')}: they could "
+                        f"not be read or made ff, or the 4 at {alias:#x} not read ({e}); run --test EEPROM again: this "
+                        "check removes its own marker first")
+            if isinstance(e, LinkLost):
+                raise
+            return
+        if after != before:
+            self.report("FAIL", "eeprom", c.dev, f"4 bytes at {alias:#x} changed from {before.hex(' ')} to {after.hex(' ')}: "
+                        f"a write went to another address, and the check leaves them so; its last 4 bytes read {now.hex(' ')}")
+        elif now != EEPROM_BLANK:
+            self.report("FAIL", "eeprom", c.dev, f"last 4 bytes hold {now.hex(' ')}: a write of ff did not make them "
+                        f"blank{why}; " + ("run --test EEPROM again: this check removes its own marker first"
+                                           if eeprom_marked(now) else
+                                           "they are not this check's marker: another run will not write there"))
+        elif found != EEPROM_BLANK:
+            self.report("INFO", "eeprom", c.dev, f"last 4 bytes held {found.hex(' ')} and are ff again, read back")
+        else:
+            self.report("INFO", "eeprom", c.dev, "last 4 bytes read ff: " + (
+                "the marker that was sent is not there, and may be elsewhere in the part" if lost else
+                "nothing is left written"))
+
     def held(self, kind, what, results, fmt, top):
         """The line that closes a sweep of rates: the highest rate held with every rate below it,
         and the first above it that was not; top says what the highest rate tried is."""
@@ -1803,16 +2118,17 @@ class Tester:
 
 
 # The checks that are all the operator's doing: with no operator, --batch, they ask for nothing
-HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, JtagLoop, JtagPath, UartLoop, UartCross, UartPath, Reset)
+HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, EepromWrite, JtagLoop, JtagPath, UartLoop, UartCross, UartPath,
+              Reset)
 
 KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
-           I2cBus: "i2c", I2cAlert: "i2c", JtagLoop: "jtag", JtagPath: "jtag",
+           I2cBus: "i2c", I2cAlert: "i2c", Eeprom: "eeprom", EepromWrite: "eeprom", JtagLoop: "jtag", JtagPath: "jtag",
            UartLoop: "uart",
            UartCross: "uart", UartPath: "uart", Power: "power", Reset: "reset"}
 # The Tester method that runs a check, where it is not the group's name
-METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", JtagPath: "jtag_path",
-          UartCross: "uart_cross", UartPath: "uart_path"}
+METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", EepromWrite: "eeprom_write",
+          JtagPath: "jtag_path", UartCross: "uart_cross", UartPath: "uart_path"}
 
 
 def connect(link):
@@ -1851,6 +2167,10 @@ def title(check):
         return f"I2C bus {check.bus} ({check.name})"
     if isinstance(check, I2cAlert):
         return f"{check.name} alert on {named(check.pin)}"
+    if isinstance(check, Eeprom):
+        return f"EEPROM {check.dev} ({check.name}) read at both ends"
+    if isinstance(check, EepromWrite):
+        return f"EEPROM {check.dev} ({check.name}) last 4 bytes written and made blank again"
     if isinstance(check, JtagLoop):
         return f"JTAG chain {check.chain} looped"
     if isinstance(check, JtagPath):
@@ -1901,6 +2221,10 @@ def steps(check):
     elif isinstance(check, I2cBus):
         if check.need:
             out.append(f"Answer whether {check.need}")
+    elif isinstance(check, EepromWrite):
+        out.append("Answer whether its last 4 bytes may be written: a marker, read back, and ff again; n leaves them "
+                   "as they are")
+        out.append("Leave the BMC's reset and the board's power alone until the check has ended")
     elif isinstance(check, JtagLoop):
         on = None
         for _, _, far in check.lines:
@@ -1956,6 +2280,8 @@ def describe(check):
         return f"{check.name} ({check.mux} mux)"
     if isinstance(check, (I2cBus, I2cAlert)):
         return check.bus
+    if isinstance(check, (Eeprom, EepromWrite)):
+        return check.dev
     if isinstance(check, Power):
         return "power"
     if isinstance(check, Reset):
@@ -2058,6 +2384,11 @@ ATLANTIS_SLT = [
     # configuration register (0x01). The limit registers are EEPROM-backed, but the EEPROM is locked
     # unless unlocked first, so the writes change the running values alone.
     I2cAlert("i2c2", 0x49, "TMP117 U41", Pin("PD3", "Sensor_ALERT"), "l", arm="02 00 00", disarm="02 60 00", clear="01 2"),
+    # The identity EEPROM through the firmware's AT24 driver, behind the scan of its bus above: its two
+    # ends are in the part's two halves, which answer at 0x56 and 0x57. Then, on a yes, its last four
+    # bytes written and made blank again. docs/eeprom-slt.md has what each result means, by pin
+    Eeprom("eeprom0", "M24M01 U24", 0x20000, "i2c2", (0x56, 0x57)),
+    EepromWrite("eeprom0", "M24M01 U24", 0x20000),
     I2cBus("i2c1", "I2C2 to the SoC through U67", {}),
     # The PMICs run from 12 V and P3V3, so they answer with the host off. The MPM54304's registers
     # reset only on its input UVLO; whether the TPS62868s answer with their enables low is not known.
@@ -2198,7 +2529,7 @@ TARGETS = {"atlantis_slt_mcu": "atlantis_slt", "nucleo_f767zi/stm32f767xx/atlant
 
 # What a check group's result lines call the thing checked
 NOUN = {"read": "input", "sensor": "sensor", "mux": "mux", "switch": "switch", "drive": "GPIO", "loop": "GPIO", "external": "input",
-        "i2c": "I2C bus", "jtag": "JTAG chain", "uart": "console",
+        "i2c": "I2C bus", "eeprom": "EEPROM", "jtag": "JTAG chain", "uart": "console",
         "power": "host", "reset": "reset"}
 # The power group's stages, as its lines say them
 STAGE = {"idle": "before power on", "on": "with power on", "off": "after power off"}

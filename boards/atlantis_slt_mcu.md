@@ -14,15 +14,15 @@ port and header J70.
 
 ### Identity EEPROM
 
-[scripts/bringup/test-eeprom.py](../scripts/bringup/test-eeprom.py)
-checks at bring-up that the BMC reaches the board's identity EEPROM,
-`eeprom@56` on the bus `i2c@40005800`, on the BMC's serial console:
-[docs/eeprom-slt.md](../docs/eeprom-slt.md) is the procedure. It needs
-an image with Zephyr's `eeprom` and `i2c` shell commands, which this
-image does not have. Its `test` variant, the build of
-[Board validation](../docs/board-test.md), has them, and the procedure
-has the line that builds this image with them. No Atlantis board has
-run it.
+The `eeprom` checks of
+[scripts/bringup/board-test.py](../scripts/bringup/board-test.py)
+check at bring-up that the BMC reaches the board's identity EEPROM,
+`eeprom0` on the bus `i2c2`, and on a yes that it takes a write:
+[docs/eeprom-slt.md](../docs/eeprom-slt.md) is the procedure. They type
+Zephyr's `eeprom` shell command, which this image does not have. Its
+`test` variant, the build of
+[Board validation](../docs/board-test.md), has it. No Atlantis board
+has run them.
 
 ### Host serial consoles
 

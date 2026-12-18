@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""A simulated Atlantis board with its identity EEPROM, for trying
-scripts/bringup/test-eeprom.py without a board: it prints the name of its
-console, a pseudo-terminal for the test's --tty, and then every line that
-its shell runs.
+"""A simulated Atlantis board with its identity EEPROM, for trying the
+eeprom checks of scripts/bringup/board-test.py without a board: it prints
+the name of its console, a pseudo-terminal for that script's --tty, and
+then every line that its shell runs.
 
-A fault shows what the test says about a faulty board: --help names
-them. The board is the BMC's shell with the commands that the test types:
-`vpd show`, Zephyr's `eeprom size`, `eeprom read` and `eeprom write`, and
-`i2c read`. Behind them is a model of the bus with the EEPROM and the
-temperature sensor on it, and of Zephyr's AT24 driver, which tries again
-for 5 ms while the part writes. It does not run the firmware: it prints
-what Zephyr's shell prints for the same lines, with its colours, its
-cursor moves and its late log lines. Every line that its shell runs it
-prints as `ran LINE`, every write that its EEPROM takes as `wrote N bytes
-at OFFSET`, and `lost a character` where a fault drops one.
-run_eeprom_selftest.py uses it, and docs/eeprom-slt.md, "Try it without
-a board", shows a run by hand.
+A fault shows what the checks say about a faulty board: --help names
+them. The board is the BMC's shell with the lines that the script types
+at its start, `vpd show`, `gpio devices`, `power state` and `power
+release`, Zephyr's `eeprom size`, `eeprom read` and `eeprom write`, and
+`i2c scan`, `i2c read` and `i2c speed` for the scan of the EEPROM's bus:
+no other check of that script finds its commands here. Behind them is a
+model of the bus with the EEPROM and the temperature sensor on it, and of
+Zephyr's AT24 driver, which tries again for 5 ms while the part writes.
+It does not run the firmware: it prints what Zephyr's shell prints for
+the same lines, with its colours, its cursor moves and its late log
+lines. Every line that its shell runs it prints as `ran LINE`, every
+write that its EEPROM takes as `wrote N bytes at OFFSET`, and `lost a
+character` where a fault drops one. run_eeprom_selftest.py uses it, and
+docs/eeprom-slt.md, "Try it without a board", shows a run by hand.
 """
 import argparse
 import contextlib
@@ -27,7 +29,8 @@ import time
 import tty
 
 SIZE = 0x20000
-EEPROM, BUS = "eeprom@56", "i2c@40005800"
+# The two devices, each by its name and by its node label
+EEPROM, BUS = ("eeprom@56", "eeprom0"), ("i2c@40005800", "i2c2")
 PROMPT = b"\x1b[1;32muart:~$ \x1b[m"
 RED, YELLOW, PLAIN = "\x1b[1;31m", "\x1b[1;33m", "\x1b[0m"
 LATE_S = 0.9        # the BMC's log thread prints up to a second late
@@ -50,24 +53,36 @@ FAULTS = {
     "write=MS": "the EEPROM's write cycle takes MS milliseconds, not 4",
     "alias": "the part ignores the top bit of an address when it writes",
     "nack=N": "the Nth read gets no answer, whatever the driver tries",
+    "mute=N": "no read gets an answer from the Nth on",
     "locks": "write control goes high once the EEPROM has taken a write",
-    "no-commands": "this firmware has no eeprom and no i2c command",
-    "no-i2c": "this firmware has no i2c command",
+    "no-commands": "this firmware is no board validation build: it has no "
+                   "gpio, no eeprom and no i2c command",
+    "no-eeprom": "a board validation build without the eeprom command",
+    "size=BYTES": "the firmware takes the EEPROM for one of BYTES bytes",
+    "crossed": "a read of the EEPROM's first bytes is answered with its "
+               "last ones, under their own offset: the answer of another line",
     "other": "the console of something else: its prompt is not the BMC's",
     "halts": "the BMC halts at the first key: it logs why, and shows no "
              "prompt again",
     "noisy=MS": "the BMC prints boot lines for MS milliseconds, without a "
                 "pause",
     "typed": "somebody left a line that writes typed in the shell",
-    "drop": "a character of the offset of the first write that is typed "
-            "is lost: the shell was busy",
+    "drop=N": "a character of the offset of the Nth write that is typed "
+              "is lost: the shell was busy",
     "deaf=N": "the Nth character of every line typed is lost",
     "chatty": "the BMC logs the last line of its boot in the middle of "
-              "every line typed, a line before it takes the Enter and one "
-              "behind every answer",
+              "every line typed without its Enter, a line before an Enter "
+              "that comes alone and one behind every answer",
+    "uart": "the BMC logs a line in the middle of every line that begins "
+            "with eeprom, one that comes with its Enter too: a UART hands "
+            "a line over a byte at a time",
     "split": "every prompt comes in two pieces, cut in its colour sequence",
     "reset=N": "the BMC restarts in place of running the Nth line",
+    "late=N": "the answer of the Nth line comes 11 seconds late: the "
+              "shell was busy",
     "cut": "the console is lost once the EEPROM has taken a write",
+    "lost=N": "the console is lost at the first character typed once N "
+              "lines have run: the shell has prompted, and shows no more",
 }
 
 
@@ -77,7 +92,7 @@ def fault(word):
     if not any(form.partition("=")[:2] == (name, eq) for form in FAULTS):
         raise ValueError
     value = int(value, 0) if eq else True
-    if value < (name in ("flaky", "nack")):
+    if value < (name in ("flaky", "nack", "mute", "drop")):
         raise ValueError
     return name, value
 
@@ -101,11 +116,11 @@ class Board:
             with open(path, "rb") as f:
                 self.cells[:] = f.read().ljust(SIZE, b"\xff")[:SIZE]
         self.busy = 0.0         # the part writes until then
-        self.reads = self.count = self.lines = 0
+        self.reads = self.count = self.lines = self.nl = self.offsets = 0
         self.t0, self.gone = time.monotonic(), False
         self.prompt = b"=> " if "other" in faults else PROMPT
         self.late = []          # (when, line of the log) yet to print
-        self.line = b"eeprom write eeprom@56 0x0 0x00" * ("typed" in faults)
+        self.line = b"eeprom write eeprom0 0x0 0x00" * ("typed" in faults)
 
     # The bus: False is a transfer that nobody acknowledged
 
@@ -142,7 +157,8 @@ class Board:
         """count bytes from offset, or the driver's error"""
         self.reads += 1
         if not self.tried(0x56 + (offset >> 16), "read EEPROM",
-                          self.reads == self.f.get("nack")):
+                          self.reads == self.f.get("nack") or
+                          self.reads >= self.f.get("mute", self.reads + 1)):
             return -5
         data = bytearray(self.cells[offset:offset + count])
         if self.reads % self.f.get("flaky", self.reads + 1) == 0:
@@ -177,7 +193,7 @@ class Board:
         if "split" in self.f and text.endswith(PROMPT):
             cut = len(text) - len(PROMPT) + 3   # inside its colour sequence
             self.console.write(text[:cut])
-            time.sleep(0.1)     # longer than a read of the test waits
+            time.sleep(0.1)     # longer than a read of the script waits
             text = text[cut:]
         self.console.write(text)
 
@@ -215,11 +231,13 @@ class Board:
                 if words[0] == "write" else b""
         except (ValueError, IndexError):
             return self.error("Error parsing offset")
-        if words[1:2] != [EEPROM]:
+        if words[1:2] == [] or words[1] not in EEPROM:
             return self.error("EEPROM device not found")
         if words[0] == "size":
-            return [f"{SIZE} bytes\r\n"]
+            return [f"{self.f.get('size', SIZE)} bytes\r\n"]
         if words[0] == "read":
+            if "crossed" in self.f and not offset:
+                offset = SIZE - count
             said = [f"Reading {count} bytes from EEPROM, offset "
                     f"{offset}...\r\n"]
             for at in range(offset, offset + count, 16):
@@ -241,32 +259,61 @@ class Board:
                        self.error("Verify failed"))
 
     def i2c(self, words):
-        """i2c read BUS ADDR REGISTER COUNT, in the words of i2c_shell.c:
-        its numbers are hexadecimal"""
+        """i2c scan BUS, i2c speed BUS CODE and i2c read BUS ADDR REGISTER
+        COUNT, in the words of i2c_shell.c: the numbers of read are
+        hexadecimal"""
+        if words[1:2] == [] or words[1] not in BUS:
+            return self.error(f"I2C: Device driver {' '.join(words[1:2])} "
+                              "not found.")
+        if words[0] == "scan":      # every address is asked, 0x04 to 0x77
+            said, found = ["     0  1  2  3  4  5  6  7  8  9  a  b  c  d  "
+                           "e  f\r\n"], 0
+            for high in range(0, 0x80, 16):
+                cells = ["   " if not 4 <= addr <= 0x77 else f"{addr:02x} "
+                         if self.transfer(addr) else "-- "
+                         for addr in range(high, high + 16)]
+                found += sum(cell[0] not in " -" for cell in cells)
+                said.append(f"{high:02x}: {''.join(cells)}\r\n")
+            return said + [f"{found} devices found on {words[1]}\r\n"]
+        if words[0] == "speed":     # the MCU's controller takes no 1 MHz
+            return [] if words[2:] in (["1"], ["2"]) else self.error(
+                f"I2C: Failed to configure device: {words[1]}")
         try:
             addr, count = int(words[2], 16), int(words[4], 16)
-        except ValueError:
+        except (ValueError, IndexError):
             addr = count = 0
-        if words[1] != BUS or not self.transfer(addr):
+        if not self.transfer(addr):
             return self.error(f"Failed to read from device: {words[2]}")
         half = self.part(addr)
-        if half is None:        # the sensor: its identity at register 0x0f
-            return [row(0, b"\x01\x17"[:count])]
+        if half is None:        # the sensor: its identity, 25 degrees
+            return [row(0, {0x0f: b"\x01\x17", 0: b"\x0c\x80"}.get(
+                int(words[3], 16), b"\0\0")[:count])]
         at = half * 0x10000 + int(words[3], 16)
         return [row(0, self.cells[at:at + count])]
 
     def command(self, words):
         """What the shell prints for a line"""
         if words[:2] == ["vpd", "show"]:
-            return ["BMC UUID: 58893887-8974-2487-2389-389233423423\r\n",
+            # No board's, and not the firmware's fallback either: the status
+            # file of a run against this is then no board's ("SIMULATED")
+            return ["BMC UUID: 53494d55-4c41-5445-4400-000000000000\r\n",
                     "BMC version: simulated\r\n",
                     "BMC Zephyr version: simulated\r\n",
-                    "BMC board target: atlantis_slt_mcu/stm32f746xx\r\n"]
-        if words[0] == "eeprom" and "no-commands" not in self.f and \
-                words[1:2] and words[1] in ("size", "read", "write"):
+                    "BMC board target: atlantis_slt_mcu/stm32f746xx/test\r\n"]
+        if words[:2] == ["gpio", "devices"] and "no-commands" not in self.f:
+            return ["Device           Other names\r\n",
+                    "gpio@40020000    gpioa\r\n"]
+        if words[:2] == ["power", "state"]:
+            return ["Host power state: off\r\n"]
+        if words[:2] == ["power", "release"]:
+            return self.error("no rails are held by the shell")
+        if words[0] == "eeprom" and words[1:2] and words[1] in (
+                "size", "read", "write") and not {
+                    "no-commands", "no-eeprom"} & set(self.f):
             return self.eeprom(words[1:])
-        if words[0] == "i2c" and not {"no-commands", "no-i2c"} & set(
-                self.f) and words[1:2] == ["read"] and len(words) == 6:
+        if words[0] == "i2c" and "no-commands" not in self.f and (
+                words[1:2] == ["read"] and len(words) == 6 or
+                words[1:2] in (["scan"], ["speed"])):
             return self.i2c(words[1:])
         return self.error(f"{words[0]}: command not found")
 
@@ -280,9 +327,17 @@ class Board:
                     self.put(b"*** Booting MCUboot v2.3.0 ***\r\n" + PROMPT)
                 self.printed()
                 continue
-            for key in self.console.read(256) or b"":
-                if self.gone:
+            keys = self.console.read(256) or b""
+            # Zephyr's shell prints a log line when its ring holds no input.
+            # A line that comes in one piece with its Enter is in the ring
+            # whole on QEMU. A UART hands it over a byte at a time, and a
+            # log line can land inside it there: the fault uart
+            whole = b"\r" in keys or b"\n" in keys
+            for n, key in enumerate(keys):
+                if self.gone:   # named, for the self-test: nobody takes it
+                    print(f"key {key:#04x} to a lost console", flush=True)
                     continue
+                self.nl *= key in b"\r\n"
                 if "halts" in self.f:   # as LOG_PANIC() leaves the console
                     self.put(b"\r\n[00:00:07.120,000] " + RED.encode() +
                              b"<err> wallabmc: Halting system!\x1b[0m\r\n")
@@ -296,27 +351,43 @@ class Board:
                 elif key == 0x03:
                     self.line, self.count = b"", 0
                     self.put(b"\r\n" + self.prompt)
-                elif key == ord("\r"):
-                    self.run()
+                elif key in b"\r\n":
+                    # Either is Enter, and the other one behind it nothing
+                    if self.nl in (0, key):
+                        self.nl = key
+                        self.run(alone=n == 0)
+                    continue
+                elif self.lines == self.f.get("lost"):
+                    print("lost the console", flush=True)
+                    self.gone = True
                 else:
                     self.count += 1
-                    if self.line == b"eeprom write eeprom@56 0x1f" and \
-                            self.f.pop("drop", None):
+                    # The key behind the first digits of a write's offset,
+                    # in a line that has lost nothing so far
+                    offset = self.line.startswith(b"eeprom write ") and \
+                        self.line.endswith(b" 0x1f") and \
+                        self.count == len(self.line) + 1
+                    self.offsets += offset
+                    if offset and self.offsets == self.f.get("drop"):
+                        print("lost a character", flush=True)
                         self.log("wrn", "shell_uart: RX ring buffer full.")
                     elif self.count != self.f.get("deaf"):
                         self.line += bytes([key])
                         self.put(bytes([key]))
                     else:
                         print("lost a character", flush=True)
-                    if "chatty" in self.f and self.count == 5:
+                    if self.count == 5 and (
+                            "chatty" in self.f and not whole or
+                            "uart" in self.f and self.line == b"eepro"):
                         self.log("inf", "wallabmc: BMC boot complete")
                         self.printed(now=True)
 
-    def run(self):
-        """Enter: run the line that was typed"""
-        if "chatty" in self.f:
+    def run(self, alone=True):
+        """Enter: run the line that was typed. alone: the Enter came by
+        itself, behind a line that stood typed"""
+        if "chatty" in self.f and alone:
             self.log("inf", "wallabmc: a line of the log")
-            self.printed(now=True, gap=0.1)     # in two reads of the test
+            self.printed(now=True, gap=0.1)     # in two reads of the script
         line, self.line, self.count = self.line.decode(), b"", 0
         self.lines += 1
         print(f"ran {line}", flush=True)
@@ -332,6 +403,8 @@ class Board:
                      PROMPT)
             return self.log("inf", "wallabmc: BMC boot complete")
         said = "".join(self.command(line.split()) if line.split() else [])
+        if self.lines == self.f.get("late"):
+            time.sleep(11)      # longer than the script waits for an answer
         if not self.gone:
             self.put(b"\r\n" + said.encode() + self.prompt)
         if "chatty" in self.f:

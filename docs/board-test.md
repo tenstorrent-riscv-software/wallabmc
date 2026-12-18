@@ -64,8 +64,8 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
   image as under the production one. The host power sequencer logs
   each step at debug level, for the `power` check's order and timing.
 - The Atlantis SLT: the driver of the identity EEPROM and the `eeprom`
-  shell, with which [eeprom-slt.md](eeprom-slt.md) checks the part at
-  bring-up.
+  shell, for the `eeprom` checks: [eeprom-slt.md](eeprom-slt.md) is
+  their page.
 - The Nucleo boards: the `i2c` shell, for the Arduino header's `i2c1`.
 
 The shells drive pins behind the firmware's back. A pin reconfigured by
@@ -125,6 +125,7 @@ separated list of them:
 | `loop` | With two pins connected, drives one and reads the other, both ways. | A connection |
 | `external` | Reads an input, asks for it to be driven from the far end, a USB bridge's spare line, with pyftdi, and reads it again. | A computer on the bridge's USB |
 | `i2c` | Scans each bus and compares the addresses that answer with the devices the schematic puts there, then reads them: the TMP117's device ID and temperature, the EEPROM's first bytes, and on the PMIC bus, when the jumpers put the MCU on it, the MPM54304's vendor ID, MTP code and status, with no buck good with the host off, and the TPS62868s' fault flags. Then scans and reads again at 100 kHz, 400 kHz and 1 MHz, the speeds the STM32 takes: a device lost at or below the devicetree's speed fails, above it is reported, the devices not all being rated for it. The devicetree's speed is put back. Then takes the TMP117's high limit to 0 °C, which must assert its alert line within a conversion, and puts it back, which must clear it. | The jumpers, when asked |
+| `eeprom` | Asks the firmware's driver for the SLT's identity EEPROM, `eeprom0`, and its size, then reads its first and its last 256 bytes with `eeprom read`, twice each: the two ends are at the part's two bus addresses, and two reads of the same bytes must agree. Says what the part holds at its start, and does not judge it. Then asks whether its last 4 bytes may be written, and on a `y` writes a marker there, reads it back, makes them `ff` again and reads that back, each line of it typed with its Enter held until the shell shows the line as it was typed; anything else that those bytes hold is left alone, and `--batch` skips the write before a line of it is typed. [eeprom-slt.md](eeprom-slt.md) has what each result means, and the circuit. | The answer |
 | `jtag` | With a chain's output connected to TDO at their shifters' 1.8 V pins, one line at a time, has `jtag loop` drive a pattern as the bit-bang does and read it back, and reports the rate. Then, with TDI left on TDO and the chain's mux on `USB`, asks for TDI to be driven from the SoC-side bridge with pyftdi, as the table's comment shows, and whether TDO followed: the bridge's half of the mux. | A connection, moved four times, the bridge on J71 then driving through the last |
 | `uart` | With a host console's UART looped at its shifter's 1.8 V pins, TX connected to RX, has `console loop` send 4 KiB, as 16 patterns of 256 bytes, and read it back at each baud rate from 9600 or 115200 to 6 Mbaud: the devicetree's rate must work, the rest say where the path gives out, and a closing line says the highest rate it held. Then, with the same loop and the `UART` mux on `USB` and on `Header`, sends 4 KiB out of a tty on the machine running the script, the SoC-side bridge's channel or a serial cable on the header, and reads it back there at each rate up to 3 Mbaud: the halves of the mux a loopback through the BMC never crosses. Then, with the mux put on `BMC`, nothing must come back: the mux switches. Each tty is named with `--far-tty`; without it the operator opens the tty in a terminal, with local echo off, and says whether typed characters come back, on the route and then off it. Last, with the two consoles connected to each other, TX to the other's RX, sends from each and reads back on the other at each rate: a receiver against the other transmitter's clock, which a loopback never is, so a baud rate off on one UART shows. | A connection, with the bridge on J71 and a serial cable, then two connections |
 | `reset` | Has the operator press the MCU's reset button while it watches the uptime: the shell must go away, and come back, over the console or the network alike, with an uptime shorter than the wait. Runs after the rest, the shell being lost and found again, and only with auto power-on off in the BMC's configuration, since a BMC that boots with it on powers the host on. | The button |
@@ -211,8 +212,7 @@ detects are read here; the boot flash, which `scripts/bringup/test-nor.py`
 validates through the writer ([docs/nor-slt.md](nor-slt.md)); the
 straps and jumpers with no path to the MCU, the SLT's J42 boot mode
 among them; the Ethernet, which the BMC being reachable shows, but not
-its speed, errors or MAC; a write to the EEPROM; and anything past the
-MCU's pins.
+its speed, errors or MAC; and anything past the MCU's pins.
 
 ### Adding a board
 
