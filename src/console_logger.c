@@ -10,6 +10,8 @@ LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 
 #include <zephyr/zvfs/eventfd.h>
 #include <zephyr/drivers/uart.h>
+#include <zephyr/net/socket.h>
+#include <zephyr/sys/fdtable.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -272,9 +274,303 @@ static void tx_data_work_fn(struct k_work *work)
 	tx_eventfd_notify(c);
 }
 
+/*
+ * The console fd. The ISR raises the fd's k_poll signal, which is what
+ * poll() sleeps on for the fd, so a poller is readied from the interrupt
+ * with nothing in between; raising a signal nobody is pended on sets a
+ * bit. A raise is made once per poll, for the first byte or the room
+ * that came: the poller finds the rest when it runs. The ISR raises only
+ * what the poller asked for, so that every wake has an event to report:
+ * the socket service thread ends itself on a poll that returns nothing.
+ */
+static const struct fd_op_vtable console_fd_vtable;
+
+/* From the ISR: input data or output room has come for the fds polling for it */
+static void console_fd_wake(struct console *c, bool wake_in, bool wake_out)
+{
+	struct console_fd *cfd;
+	k_spinlock_key_t key;
+
+	if (!wake_in && !wake_out)
+		return;
+
+	key = k_spin_lock(&c->fd_lock);
+	SYS_SLIST_FOR_EACH_CONTAINER(&c->fds, cfd, node) {
+		if (wake_in && cfd->want_in) {
+			cfd->want_in = false;
+			k_poll_signal_raise(&cfd->sig, 0);
+		}
+		if (wake_out && cfd->want_out) {
+			cfd->want_out = false;
+			cfd->room = true;
+			k_poll_signal_raise(&cfd->sig, 0);
+		}
+	}
+	k_spin_unlock(&c->fd_lock, key);
+}
+
+/*
+ * The levels, under fd_lock alone: with one core a spinlock holds off
+ * the ISR, which moves the received count and consumes the ring, and
+ * the threads that fill it.
+ */
+static bool console_fd_output(struct console_fd *cfd, struct console *c)
+{
+	return cfd->pos < c->received;
+}
+
+static bool console_fd_room(struct console *c)
+{
+	return ring_buf_space_get(&c->tx_ring_buf) > 0;
+}
+
+/*
+ * poll() takes the fd's k_poll event, and -EALREADY when there is
+ * something already, so that it does not wait. The reset of the
+ * signal, the asks and the checks are under fd_lock together: a raise
+ * before them was for the last poll's asks and is wiped, and one after
+ * is for this poll's, kept for k_poll() to see. Room the checks find
+ * is latched as room the ISR raised for is: another writer can take
+ * it before POLL_UPDATE, which must still have an event to report. An
+ * fd polled for neither direction takes no k_poll event: ZVFS_POLL_MAX
+ * counts those, and a socket polled for both directions takes two.
+ */
+static int console_fd_poll_prepare(struct console_fd *cfd, struct zsock_pollfd *pfd,
+				   struct k_poll_event **pev, struct k_poll_event *pev_end)
+{
+	struct console *c = cfd->c;
+	k_spinlock_key_t key;
+	bool polled = (pfd->events & (ZSOCK_POLLIN | ZSOCK_POLLOUT)) != 0;
+	bool ready;
+
+	if (polled && *pev == pev_end)
+		return -ENOMEM;
+
+	key = k_spin_lock(&c->fd_lock);
+	k_poll_signal_reset(&cfd->sig);
+	cfd->want_in = (pfd->events & ZSOCK_POLLIN) != 0;
+	cfd->want_out = (pfd->events & ZSOCK_POLLOUT) != 0;
+	if (!cfd->want_out)
+		cfd->room = false; /* room for a POLLOUT no longer asked for */
+	ready = cfd->room;
+
+	if (!ready && (pfd->events & ZSOCK_POLLIN))
+		ready = console_fd_output(cfd, c);
+	if (!ready && (pfd->events & ZSOCK_POLLOUT)) {
+		cfd->room = console_fd_room(c);
+		ready = cfd->room;
+	}
+	k_spin_unlock(&c->fd_lock, key);
+
+	if (!polled)
+		return 0; /* nothing to wait on, and no k_poll event taken */
+
+	(*pev)->obj = &cfd->sig;
+	(*pev)->type = K_POLL_TYPE_SIGNAL;
+	(*pev)->mode = K_POLL_MODE_NOTIFY_ONLY;
+	(*pev)->state = K_POLL_STATE_NOT_READY;
+	(*pev)++;
+
+	return ready ? -EALREADY : 0;
+}
+
+/*
+ * What there is, into revents. Room that the TX ISR raised for, or
+ * that POLL_PREPARE found, is reported even if a writer has since taken
+ * it, so that the poll has its event: the writer's next write says
+ * -EAGAIN and it polls again.
+ */
+static int console_fd_poll_update(struct console_fd *cfd, struct zsock_pollfd *pfd,
+				  struct k_poll_event **pev)
+{
+	struct console *c = cfd->c;
+	k_spinlock_key_t key;
+	bool room = false;
+
+	if (!(pfd->events & (ZSOCK_POLLIN | ZSOCK_POLLOUT)))
+		return 0; /* no k_poll event was taken for it */
+
+	(*pev)++;
+
+	key = k_spin_lock(&c->fd_lock);
+	if (pfd->events & ZSOCK_POLLOUT) {
+		room = cfd->room;
+		cfd->room = false;
+	}
+
+	if ((pfd->events & ZSOCK_POLLIN) && console_fd_output(cfd, c))
+		pfd->revents |= ZSOCK_POLLIN;
+	if ((pfd->events & ZSOCK_POLLOUT) && (room || console_fd_room(c)))
+		pfd->revents |= ZSOCK_POLLOUT;
+	k_spin_unlock(&c->fd_lock, key);
+
+	return 0;
+}
+
+/* read(): output from the fd's position, which moves on by what was read; EAGAIN when there is none */
+static ssize_t console_fd_read_op(void *obj, void *buf, size_t sz)
+{
+	struct console_fd *cfd = obj;
+	ssize_t ret;
+
+	ret = console_read_async(cfd->c, buf, sz, &cfd->pos);
+	if (ret < 0) {
+		errno = -ret;
+		return -1;
+	}
+	console_read_consume(cfd->c, ret, &cfd->pos);
+
+	return ret;
+}
+
+/* write(): input into the transmit buffer, as much as it has room for; EAGAIN when it has none */
+static ssize_t console_fd_write_op(void *obj, const void *buf, size_t sz)
+{
+	struct console_fd *cfd = obj;
+	ssize_t ret;
+
+	ret = console_write_async(cfd->c, buf, sz);
+	if (ret < 0) {
+		errno = -ret;
+		return -1;
+	}
+
+	return ret;
+}
+
+/*
+ * lseek(): the fd's position in the log, given and returned as an offset
+ * into what the log holds, from its oldest byte at 0 (SEEK_SET), from
+ * the position now (SEEK_CUR), or from its newest (SEEK_END). A seek
+ * before the oldest byte is to it, as a read that has fallen behind
+ * starts there: the bytes are gone either way; a seek past the newest
+ * is to the newest. The offsets are what fit off_t, which the count of
+ * all the console ever received may not.
+ */
+static off_t console_fd_seek(struct console_fd *cfd, off_t offset, int whence)
+{
+	struct console *c = cfd->c;
+	k_spinlock_key_t key;
+	uint64_t start, from;
+	int64_t to;
+
+	if (!c->ready) {
+		errno = ENODEV;
+		return -1;
+	}
+
+	key = k_spin_lock(&c->rx_lock);
+	start = c->received < c->size ? 0 : c->received - c->size;
+	switch (whence) {
+	case SEEK_SET:
+		from = start;
+		break;
+	case SEEK_CUR:
+		from = MAX(cfd->pos, start);
+		break;
+	case SEEK_END:
+		from = c->received;
+		break;
+	default:
+		k_spin_unlock(&c->rx_lock, key);
+		errno = EINVAL;
+		return -1;
+	}
+	to = (int64_t)from + offset;
+	if (to < (int64_t)start)
+		to = start;
+	else if (to > (int64_t)c->received)
+		to = c->received;
+	cfd->pos = to;
+	k_spin_unlock(&c->rx_lock, key);
+
+	return to - start;
+}
+
+static int console_fd_close_op(void *obj)
+{
+	struct console_fd *cfd = obj;
+	struct console *c = cfd->c;
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&c->fd_lock);
+	sys_slist_find_and_remove(&c->fds, &cfd->node);
+	k_spin_unlock(&c->fd_lock, key);
+
+	return 0;
+}
+
+static int console_fd_ioctl_op(void *obj, unsigned int request, va_list args)
+{
+	struct console_fd *cfd = obj;
+
+	switch (request) {
+	case ZVFS_F_GETFL:
+		return ZVFS_O_NONBLOCK;	/* nothing on it blocks */
+	case ZVFS_F_SETFL:
+		return 0;
+	case ZFD_IOCTL_LSEEK: {
+		off_t offset = va_arg(args, off_t);
+		int whence = va_arg(args, int);
+
+		return console_fd_seek(cfd, offset, whence);
+	}
+	case ZFD_IOCTL_POLL_PREPARE: {
+		struct zsock_pollfd *pfd = va_arg(args, struct zsock_pollfd *);
+		struct k_poll_event **pev = va_arg(args, struct k_poll_event **);
+		struct k_poll_event *pev_end = va_arg(args, struct k_poll_event *);
+
+		return console_fd_poll_prepare(cfd, pfd, pev, pev_end);
+	}
+	case ZFD_IOCTL_POLL_UPDATE: {
+		struct zsock_pollfd *pfd = va_arg(args, struct zsock_pollfd *);
+		struct k_poll_event **pev = va_arg(args, struct k_poll_event **);
+
+		return console_fd_poll_update(cfd, pfd, pev);
+	}
+	default:
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+}
+
+static const struct fd_op_vtable console_fd_vtable = {
+	.read = console_fd_read_op,
+	.write = console_fd_write_op,
+	.close = console_fd_close_op,
+	.ioctl = console_fd_ioctl_op,
+};
+
+int console_fd_open(struct console_fd *cfd, struct console *c)
+{
+	k_spinlock_key_t key;
+	int fd;
+
+	fd = zvfs_reserve_fd();
+	if (fd < 0)
+		return -errno;
+
+	memset(cfd, 0, sizeof(*cfd));
+	cfd->c = c;
+	k_poll_signal_init(&cfd->sig);
+
+	key = k_spin_lock(&c->rx_lock);
+	cfd->pos = c->received;
+	k_spin_unlock(&c->rx_lock, key);
+	key = k_spin_lock(&c->fd_lock);
+	sys_slist_append(&c->fds, &cfd->node);
+	k_spin_unlock(&c->fd_lock, key);
+
+	zvfs_finalize_fd(fd, cfd, &console_fd_vtable);
+
+	return fd;
+}
+
 static void uart_isr_cb(const struct device *dev, void *user_data)
 {
 	struct console *c = user_data;
+	bool wake_in = false;
+	bool wake_out = false;
 
 	for(;;) {
 		uart_irq_update(dev);
@@ -291,8 +587,10 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 				size_t off = c->received % c->size;
 				size_t size = c->size - off;
 				int nr = uart_fifo_read(dev, c->rx_buf + off, size);
-				if (nr > 0)
+				if (nr > 0) {
+					wake_in = true;
 					c->received += (size_t)nr;
+				}
 				k_spin_unlock(&c->rx_lock, key);
 				if (nr < 0 || (size_t)nr < size) /* short/zero reads and -ve errors */
 					break;
@@ -317,7 +615,10 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 					uart_irq_tx_disable(dev);
 					nr = len;
 				}
-				ring_buf_consume(&c->tx_ring_buf, nr);
+				if (nr > 0) {
+					wake_out = true;
+					ring_buf_consume(&c->tx_ring_buf, nr);
+				}
 			}
 			if (TX_DELAY_TIME_MS)
 				k_work_schedule(&c->tx_work, K_MSEC(TX_DELAY_TIME_MS));
@@ -325,6 +626,8 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 				k_work_schedule(&c->tx_work, K_NO_WAIT);
 		}
 	}
+
+	console_fd_wake(c, wake_in, wake_out);
 }
 
 /*
@@ -456,6 +759,7 @@ int console_logger_init(void)
 		int ret;
 
 		c->size = CONFIG_APP_CONSOLE_LOG_SIZE;
+		sys_slist_init(&c->fds);
 		k_work_init_delayable(&c->rx_work, rx_data_work_fn);
 		k_work_init_delayable(&c->tx_work, tx_data_work_fn);
 #ifdef CONFIG_CONSOLE_BRIDGE
