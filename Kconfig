@@ -550,20 +550,22 @@ config ZVFS_EVENTFD_MAX
 	# Four for the HTTP server, the socket service thread and the shell,
 	# two per host console for its TCP bridge and two for its websocket,
 	# one to wake each for console output and one for room for its input,
-	# and one per JTAG chain for its websocket.
-	default $(add, 4, $(mul, 4, $(N_CONSOLES)), $(N_JTAGS)) if APP_WEB_TERMINAL_HOST_SERIAL && CONSOLE_BRIDGE
-	default $(add, 4, $(mul, 2, $(N_CONSOLES)), $(N_JTAGS))
+	# one per host console for the websocket's own wakes, and one per JTAG
+	# chain for its websocket.
+	default $(add, 4, $(mul, 5, $(N_CONSOLES)), $(N_JTAGS)) if APP_WEB_TERMINAL_HOST_SERIAL && CONSOLE_BRIDGE
+	default $(add, 4, $(mul, 3, $(N_CONSOLES)), $(N_JTAGS))
 
 # The largest single poll() across the server threads, counting only the
 # active (non-negative) entries. Too few and the poll fails once enough is
 # connected, and the server closes every connection and starts again.
 #  - The HTTP server polls its stop eventfd, the listening socket of each
 #    service (src/http.c has two with APP_HTTPS) and every client.
-#  - The socket service thread polls, in one call, three entries for each
-#    host console (its websocket, the eventfd for console output and the
-#    eventfd for room for its input), two for each JTAG chain (its websocket
-#    and the eventfd that wakes it again), two for the shell's, one for the
-#    DNS resolver and its own eventfd.
+#  - The socket service thread polls, in one call, three for each host
+#    console: its websocket and the console fd, which take two between
+#    them (a socket takes one per direction, and each direction is waited
+#    on in one of the two), and the eventfd that wakes it again; two for
+#    each JTAG chain (its websocket and the eventfd that wakes it again),
+#    two for the shell's, one for the DNS resolver and its own eventfd.
 #  - The console TCP daemon polls a listener, a client and two eventfds per
 #    console, for console output and for room for the client's input; the
 #    JTAG TCP daemon polls a listener and a client per chain.
