@@ -854,13 +854,24 @@ class Test:
         want[15] ^= 0xff
         check("dump shows what the card read as, also when that is wrong",
               is_dump(lines, dev, 0x1f0, bytes(want)), lines)
+        # A write reads its sector twice before it changes it
         uart.cmd("testsd read-fail 2")
+        self.fails_with("write whose second read fails changes nothing", uart,
+                        "hexdump write sd 0x10 2 fffe", "read failed")
+        for nth in (1, 2):
+            uart.cmd("testsd read-flip %d" % nth)
+            self.fails_with("write whose two reads of the sector differ changes nothing "
+                            "(read %d is wrong)" % nth, uart,
+                            "hexdump write sd 0x10 2 fffe", "unstable read")
+            check("and the BMC's log names the sector",
+                  self.logged("ramdisk: two reads of sector 0 differ"))
+        uart.cmd("testsd read-fail 3")
         self.fails_with("write whose read-back fails says that the sector is written, and it is",
                         uart, "hexdump write sd 0x10 2 fffe", "sector written, read back failed",
                         wrote=[(dev, 0x10, b"\xff\xfe")])
         # An abort while the sector is written does not skip that read-back
         uart.cmd("testsd write-slow 3000")
-        uart.cmd("testsd read-fail 2")
+        uart.cmd("testsd read-fail 3")
         c = "hexdump write sd 0x20 2 a5a6"
         uart.start(c)
         time.sleep(1)
@@ -872,13 +883,13 @@ class Test:
               running and failure(lines, c) == "sector written, read back failed" and
               not self.same(),
               "%r %s" % (lines, self.same()))
-        uart.cmd("testsd read-flip 2")
+        uart.cmd("testsd read-flip 3")
         self.fails_with("write whose last byte reads back wrong is a verify mismatch", uart,
                         "hexdump write sd 0x1fe 2 fdfc", "verify mismatch",
                         wrote=[(dev, 0x1fe, b"\xfd\xfc")])
         check("and the BMC's log names the sector",
               self.logged("ramdisk: sector 0 read back differently"))
-        uart.cmd("testsd read-flip 2")
+        uart.cmd("testsd read-flip 3")
         self.fails_with("a wrong byte that was not typed is a verify mismatch too", uart,
                         "hexdump write sd 0x3f0 2 0102", "verify mismatch",
                         wrote=[(dev, 0x3f0, b"\x01\x02")])
