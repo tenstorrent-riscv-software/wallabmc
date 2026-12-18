@@ -7,7 +7,15 @@ manifest:
     - name: zephyr
       remote: zephyr
       revision: v4.5.0
-      import: true
+      # Only import the modules WallaBMC needs, rather than all ~70
+      import:
+        name-allowlist:
+          - cmsis_6
+          - hal_espressif
+          - hal_stm32
+          - mbedtls
+          - mcuboot
+          - tf-psa-crypto
 
   self:
     path: wallabmc
