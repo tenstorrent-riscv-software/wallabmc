@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  A disk for tests on QEMU. It stands in front of another disk, which
+  holds its data, and its "testsd" shell command makes the next read
+  or write slow or makes a read or a write fail. With gap-sectors it
+  is a card far larger than the disk behind it.
+  sim/test-devices/test_disk.c has the rest.
+
+compatible: "wallabmc,test-disk"
+
+include: base.yaml
+
+properties:
+  disk-name:
+    type: string
+    required: true
+    description: Name that this disk registers with.
+
+  backing:
+    type: string
+    required: true
+    description: Name of the disk that holds the data.
+
+  gap-sectors:
+    type: int
+    default: 0
+    description: |
+      Sectors that this disk has between the two halves of the disk
+      behind it. They read as zeros, and a write to them fails.

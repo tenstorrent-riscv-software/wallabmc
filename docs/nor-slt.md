@@ -11,7 +11,7 @@ test fails, it says what the failure means for the board and what to
 check next.
 
 - **It overwrites the whole boot flash, and leaves it blank.** Nothing
-  can read the flash first, so what it held is lost.
+  saves the flash first, so what it held is lost.
 - **Ask before the first step.** A job with the flash powers no part
   of the host. But this repository does not say what supplies the mux
   while the host is off.
@@ -138,8 +138,8 @@ its images before step 3.
 This repository does not say which setting of the boot-mode switches,
 sections 1 to 3 of J42, boots from the flash. It has neither the SoC's
 boot images nor the bytes of the flash at which they start. Step 5
-needs all of them. Step 3 erases what the flash holds, and nothing can
-read it back first: without the images, the board has nothing to boot
+needs all of them. Step 3 erases what the flash holds, and nothing
+saves it first: without the images, the board has nothing to boot
 from after step 3.
 
 ### The BMC's console and shell

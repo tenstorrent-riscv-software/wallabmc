@@ -19,8 +19,9 @@ west build -p always -b qemu_cortex_m3
 The overlay gives the machine a RAM disk of four sectors as its SD card
 slot. It also gives the slot a host rail and the host a reset line.
 Neither line drives anything. With them CI runs the writer's jobs that
-need no card image, a probe and a hold, which is a command of the
-board validation build, `CONFIG_APP_BOARD_TEST`, set in this build's
+need no card image, a probe, a dump, a write of two bytes and a hold,
+which is a command of the board validation build,
+`CONFIG_APP_BOARD_TEST`, set in this build's
 `boards/qemu_cortex_m3.conf`. In each job the rail is held up with the
 host in reset, and host power on is refused.
 [The SD card writer](../docs/sd-card.md) describes the writer, and its
@@ -35,7 +36,7 @@ own, which fits the Redfish server into the machine's 64 KB of RAM:
 ```
 west build -p always -b qemu_cortex_m3 -- -DCONFIG_REDFISH=y \
     -DCONFIG_APP_HTTPS=n -DCONFIG_APP_NOR=n -DCONFIG_PSA_CRYPTO=y \
-    -DCONFIG_HTTP_SERVER_MAX_CLIENTS=4 \
+    -DCONFIG_HTTP_SERVER_MAX_CLIENTS=4 -DCONFIG_APP_HEXDUMP=n \
     '-DCONFIG_DEFAULT_ADMIN_PASSWORD="testpw"' -DCONFIG_NET_MAX_CONTEXTS=10 \
     -DCONFIG_NET_BUF_RX_COUNT=20 -DCONFIG_NET_BUF_TX_COUNT=20 \
     -DCONFIG_SHELL_BACKEND_TELNET=n -DCONFIG_SHELL_TELNET_SUPPORT_COMMAND=n \
@@ -54,6 +55,9 @@ writer out prints a Kconfig warning for the option that
 `boards/qemu_cortex_m3.conf` sets for that writer:
 `CONFIG_APP_NOR_SECTOR_SIZE` here, and `CONFIG_APP_SD_CHUNK_SIZE` in
 a build without the SD card writer. The warning does no harm.
+`CONFIG_APP_HEXDUMP=n` leaves the `hexdump` command out. The test does
+not type it, and its shell buffers would take most of the RAM that
+this build has left.
 
 The last two options build the web server's warnings in: the test looks
 for one of them. The run needs `qemu-system-arm` and port 8080 of this
@@ -71,12 +75,13 @@ CI does not make that build or run that test.
 The overlay also gives the machine a simulated flash of four sectors
 of 512 bytes as the host's boot flash, and puts the flash behind a
 board mux of three lines, `BootFlash`. The lines drive nothing. With
-them CI runs the writer's jobs that need no image, a probe and a hold.
-In each job the writer holds the mux on the BMC, as the `mux` command
-then shows, and host power on is refused. CI also checks that a job of
-one writer keeps the other writer's jobs out. The hold is a command of
-the board validation build ([docs/board-test.md](../docs/board-test.md)),
-which this build is configured as.
+them CI runs the writer's jobs that need no image, a probe, a hold, a
+write of four bytes and a dump. In each job the writer holds the mux on
+the BMC, as the `mux` command then shows, and host power on is refused.
+CI also checks that a job of one writer keeps the other writer's jobs
+out. The hold is a command of the board validation build
+([docs/board-test.md](../docs/board-test.md)), which this build is
+configured as.
 [The boot flash writer](../docs/nor.md) describes the writer, and its
 section [Testing the flash writer](../docs/nor.md#testing-the-flash-writer)
 lists the tests.
@@ -86,7 +91,8 @@ server. [scripts/run_qemu_nor.py](../scripts/run_qemu_nor.py) writes
 the simulated flash through the writer's HTTP endpoints, and reads the
 flash's bytes out of the machine's memory to check them. It needs a
 build of its own: that of `scripts/run_qemu_sd.py`, above, with the SD
-card writer left out in place of the boot flash writer:
+card writer left out in place of the boot flash writer, and with the
+`hexdump` command, which this test types:
 
 ```
 west build -p always -b qemu_cortex_m3 -- -DCONFIG_REDFISH=y \
@@ -107,5 +113,50 @@ end.
 
 That build has no TLS, because the machine has no room for it. So this
 test does not send an image over HTTPS.
+
+CI does not make that build or run that test.
+
+### hexdump command
+
+CI types a dump and a write of the RAM disk and of the simulated flash
+with the [hexdump command](../docs/sd-card.md#the-hexdump-command).
+[scripts/run_qemu_hexdump.py](../scripts/run_qemu_hexdump.py) tests far
+more of the command. The RAM disk and the simulated flash always answer,
+and at once. So that test needs a build with
+[sim/test-devices](../sim/test-devices), a Zephyr module that puts a
+test disk between the SD slot and the RAM disk and a test flash between
+the boot flash writer and the simulated flash:
+
+```
+T=$PWD/sim/test-devices
+west build -p always -b qemu_cortex_m3 -- -DEXTRA_ZEPHYR_MODULES=$T \
+    -DEXTRA_DTC_OVERLAY_FILE=$T/hexdump.overlay \
+    -DEXTRA_CONF_FILE=$T/hexdump.conf
+scripts/run_qemu_hexdump.py build/zephyr/zephyr.elf
+```
+
+- The test disk is a card of 8 GiB whose first two sectors and last two
+  are the RAM disk's four. The sectors between them read as zeros and
+  fail a write. So the test reaches offsets beyond 4 GiB.
+- Its shell command `testsd` makes the next read or the next write of
+  the card slow, or makes a read or a write fail, or a read return a
+  wrong byte: `testsd` alone lists what it takes.
+- The test flash hands every call on to the simulated flash, and its
+  shell command `testnor` makes the next read or the next write slow,
+  or makes a read or a write fail.
+- The configuration stops the BMC on a stack that overflows and builds
+  `kernel thread stacks` in, which the test prints at its end.
+
+The run needs `qemu-system-arm` and takes about four minutes. It takes
+a free port of this computer by itself. The test does not take the
+BMC's word for what a device holds: it has QEMU save the RAM disk and
+the simulated flash from the machine's memory and compares them with
+every dump and after every write. `--stress SECONDS` then has both
+shells, the UART's and telnet's, type random dumps and writes at once.
+There each shell writes to bytes of its own and checks what its dumps
+show of them, and the two devices are compared once at the end.
+
+The module changes no file of the firmware: it adds the two devices
+and their commands, and its configuration adds the stack checks.
 
 CI does not make that build or run that test.

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Devices for tests on QEMU, see boards/qemu_cortex_m3.md
+
+config APP_TEST_DISK
+	bool "Test disk in front of another, with faults on command"
+	default y
+	depends on DT_HAS_WALLABMC_TEST_DISK_ENABLED
+	depends on DISK_ACCESS && SHELL
+
+config APP_TEST_FLASH
+	bool "Test flash in front of another, with faults on command"
+	default y
+	depends on DT_HAS_WALLABMC_TEST_FLASH_ENABLED
+	depends on FLASH_PAGE_LAYOUT && SHELL
