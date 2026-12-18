@@ -97,6 +97,7 @@ in `"error"`. `sd status` shows the same.
 | `upload stalled` | No data for 60 s: the next piece of an image in pieces did not come |
 | `aborted` | `sd abort` |
 | `beyond the end of the card` | A `hexdump` command asked for bytes that the card does not have |
+| `unstable read` | `hexdump write` read a sector twice before changing it, and the two reads differed. That sector was not written |
 | `sector written, read back failed` | `hexdump write` wrote a sector and could not read it back to check it |
 | `given up` | `hexdump write` had stopped waiting for the card, and its job then wrote nothing more |
 
@@ -180,11 +181,13 @@ byte for the count, and writes the line if the two happen to agree.
   the last sector of the write was not written: of bytes in two
   sectors, the first may be.
 - **Only the bytes given change, but whole sectors are written.** For
-  each sector that has some of the bytes, the BMC reads the sector,
-  changes it, writes it, reads it back and compares all of it. `verify
-  mismatch` means that the sector read back differently, and the BMC's
-  log then names the sector. What a loss of power during the write
-  leaves in that sector depends on the card.
+  each sector that has some of the bytes, the BMC reads the sector
+  twice, changes it, writes it, reads it back and compares all of it.
+  The rest of the sector goes back as it was read, so `unstable read`
+  means that the two reads differed and that the sector was not
+  written. `verify mismatch` means that the sector read back
+  differently. For both the BMC's log names the sector. What a loss
+  of power during the write leaves in that sector depends on the card.
 - **Bytes in two sectors are written one sector after the other.** If
   the first sector fails, the second is left as it was. If the second
   fails, the first is written. `sector written, read back failed`

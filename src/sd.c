@@ -701,9 +701,11 @@ static int sd_probe(struct sd_slot *slot, const char **error)
 /*
  * Put the next n bytes of sd_poke() into the sector that buf holds,
  * from skip on, write the sector and read it back. The rest of the
- * sector goes back as it was read, and all of it is compared: what the
- * caller did not bring went through the BMC too. got is how many bytes
- * the sectors before had. sector0 is free: only an image uses it.
+ * sector goes back as it was read: the sector is read a second time
+ * first, and is not written unless the two reads agree. Once written,
+ * all of it is compared: what the caller did not bring went through
+ * the BMC too. got is how many bytes the sectors before had. sector0
+ * is free: only an image uses it.
  *
  * An abort is acted on before the sector is written, not between its
  * write and its check.
@@ -713,6 +715,16 @@ static int sd_poke_sector(struct sd_slot *slot, uint32_t sector, size_t skip,
 {
 	bool waits;
 	int ret;
+
+	ret = sd_job_read(slot, slot->sector0, sector, 1, error);
+	if (ret < 0) {
+		return ret;
+	}
+	if (memcmp(slot->sector0, slot->buf, SD_SECTOR) != 0) {
+		LOG_ERR("%s: two reads of sector %u differ", slot->name, sector);
+		*error = "unstable read";
+		return -EIO;
+	}
 
 	k_mutex_lock(&slot->lock, K_FOREVER);
 	waits = slot->peek != NULL;

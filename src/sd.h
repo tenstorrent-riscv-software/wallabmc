@@ -101,8 +101,8 @@ int sd_peek(uint64_t offset, uint8_t *data, size_t len, const char **error);
 /*
  * Write the len bytes of data to the card, from byte offset on: what
  * "hexdump write" does. A job of the slot's thread reads each sector
- * that has some of them, changes it, writes it and reads it back, and
- * the caller sleeps until that job is over, as for sd_peek(). Only
+ * that has some of them twice, changes it, writes it and reads it back,
+ * and the caller sleeps until that job is over, as for sd_peek(). Only
  * these bytes change. They may lie in several sectors, which are
  * written one after the other: a job that fails has written none, some
  * or all of them.
