@@ -8,3 +8,7 @@ board:
   variants:
     - name: atlantis
       qualifier: stm32f767xx
+    # The board validation build, docs/board-test.md: a variant of the
+    # atlantis variant, which an extension names by the qualifier path
+    - name: test
+      qualifier: stm32f767xx/atlantis

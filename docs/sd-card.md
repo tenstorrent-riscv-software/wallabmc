@@ -22,11 +22,11 @@ image. The host must be off. Everything on the card is overwritten.
 
 | Part of the command | Meaning |
 | --- | --- |
-| `-k`, or `--insecure` | Accept the BMC's self-signed certificate |
+| `-k`, or `--insecure` | Reach the BMC insecurely: over http, which sends the password in the clear, or over https with its self-signed certificate accepted |
 | `--cafile ca.pem` | Check the BMC's certificate against the CA certificate in `ca.pem` instead |
 | `-p PASSWORD` | The BMC's admin password. Without it the tool takes `$WALLABMC_PASSWORD`, and asks for the password if that is not set |
 | `--password-file FILE` | Read the password from `FILE` instead |
-| `BMC` | The BMC's address. A BMC that serves no HTTPS is given as `http://address` |
+| `BMC` | The BMC's address. A BMC that serves no HTTPS is taken as http, which needs `-k` as the password then crosses the network in the clear |
 | `os.img` | The raw image |
 | `--pieces BYTES` | Send the image in requests of at most `BYTES` each, as a browser has to. One request is faster |
 
@@ -40,7 +40,7 @@ The BMC shell has the commands that need no image:
 | --- | --- |
 | `sd status` | Shows progress and the last result |
 | `sd probe` | Checks that a card answers, without writing to it |
-| `sd hold [seconds]` | Powers the slot and leaves the card alone, so that the board can be measured. It holds the slot for 60 s, or for the number of seconds given (600 at most) |
+| `sd hold [seconds]` | In the board validation build only ([board-test.md](board-test.md)): powers the slot and leaves the card alone, so that the board can be measured. It holds the slot for 60 s, or for the number of seconds given (600 at most) |
 | `sd abort` | Stops a job |
 
 ## What the BMC does during a write
@@ -241,7 +241,7 @@ enabled.
 
 | Test | What it needs | What it covers | Does CI run it |
 | --- | --- | --- | --- |
-| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build | The jobs that need no card image, on a RAM disk: a probe, a hold, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
+| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no card image, on a RAM disk: a probe, a hold, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
 | [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` build with the Redfish server and without the boot flash writer | The HTTP endpoints over plain HTTP: card images that are sent whole, in pieces, cut, aborted or turned down, HTTP/2, the shell's `sd` commands during an upload, and `sd-write.py` | no |
 | [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card, over HTTPS: the tests of the set `firmware`, which `test-sd.py --list` names | no |
 | [run_sd_selftest.py](../scripts/bringup/run_sd_selftest.py) | No board. pyserial, as the test itself | `test-sd.py` itself, against the simulated board [sd_sim.py](../scripts/bringup/sd_sim.py). It does not run `src/sd.c` | no |
@@ -259,7 +259,7 @@ test: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#sd-card-writer)
 has both lines. That build has no TLS, so neither QEMU test sends a
 card image over HTTPS.
 
-With a board, run `scripts/bringup/test-sd.py --tty TTY BMC firmware`.
+With a board, run `scripts/bringup/test-sd.py -k --tty TTY BMC firmware`.
 `BMC` is the BMC's address and `TTY` its serial console, where the
 test types the shell's `sd` commands. [sd-slt.md](sd-slt.md) says what
 the run needs and how to read its result, and

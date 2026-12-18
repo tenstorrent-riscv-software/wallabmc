@@ -34,9 +34,9 @@ words.
 | Step | Command | What it does | Writes to the card |
 | --- | --- | --- | --- |
 | [Before you start](#before-you-start) | | Questions to ask, the BMC's console, and what you need | |
-| [1](#step-1-power-the-slot-and-measure) | `scripts/bringup/test-sd.py --tty TTY BMC hold` | Powers the slot and turns the mux to the BMC for a minute, so that you can measure the board. Needs no card | no |
-| [2](#step-2-check-that-a-card-answers) | `scripts/bringup/test-sd.py --tty TTY BMC probe` | Checks that a card answers: once in the first look, then three more times | no |
-| [3](#step-3-run-the-validation) | `scripts/bringup/test-sd.py --tty TTY BMC` | The validation: about three minutes by its own estimate. It asks before it writes | **yes** |
+| [1](#step-1-power-the-slot-and-measure) | `scripts/bringup/test-sd.py -k --tty TTY BMC hold` | Powers the slot and turns the mux to the BMC for a minute, so that you can measure the board. Needs no card, and the BMC built as the board's `test` variant | no |
+| [2](#step-2-check-that-a-card-answers) | `scripts/bringup/test-sd.py -k --tty TTY BMC probe` | Checks that a card answers: once in the first look, then three more times | no |
+| [3](#step-3-run-the-validation) | `scripts/bringup/test-sd.py -k --tty TTY BMC` | The validation: about three minutes by its own estimate, in full on the `test` variant alone. It asks before it writes | **yes** |
 | [4](#step-4-read-the-card-in-another-reader) | `sudo scripts/bringup/test-sd.py --check-card /dev/sdX` | With the card in a card reader on your computer: checks that the card holds the data that the BMC was sent | no |
 | [5](#step-5-have-the-soc-read-a-card) | `scripts/sd-write.py --insecure BMC os.img`, then power the host on | Writes a real image. The SoC must then read it | **yes** |
 
@@ -50,8 +50,9 @@ In the commands on this page:
 | `logs/BOARD` | A directory of your choice for the logs, one for each board, such as `logs/slt-1`. The test makes it |
 
 Run the commands from the top of a checkout of this repository. The
-test does not check the BMC's certificate, and it looks a name up
-once, at the start.
+test checks the BMC's certificate as the writer does, so a bench BMC's
+self-signed one needs `-k`, or `--cafile` with the CA that signed it;
+and it looks a name up once, at the start.
 
 Every run against a BMC ends with one line that starts `=== PASS`,
 `=== FAIL`, `=== INCOMPLETE`, `=== NOT READY` or, after Ctrl-C,
@@ -206,7 +207,14 @@ prints.
 
 The BMC powers the slot and turns the mux to itself for as long as
 you ask. It leaves the card alone: this step needs no card and writes
-nothing.
+nothing. The hold is a command of the board validation build,
+`sd hold`, so for this step the BMC runs the board's `test` variant,
+`atlantis_slt_mcu/stm32f746xx/test`
+([board-test.md](board-test.md)). Step 3's `interlock` test is a hold
+too, so that step passes in full on the test build alone: on the
+production build the run skips it and ends as `INCOMPLETE`. The other
+steps run on either build. The test build serves plain HTTP, so
+the runs on it take `--insecure`.
 
 Have the answer to question 1 first. Before you start the run, take
 the readings of the column `Before and after` in the table below, and
@@ -214,14 +222,14 @@ close the terminal program: the run needs the port to itself. On a
 first board, keep its logs:
 
 ```
-$ scripts/bringup/test-sd.py --tty TTY --log-dir logs/BOARD BMC hold:300
+$ scripts/bringup/test-sd.py -k --tty TTY --log-dir logs/BOARD BMC hold:300
 ```
 
 `hold:300` holds the slot for five minutes, which is enough for the
 measurements. If the answer to question 1 gave a shorter limit, put a
 number of seconds under it in place of `300`. `hold` alone holds it
 for a minute. The option `--log-dir` can be left out: the shortest
-form of the command is `scripts/bringup/test-sd.py --tty TTY BMC hold`.
+form of the command is `scripts/bringup/test-sd.py -k --tty TTY BMC hold`.
 The run asks for the BMC's admin password.
 
 While the slot is held, the run shows one line and draws it again as
@@ -239,7 +247,7 @@ do not type those for a board. That line is not in it: it is drawn
 over when the hold ends.
 
 ```
-$ scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480 hold
+$ scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480 hold
 === 2026-12-04 18:09:18 test-sd http://127.0.0.1:8480, the SD card path of an Atlantis SLT board:
         hold
     Log: /tmp/test-sd-20261204-180918-ear_svzi/test-sd-results.log
@@ -257,7 +265,7 @@ PASS hold               60.3 s  the slot was held for 60 s; card detect said pre
 === PASS: 1 passed, in 1 min 1 s
     Nothing was written to the card.
     This was not the validation of the board: that is every test of
-        `scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480`, passed in one run.
+        `scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480`, passed in one run.
     Log: /tmp/test-sd-20261204-180918-ear_svzi/test-sd-results.log
 ```
 
@@ -299,14 +307,15 @@ Things to know:
   to stop the hold, and the rails go down.
 - **Without the test**, `sd hold` in the BMC's shell does the same
   for a minute and `sd hold 300` for five, and `sd abort` ends it:
-  they are what the test types.
+  they are what the test types. A production image has no `sd hold`:
+  the run then says so, and which build to flash.
 
 ## Step 2: check that a card answers
 
 Have the answer to question 2 first, and put a card in slot S2.
 
 ```
-$ scripts/bringup/test-sd.py --tty TTY --log-dir logs/BOARD BMC probe
+$ scripts/bringup/test-sd.py -k --tty TTY --log-dir logs/BOARD BMC probe
 ```
 
 The run takes its first look and then probes the card three more
@@ -331,11 +340,11 @@ the pull-ups off again. The second question of
 ## Step 3: run the validation
 
 ```
-$ scripts/bringup/test-sd.py --tty TTY --log-dir logs/BOARD BMC
+$ scripts/bringup/test-sd.py -k --tty TTY --log-dir logs/BOARD BMC
 ```
 
 Without the log directory the command is
-`scripts/bringup/test-sd.py --tty TTY BMC`.
+`scripts/bringup/test-sd.py -k --tty TTY BMC`.
 
 The run has four parts.
 
@@ -415,7 +424,7 @@ This is a run that passes, again on the simulated board. Its times
 and rates mean nothing.
 
 ```
-$ scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480
+$ scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480
 === 2026-12-04 18:10:19 test-sd http://127.0.0.1:8480, the SD card path of an Atlantis SLT board:
         probe detect patterns client interlock big
     Log: /tmp/test-sd-20261204-181019-1e6xe_x9/test-sd-results.log
@@ -526,9 +535,8 @@ question 3 of [Questions to ask first](#questions-to-ask-first).
 
    `pw.txt` is a file whose one line is the BMC's admin password:
    without that option the tool asks for it. `os.img` is the image.
-   `--insecure` is needed because this tool, unlike the test,
-   checks the BMC's certificate, and a new BMC has one that it made
-   itself. The last line that the tool prints is `ok, crc32` and a
+   `--insecure` is needed, as `-k` is for the test, because a new BMC
+   has a certificate that it made itself. The last line that the tool prints is `ok, crc32` and a
    number. The image takes the same path to the card as the test's
    data, and the BMC reads the card back and compares.
    [Writing an SD card](../README.md#writing-an-sd-card) in the README
@@ -554,7 +562,7 @@ first rail does not report power good. It is the simulated board
 again.
 
 ```
-$ scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480
+$ scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480
 === 2026-12-04 18:11:15 test-sd http://127.0.0.1:8480, the SD card path of an Atlantis SLT board:
         probe detect patterns client interlock big
     Log: /tmp/test-sd-20261204-181115-tz9uzvbl/test-sd-results.log
@@ -583,7 +591,7 @@ FAIL look                1.5 s  the BMC says: slot power failed
          POWER_5V_EN, PG_PH1 (PC7) for VCORE_0V8_EN, MPM54304_GPIO (PF10) for MPM54304_EN. Its
          bring-up checklist says what to measure for the last two, where the LED DS2 can hold PG_PH1
          too low for the MCU to read, and that the jumper J17 must give the VCORE enable to the MCU.
-       - `scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480 probe` tries again:
+       - `scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480 probe` tries again:
          each try holds the rails that do come up for up to a second, long enough to measure.
      See: boards/tenstorrent/atlantis_slt_mcu/doc/hardware.rst, "SoC rails controlled by the MCU"
 NOT RUN: probe detect patterns client interlock big (the first look failed)
@@ -805,10 +813,10 @@ No test here checks these:
 
 ```
 $ scripts/bringup/test-sd.py --list
-$ scripts/bringup/test-sd.py --tty TTY BMC patterns big:1024
-$ scripts/bringup/test-sd.py --tty TTY --yes --password-file pw.txt --log-dir logs/BOARD BMC
-$ scripts/bringup/test-sd.py --tty TTY BMC firmware
-$ scripts/bringup/test-sd.py --tty TTY BMC all
+$ scripts/bringup/test-sd.py -k --tty TTY BMC patterns big:1024
+$ scripts/bringup/test-sd.py -k --tty TTY --yes --password-file pw.txt --log-dir logs/BOARD BMC
+$ scripts/bringup/test-sd.py -k --tty TTY BMC firmware
+$ scripts/bringup/test-sd.py -k --tty TTY BMC all
 ```
 
 - **Tests by name.** Tests that are written after the address run in
@@ -864,7 +872,7 @@ SD card writer on http://127.0.0.1:8480, password sim
 and run the test in another, with that console:
 
 ```
-$ scripts/bringup/test-sd.py --tty /dev/pts/9 http://127.0.0.1:8480
+$ scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480
 ```
 
 When `detect` asks you to take the card out, take the simulated card

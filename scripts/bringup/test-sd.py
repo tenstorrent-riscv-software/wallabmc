@@ -53,8 +53,11 @@ To try it without a board, scripts/bringup/sd_sim.py is a simulated one.
 It does not run the firmware: docs/sd-card.md, "Testing the card writer",
 says how a change to src/sd.c is tested.
 
-BMC is the host name or address of the board's BMC. It is taken as https
-unless it starts with http://, and its certificate is not checked. The
+BMC is the host name or address of the board's BMC. It is taken as https,
+or http when nothing answers on port 443, and so is https:// or http:// in
+front; http needs --insecure, as the password then crosses the network in
+the clear. An https BMC's certificate is checked against the system's CAs,
+or the CA of --cafile, unless -k says not to, as sd-write.py checks it. The
 admin password comes from the file of --password-file, or is asked for.
 
 Before anything is written the run takes a first look. It checks that the
@@ -113,6 +116,10 @@ import urllib.parse
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The probe for an address alone is bmc_upload's, in scripts/
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(HERE))
+from bmc_upload import probe_scheme  # noqa: E402
 SD_WRITE = os.path.join(os.path.dirname(HERE), "sd-write.py")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # On the console: the STM32 Ethernet driver out of receive buffers, and a
@@ -127,6 +134,11 @@ SECTOR = 512
 PIECE = 3072
 # What a request to the BMC can die of
 NETERR = (OSError, http.client.HTTPException, ValueError)
+
+
+def tls_options():
+    """The writer's options for the BMC's certificate, as this run has them."""
+    return (["--insecure"] if X.insecure else []) + (["--cafile", X.cafile] if X.cafile else [])
 # The first bytes of an image that names itself, see signed()
 MAGIC = b"WallaBMC test-sd image 1\n"
 # The image of the tests of the service: 128 KiB of 512-byte stripes, 0x55
@@ -164,6 +176,8 @@ class Ctx:
 
 
 X = Ctx()
+X.insecure = False
+X.cafile = None
 
 
 def clock(seconds):
@@ -479,6 +493,7 @@ TURNED_DOWN = {
     "a job is already running": "busy", "host is not off": "host-on",
     "host power operation in progress": "power-busy",
     "SD slot not initialised": "firmware",
+    "sd hold is not in this image": "testbuild",
 }
 
 
@@ -495,18 +510,35 @@ ERRORS = {
 }
 
 
+class Https(http.client.HTTPSConnection):
+    """A connection to the address the BMC's name gave, with the certificate checked against
+    the name, as a connection by the name would check it."""
+
+    def __init__(self, addr, port, name, ctx, timeout):
+        super().__init__(addr, port, timeout=timeout, context=ctx)
+        self.name = name
+        self.ctx = ctx
+
+    def connect(self):
+        http.client.HTTPConnection.connect(self)
+        self.sock = self.ctx.wrap_socket(self.sock, server_hostname=self.name)
+
+
 class Bmc:
-    def __init__(self, url, addr, password):
+    def __init__(self, url, addr, password, name=None, insecure=False, cafile=None):
         u = urllib.parse.urlsplit(url)
         self.addr = addr
+        self.name = name or addr
         self.port = u.port or (443 if u.scheme == "https" else 80)
         self.auth = "Basic " + base64.b64encode(b"admin:" + password.encode()).decode()
         self.ctx = None
         if u.scheme == "https":
-            # A BMC on a bench has a self-signed certificate
-            self.ctx = ssl.create_default_context()
-            self.ctx.check_hostname = False
-            self.ctx.verify_mode = ssl.CERT_NONE
+            # Checked against the system's CAs, or the one given: a BMC on a bench has a
+            # self-signed certificate, which -k accepts
+            self.ctx = ssl.create_default_context(cafile=cafile)
+            if insecure:
+                self.ctx.check_hostname = False
+                self.ctx.verify_mode = ssl.CERT_NONE
         self.latency = []
         self.keep = None
         self.stall = None       # [first seen, last seen, state] of the job's stall
@@ -515,8 +547,7 @@ class Bmc:
     def connection(self, timeout=20):
         if self.ctx is None:
             return http.client.HTTPConnection(self.addr, self.port, timeout=timeout)
-        return http.client.HTTPSConnection(self.addr, self.port, timeout=timeout,
-                                           context=self.ctx)
+        return Https(self.addr, self.port, self.name, self.ctx, timeout)
 
     def req(self, method, path, body=None, auth=True, timeout=20):
         headers = {}
@@ -581,7 +612,8 @@ class Bmc:
         X.con.send(command)
         end = time.monotonic() + timeout
         while True:
-            hit = X.con.wait(rf"{done}|sd {name} failed: |sd {name} still ", 1, mark)
+            hit = X.con.wait(rf"{done}|sd {name} failed: |sd {name} still |"
+                             "specify a subcommand|command not found", 1, mark)
             if hit:
                 break
             # The shell waits for a probe for up to 30 s. A job that stands
@@ -595,6 +627,9 @@ class Bmc:
             if time.monotonic() > end:
                 raise Fail(f"`{command}` on the console: the BMC's shell said nothing in "
                            f"{timeout} s", "tty")
+        # A command this image does not have: hold is the test build's
+        if "specify a subcommand" in hit or "command not found" in hit:
+            return f"sd {name} is not in this image"
         m = re.search(rf"sd {name} failed: (.*) \(err=-?\d+\)", hit)
         if m and (m.group(1) in TURNED_DOWN or m.group(1).startswith("1 to ")):
             return m.group(1)
@@ -1059,9 +1094,10 @@ def t_client(arg):
             f.write(data)
         with open(os.open(pw, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
             f.write(X.password + "\n")
-        # The address the name gave at the start, as every other request
-        url = f"{urllib.parse.urlsplit(X.url).scheme}://{X.host}:{X.port}"
-        cmd = [sys.executable, SD_WRITE, "--insecure", "--password-file", pw, url, img]
+        # The name, which the writer checks the certificate against; with -k, the address the name
+        # gave at the start, as every other request
+        url = f"{urllib.parse.urlsplit(X.url).scheme}://{X.host if X.insecure else X.name}:{X.port}"
+        cmd = [sys.executable, SD_WRITE, *tls_options(), "--password-file", pw, url, img]
         X.dirty = True
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     out = (r.stdout + r.stderr).replace("\r", "\n").strip().splitlines()
@@ -1081,7 +1117,12 @@ def t_interlock(arg):
     off as long as the job holds the slot's rail. The job is a hold:
     nothing is written."""
     mark = X.con.mark()
-    start(X.bmc.hold(60), "sd hold 60")
+    why = X.bmc.hold(60)
+    if why == "sd hold is not in this image":
+        raise Skip("sd hold is a command of the board validation build, and this image has no "
+                   "such command: the interlock is checked with the board's test variant "
+                   "(docs/board-test.md)")
+    start(why, "sd hold 60")
     try:
         st = X.bmc.wait_state(("holding",), 30, stop_on_idle=True)
         if st["state"] != "holding":
@@ -1271,7 +1312,11 @@ def t_shell(arg):
     if not hit or f"last job: ok, {len(data)} bytes, crc32 {crc(data)}" not in hit:
         raise Fail(f"sd status: {hit}", "firmware")
     X.bmc.stall = None      # a job of its own, started on the console
-    hit, _ = con.run("sd hold 30", r"held for 30 s, sd abort|sd hold failed|sd hold still", 40)
+    hit, _ = con.run("sd hold 30", r"held for 30 s, sd abort|sd hold failed|sd hold still|"
+                     r"specify a subcommand|command not found", 40)
+    if hit and ("specify a subcommand" in hit or "command not found" in hit):
+        return ("sd probe and sd status after a write on the shell; sd hold is the test "
+                "build's and not in this image")
     if not hit or "held for" not in hit:
         raise Fail(f"sd hold: {hit}", "firmware")
     con.send("sd abort")
@@ -1378,7 +1423,10 @@ def t_http(arg):
     # A probe, a hold and an abort are the shell's, and not on the network
     for path in ("/sd/probe", "/sd/hold", "/sd/abort"):
         want(404, X.bmc.req("POST", path, {})[0], f"POST {path}")
-    said("1 to 600 seconds", X.bmc.hold(0), "sd hold 0")
+    why = X.bmc.hold(0)
+    no_hold = why == "sd hold is not in this image"  # the test build's: its checks are skipped on another
+    if not no_hold:
+        said("1 to 600 seconds", why, "sd hold 0")
     st = X.bmc.status()
     for key in ("slot", "state", "stalled", "host_off", "size", "done", "card_size",
                 "result", "error", "crc32", "card_detect", "boot_signature"):
@@ -1389,7 +1437,8 @@ def t_http(arg):
     try:
         want(409, turned_down("a second image"), "a second upload meanwhile")
         said("a job is already running", X.bmc.probe(), "sd probe meanwhile")
-        said("a job is already running", X.bmc.hold(5), "sd hold meanwhile")
+        if not no_hold:
+            said("a job is already running", X.bmc.hold(5), "sd hold meanwhile")
         X.bmc.abort()
         st = X.bmc.wait_state(("idle",), 15)
         th.join(15)
@@ -1867,8 +1916,17 @@ ADVICE = {
               "or its web server is on another port.",
         slt=["Wait for `BMC boot complete` on the BMC's console and run this again.",
              "A firmware built with CONFIG_APP_HTTPS serves port 443 and one built without it "
-             "port 80: the address alone asks 443, `http://{name}` asks 80."],
+             "port 80: the address alone asks 443, then 80, and `http://{name}` asks 80 alone, "
+             "which needs --insecure either way."],
         see="docs/sd-slt.md, Before you start"),
+    "certificate": dict(
+        means="The BMC's certificate is not one the system's CAs, or the CA of --cafile, signed, or "
+              "it is not for the name {name}.",
+        slt=["A new BMC has a certificate that it made itself: -k takes it unchecked, as the "
+             "password then goes to whatever answers at {host}.",
+             "A BMC with a certificate from your own CA takes --cafile with that CA's certificate, "
+             "and its name, not its address, so that the certificate's name can be checked."],
+        see="docs/https-certificates.md"),
     "login": dict(
         means="The BMC answers and does not take the password (HTTP 401). The endpoints of "
               "the card writer need the login of the user admin, as Redfish does.",
@@ -2290,6 +2348,12 @@ ADVICE = {
         slt=["The log has every line of the run, and what the BMC printed is beside it, in "
              "test-sd-console.log."],
         see="docs/sd-slt.md, The log"),
+    "testbuild": dict(
+        means="sd hold is a command of the board validation build, CONFIG_APP_BOARD_TEST, "
+              "and this image has no such command.",
+        slt=["Build the BMC as the board's test variant, atlantis_slt_mcu/stm32f746xx/test, "
+             "and flash that for the hold. The other steps run on either build."],
+        see="docs/board-test.md"),
     "no-image": dict(
         means="The card does not start with the header of an image that names itself, which "
               "the tests `client` and `big` write, however the data lines are swapped. Another "
@@ -2344,7 +2408,7 @@ def explain(key, logged=(), again=None, start=False):
              console="the ST-LINK's serial port" if nucleo
                      else "channel C of the USB bridge behind the USB-C port J39, 115200 8N1",
              run="scripts/bringup/test-sd.py " + ("--nucleo " if nucleo else "") +
-                 f"--tty {X.tty or 'DEV'} ")
+                 ("--insecure " if X.insecure else "") + f"--tty {X.tty or 'DEV'} ")
     # Without their times, so that a line that repeats counts once; the
     # first is the nearest to the cause
     lines = list(dict.fromkeys(re.sub(r"^\[[\d:.,]+\] ", "", line) for line in logged))
@@ -2474,6 +2538,9 @@ def first_look(told, names):
     where the card path does not work."""
     try:
         code, out = X.bmc.req("GET", "/sd")
+    except ssl.SSLCertVerificationError as e:
+        raise Setup("certificate", f"{X.name} answers on port {X.port} with a certificate that does "
+                    f"not verify: {e.verify_message}") from None
     except NETERR as e:
         refused = isinstance(e, ConnectionRefusedError)
         raise Setup("refused" if refused else "unreachable",
@@ -2622,8 +2689,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("bmc", nargs="?", metavar="BMC",
-                    help="host name or address of the BMC; https unless it starts\n"
-                         "with http://")
+                    help="host name or address of the BMC; https, or http when only\n"
+                         "port 80 answers, which needs --insecure")
     ap.add_argument("tests", nargs="*", metavar="TEST[:ARG]",
                     help="tests and sets to run in place of the set board")
     ap.add_argument("--list", action="store_true", help="name the tests and the sets, and exit")
@@ -2637,6 +2704,12 @@ def main():
                     help="the board is the NUCLEO-F756ZG stand-in of\n"
                          "docs/sd-nucleo.md: no card detect and no rail are\n"
                          "expected and what to check is worded for its wiring")
+    ap.add_argument("-k", "--insecure", action="store_true",
+                    help="reach the BMC insecurely: over http, the password in the\n"
+                         "clear, or over https without checking its certificate")
+    ap.add_argument("--cafile", metavar="PEM",
+                    help="the CA certificate to check the BMC's against, in place\n"
+                         "of the system's")
     ap.add_argument("--yes", action="store_true",
                     help="do not ask before the card is overwritten, and skip\n"
                          "what needs somebody at the board")
@@ -2721,8 +2794,20 @@ def main():
         if u.scheme not in ("http", "https") or not u.hostname or u.path.strip("/"):
             raise ValueError
     except ValueError:
-        ap.error(f"{a.bmc}: a host name or an address, with http:// in front for a BMC "
+        ap.error(f"{a.bmc}: a host name or an address, with http:// in front, and --insecure, for a BMC "
                  "without HTTPS and :PORT behind for another port")
+    if "://" not in a.bmc and u.port is None:
+        try:
+            u = urllib.parse.urlsplit(f"{probe_scheme(u.hostname, a.insecure)}://{a.bmc}")
+        except ValueError as e:
+            ap.error(str(e))
+        X.url = u.geturl().rstrip("/")
+        X.port = 443 if u.scheme == "https" else 80
+    if u.scheme == "http" and not a.insecure:
+        ap.error(f"{a.bmc}: http:// sends the admin password in the clear: "
+                 "give --insecure if that is meant")
+    X.insecure = a.insecure
+    X.cafile = a.cafile
     if not a.tty:
         ap.error("the BMC's serial console is missing: a probe, a hold and an abort are "
                  "typed there, --tty DEV names it")
@@ -2785,7 +2870,7 @@ def main():
             raise Setup("name", f"{X.name}: {getattr(e, 'strerror', None) or e}") from None
         if X.host != X.name:
             told.append(f"{X.name} is {X.host}")
-        X.bmc = Bmc(X.url, X.host, X.password)
+        X.bmc = Bmc(X.url, X.host, X.password, X.name, X.insecure, X.cafile)
         try:
             X.con = Console(X.tty, os.path.join(X.log_dir, "test-sd-console.log"))
         except ImportError:
@@ -2985,7 +3070,8 @@ def finish(done, left, began, stopped, ready=True):
     wrote = list(dict.fromkeys(X.wrote))
     names = [item.partition(":")[0] for item in passed]
     whole = not (failed or cut) and all(test in names for test in SETS["board"])
-    run = (f"scripts/bringup/test-sd.py {'--nucleo ' if X.nucleo else ''}--tty {X.tty} "
+    run = (f"scripts/bringup/test-sd.py {'--nucleo ' if X.nucleo else ''}"
+           f"{'--insecure ' if X.insecure else ''}--tty {X.tty} "
            f"{X.target}")
     if ready:
         if left:

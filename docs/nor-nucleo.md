@@ -254,10 +254,10 @@ result. What is different on this bench:
 
 ```
 $ scripts/bringup/test-nor.py --list
-$ scripts/bringup/test-nor.py --nucleo --password-file pw.txt --tty TTY BMC
-$ scripts/bringup/test-nor.py --nucleo --password-file pw.txt --tty TTY --log-dir logs BMC firmware
-$ scripts/bringup/test-nor.py --nucleo --password-file pw.txt --tty TTY --log-dir logs BMC all
-$ scripts/bringup/test-nor.py --nucleo --password-file pw.txt --tty TTY BMC soak:1800
+$ scripts/bringup/test-nor.py -k --nucleo --password-file pw.txt --tty TTY BMC
+$ scripts/bringup/test-nor.py -k --nucleo --password-file pw.txt --tty TTY --log-dir logs BMC firmware
+$ scripts/bringup/test-nor.py -k --nucleo --password-file pw.txt --tty TTY --log-dir logs BMC all
+$ scripts/bringup/test-nor.py -k --nucleo --password-file pw.txt --tty TTY BMC soak:1800
 ```
 
 | Line | What it runs |

@@ -621,9 +621,11 @@ static int nor_probe(struct nor_flash *nor, const char **error)
 	return 0;
 }
 
+#ifdef CONFIG_APP_BOARD_TEST
 /*
  * Keep the mux at the MCU for a while and leave the flash alone, so
- * that the board can be measured.
+ * that the board can be measured: the board validation build's job,
+ * for its bring-up procedure (docs/nor-slt.md).
  */
 static int nor_hold(struct nor_flash *nor, const char **error)
 {
@@ -642,6 +644,16 @@ static int nor_hold(struct nor_flash *nor, const char **error)
 
 	return 0;
 }
+#else
+/* Only that build's nor hold starts a hold: not reached */
+static int nor_hold(struct nor_flash *nor, const char **error)
+{
+	ARG_UNUSED(nor);
+	*error = "no hold in this build";
+
+	return -ENOTSUP;
+}
+#endif
 
 static void nor_thread_fn(void *a, void *b, void *c)
 {
@@ -990,6 +1002,7 @@ static int cmd_nor_probe(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+#ifdef CONFIG_APP_BOARD_TEST
 static int cmd_nor_hold(const struct shell *sh, size_t argc, char **argv)
 {
 	unsigned long seconds = 60;
@@ -1041,6 +1054,7 @@ static int cmd_nor_hold(const struct shell *sh, size_t argc, char **argv)
 
 	return 0;
 }
+#endif /* CONFIG_APP_BOARD_TEST */
 
 static int cmd_nor_abort(const struct shell *sh, size_t argc, char **argv)
 {
@@ -1060,11 +1074,13 @@ static int cmd_nor_abort(const struct shell *sh, size_t argc, char **argv)
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_nor_cmds,
 	SHELL_CMD(status, NULL, "Show the flash and the last job.", cmd_nor_status),
 	SHELL_CMD(probe,  NULL, "Take the flash and read its ID.", cmd_nor_probe),
+#ifdef CONFIG_APP_BOARD_TEST
 	SHELL_CMD_ARG(hold, NULL,
 		      "Take the flash's mux, the flash left alone,\n"
 		      "to measure the board.\n"
 		      "Usage: nor hold [<seconds>]",
 		      cmd_nor_hold, 1, 1),
+#endif
 	SHELL_CMD(abort,  NULL, "Stop the running job.", cmd_nor_abort),
 	SHELL_SUBCMD_SET_END
 );

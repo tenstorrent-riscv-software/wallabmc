@@ -1,0 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * The Nucleo as Atlantis's board validation build. Zephyr applies only
+ * the variant's own overlay, not the board's, so this includes it first.
+ */
+
+#include "nucleo_f767zi_atlantis.overlay"

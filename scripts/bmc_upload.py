@@ -10,6 +10,7 @@ Only the standard library is used.
 """
 import base64
 import contextlib
+import http.client
 import json
 import socket
 import ssl
@@ -27,8 +28,38 @@ class HttpError(Exception):
     pass
 
 
-def bmc_url(arg, path_hint=""):
+def probe_scheme(host, insecure):
+    """The scheme of a BMC given as an address alone: https when port 443 takes a connection, which
+    a BMC built with HTTPS does; http when only port 80 does, a ValueError unless insecure, as
+    that sends the admin password in the clear; https when neither does, so that the error is the
+    usual one. A port 80 that answers a plain GET with a redirect to https is a BMC's way of saying
+    HTTPS, which is not then insecure."""
+    for port, scheme in ((443, "https"), (80, "http")):
+        try:
+            if scheme == "http":
+                c = http.client.HTTPConnection(host, port, timeout=2)
+                try:
+                    c.request("GET", "/")
+                    r = c.getresponse()
+                    if 300 <= r.status < 400 and r.getheader("Location", "").lower().startswith("https://"):
+                        return "https"
+                finally:
+                    c.close()
+            else:
+                socket.create_connection((host, port), timeout=2).close()
+        except (OSError, http.client.HTTPException):
+            continue
+        if scheme == "http" and not insecure:
+            raise ValueError(f"{host} serves no HTTPS, only HTTP, which sends the admin password "
+                             "in the clear: give --insecure if that is meant")
+        return scheme
+    return "https"
+
+
+def bmc_url(arg, insecure=False, path_hint=""):
     """The BMC argument split into its parts, or a ValueError saying what is wrong with it.
+    http:// is refused unless insecure, as it sends the admin password in the clear. An address
+    with no scheme and no port takes the scheme that probe_scheme() finds.
     path_hint is appended to the error for an address with a path."""
     try:
         u = urlsplit(arg if "://" in arg else f"https://{arg}")
@@ -36,6 +67,11 @@ def bmc_url(arg, path_hint=""):
             raise ValueError
     except ValueError:  # brackets that do not match, a port that is no number
         raise ValueError(f"bad BMC {arg!r}, want address, https://address or http://address") from None
+    if "://" not in arg and u.port is None:
+        u = urlsplit(f"{probe_scheme(u.hostname, insecure)}://{arg}")
+    if u.scheme == "http" and not insecure:
+        raise ValueError(f"{arg!r}: http:// sends the admin password in the clear: "
+                         "give --insecure if that is meant")
     if u.path.strip("/") or u.query or u.fragment:
         raise ValueError(f"{arg!r}: the BMC takes no path{path_hint}")
     return u

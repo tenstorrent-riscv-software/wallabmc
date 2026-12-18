@@ -39,10 +39,10 @@ words.
 | Step | Command | What it does | Writes to the flash |
 | --- | --- | --- | --- |
 | [Before you start](#before-you-start) | | Questions to ask, the BMC's console, and what you need | |
-| [1](#step-1-hold-the-flash-and-measure) | `scripts/bringup/test-nor.py --tty TTY BMC hold` | Turns the mux to the BMC for a minute, so that you can measure the board. Needs no flash | no |
-| [2](#step-2-check-that-the-flash-answers) | `scripts/bringup/test-nor.py --tty TTY BMC probe` | After a reset of the BMC, checks that the flash answers: once in the first look, then three more times | no |
-| [3](#step-3-run-the-validation) | `scripts/bringup/test-nor.py --tty TTY BMC` | The validation: about 12 minutes by its own estimate. It asks before it writes | **yes**: all of it, and leaves it blank |
-| [4](#step-4-power-cycle-and-reread) | `scripts/bringup/test-nor.py --tty TTY BMC unique`, the board's power off and on, then the same line with `reread` | Checks that the flash keeps its data without power | **yes**: all of it |
+| [1](#step-1-hold-the-flash-and-measure) | `scripts/bringup/test-nor.py -k --tty TTY BMC hold` | Turns the mux to the BMC for a minute, so that you can measure the board. Needs no flash, and the BMC built as the board's `test` variant | no |
+| [2](#step-2-check-that-the-flash-answers) | `scripts/bringup/test-nor.py -k --tty TTY BMC probe` | After a reset of the BMC, checks that the flash answers: once in the first look, then three more times | no |
+| [3](#step-3-run-the-validation) | `scripts/bringup/test-nor.py -k --tty TTY BMC` | The validation: about 12 minutes by its own estimate, in full on the `test` variant alone. It asks before it writes | **yes**: all of it, and leaves it blank |
+| [4](#step-4-power-cycle-and-reread) | `scripts/bringup/test-nor.py -k --tty TTY BMC unique`, the board's power off and on, then the same line with `reread` | Checks that the flash keeps its data without power | **yes**: all of it |
 | [5](#step-5-have-the-soc-boot-from-the-flash) | `scripts/nor-write.py --insecure --offset N BMC IMAGE` for each boot image, then power the host on | Writes the boot images. The SoC must then boot from them | **yes** |
 
 In the commands on this page:
@@ -55,8 +55,9 @@ In the commands on this page:
 | `logs/BOARD` | A directory of your choice for the logs, one for each board, such as `logs/slt-1`. The test makes it |
 
 Run the commands from the top of a checkout of this repository. The
-test does not check the BMC's certificate, and it looks a name up
-once, at the start.
+test checks the BMC's certificate as the writer does, so a bench BMC's
+self-signed one needs `-k`, or `--cafile` with the CA that signed it;
+and it looks a name up once, at the start.
 
 Every run against a BMC ends with one line that starts `=== PASS`,
 `=== FAIL`, `=== INCOMPLETE`, `=== NOT READY` or, after Ctrl-C,
@@ -209,7 +210,14 @@ prints.
 
 The BMC turns the mux to itself for as long as you ask. It sends the
 flash nothing: this step works where no flash answers, and writes
-nothing.
+nothing. The hold is a command of the board validation build,
+`nor hold`, so for this step the BMC runs the board's `test` variant,
+`atlantis_slt_mcu/stm32f746xx/test`
+([board-test.md](board-test.md)). Step 3's `interlock` test is a hold
+too, so that step passes in full on the test build alone: on the
+production build the run skips it and ends as `INCOMPLETE`. The other
+steps run on either build. The test build serves plain HTTP, so
+the runs on it take `--insecure`.
 
 Have the answer to question 1 first. Then reset the BMC, so that the
 readings are those of a BMC that has not used the flash since it
@@ -222,13 +230,13 @@ state. Before you start the run, take the readings of the column
 port to itself. On a first board, keep its logs:
 
 ```
-$ scripts/bringup/test-nor.py --tty TTY --log-dir logs/BOARD BMC hold:300
+$ scripts/bringup/test-nor.py -k --tty TTY --log-dir logs/BOARD BMC hold:300
 ```
 
 `hold:300` holds the flash for five minutes, which is enough for the
 measurements. `hold` alone holds it for a minute. The option
 `--log-dir` can be left out: the shortest form of the command is
-`scripts/bringup/test-nor.py --tty TTY BMC hold`. The run asks for the
+`scripts/bringup/test-nor.py -k --tty TTY BMC hold`. The run asks for the
 BMC's admin password.
 
 While the flash is held, the run shows one line and draws it again as
@@ -245,7 +253,7 @@ do not type those for a board. That line is not in it: it is drawn
 over when the hold ends.
 
 ```
-$ scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481 hold
+$ scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481 hold
 === 2026-12-11 10:00:13 test-nor http://127.0.0.1:8481, the boot flash path of an Atlantis SLT
         board: hold
     Log: /tmp/test-nor-20261211-100013-w595f9jm/test-nor-results.log
@@ -261,7 +269,7 @@ PASS hold               60.5 s  the mux was turned to the BMC for 60 s
 === PASS: 1 passed, in 1 min 1 s
     Nothing was written to the flash.
     This was not the validation of the board: that is every test of
-        `scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481`, passed in one run.
+        `scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481`, passed in one run.
     Log: /tmp/test-nor-20261211-100013-w595f9jm/test-nor-results.log
 ```
 
@@ -305,7 +313,8 @@ Things to know:
   to stop the hold, and the mux goes back to the SoC.
 - **Without the test**, `nor hold` in the BMC's shell does the same
   for a minute and `nor hold 300` for five, and `nor abort` ends it:
-  they are what the test types. `mux BootFlash BMC` does not: the BMC
+  they are what the test types. A production image has no `nor hold`:
+  the run then says so, and which build to flash. `mux BootFlash BMC` does not: the BMC
   routes this mux for a job only, and refuses to route it by hand.
 
 ## Step 2: check that the flash answers
@@ -317,7 +326,7 @@ boot is the one to watch. It starts the BMC's flash driver, and from
 then on the MCU drives the flash's signals.
 
 ```
-$ scripts/bringup/test-nor.py --tty TTY --log-dir logs/BOARD BMC probe
+$ scripts/bringup/test-nor.py -k --tty TTY --log-dir logs/BOARD BMC probe
 ```
 
 The run takes its first look and then probes the flash three more
@@ -357,11 +366,11 @@ reads another ID than the look found fails it at its end.
 ## Step 3: run the validation
 
 ```
-$ scripts/bringup/test-nor.py --tty TTY --log-dir logs/BOARD BMC
+$ scripts/bringup/test-nor.py -k --tty TTY --log-dir logs/BOARD BMC
 ```
 
 Without the log directory the command is
-`scripts/bringup/test-nor.py --tty TTY BMC`.
+`scripts/bringup/test-nor.py -k --tty TTY BMC`.
 
 The run has four parts.
 
@@ -465,7 +474,7 @@ This is a run that passes, again on the simulated board. Its times
 mean nothing.
 
 ```
-$ scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481
+$ scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481
 === 2026-12-11 10:00:01 test-nor http://127.0.0.1:8481, the boot flash path of an Atlantis SLT
         board: probe interlock zero unique reread client erase
     Log: /tmp/test-nor-20261211-100001-6ujv02hb/test-nor-results.log
@@ -521,7 +530,7 @@ Do it after a run of step 3 that passed. That run left the flash
 blank, so first write data that differs in every page:
 
 ```
-$ scripts/bringup/test-nor.py --tty TTY --log-dir logs/BOARD BMC unique
+$ scripts/bringup/test-nor.py -k --tty TTY --log-dir logs/BOARD BMC unique
 ```
 
 The run ends with `=== PASS: 1 passed` and says
@@ -542,7 +551,7 @@ The run ends with `=== PASS: 1 passed` and says
 4. Close the terminal program and run the same line with `reread`:
 
    ```
-   $ scripts/bringup/test-nor.py --tty TTY --log-dir logs/BOARD BMC reread
+   $ scripts/bringup/test-nor.py -k --tty TTY --log-dir logs/BOARD BMC reread
    ```
 
 5. When `reread` has passed, run the line once more with `erase` in
@@ -574,9 +583,9 @@ host is still off.
    `pw.txt` is a file whose one line is the BMC's admin password:
    without that option the tool asks for it. `IMAGE` is the image, and
    `N` the byte of the flash at which it starts, as a decimal number or
-   as a hexadecimal one behind `0x`. `--insecure` is needed because
-   this tool, unlike the test, checks the BMC's certificate, and a new
-   BMC has one that it made itself. The last line that the tool prints
+   as a hexadecimal one behind `0x`. `--insecure` is needed, as `-k`
+   is for the test, because a new BMC has a certificate that it made
+   itself. The last line that the tool prints
    starts with `ok, crc32` and a number, and counts the sectors that
    the BMC wrote and those that held the image already. The image
    takes the same path to the flash as the test's data, and the BMC
@@ -609,7 +618,7 @@ Under a `FAIL` the run prints what it knows. This is a board whose
 flash does not answer. It is the simulated board again.
 
 ```
-$ scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481
+$ scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481
 === 2026-12-10 21:22:49 test-nor http://127.0.0.1:8481, the boot flash path of an Atlantis SLT
         board: probe interlock zero unique reread client erase
     Log: /tmp/test-nor-20261210-212249-5c4gb3hi/test-nor-results.log
@@ -637,7 +646,7 @@ FAIL look                2.3 s  the BMC says: no flash (the ID read: none)
          the flash driver's own line before the one of the writer. `SFDP magic ... invalid`: the
          driver asked for the parameter table and what came was none. `the ID reads ...` is the
          writer's, of a driver that had started. The lines are in test-nor-console.log.
-       - `scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481 hold` keeps the mux
+       - `scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481 hold` keeps the mux
          turned to the BMC for a minute, the flash left alone, and writes nothing, with a flash or
          without. Measure then at U21: PE5 (QSPI_MUX_EN) low, PE6 and PE7 (IN1, IN2) high. The
          jumpers J57 and J58 strap IN1 and IN2, and the MCU's outputs must override them.
@@ -650,7 +659,7 @@ FAIL look                2.3 s  the BMC says: no flash (the ID read: none)
          (PF8) and from it (PF9), each side of U21 by itself: the mux passes nothing without its
          supply.
        - With a scope, triggered on PE6 rising while
-         `scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481 probe` runs: the chip
+         `scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481 probe` runs: the chip
          select, the clock and both data lines, at the MCU and at the flash.
      See: docs/nor-slt.md, "Step 2: check that the flash answers"
 NOT RUN: probe interlock zero unique reread client erase (the first look failed)
@@ -944,10 +953,10 @@ No test here checks these:
 
 ```
 $ scripts/bringup/test-nor.py --list
-$ scripts/bringup/test-nor.py --tty TTY BMC unique reread
-$ scripts/bringup/test-nor.py --tty TTY --yes --password-file pw.txt --log-dir logs/BOARD BMC
-$ scripts/bringup/test-nor.py --tty TTY BMC firmware
-$ scripts/bringup/test-nor.py --tty TTY BMC all
+$ scripts/bringup/test-nor.py -k --tty TTY BMC unique reread
+$ scripts/bringup/test-nor.py -k --tty TTY --yes --password-file pw.txt --log-dir logs/BOARD BMC
+$ scripts/bringup/test-nor.py -k --tty TTY BMC firmware
+$ scripts/bringup/test-nor.py -k --tty TTY BMC all
 ```
 
 - **Tests by name.** Tests that are written after the address run in
@@ -1020,7 +1029,7 @@ Boot flash writer on http://127.0.0.1:8481, password sim
 and run the test in another, with that console:
 
 ```
-$ scripts/bringup/test-nor.py --tty /dev/pts/1 http://127.0.0.1:8481
+$ scripts/bringup/test-nor.py --tty /dev/pts/1 --insecure http://127.0.0.1:8481
 ```
 
 For the power cycle of step 4, start the simulated board with
@@ -1047,7 +1056,7 @@ its options:
   any free one.
 
 `scripts/nor-write.py` writes to the simulated board too: give it
-`http://127.0.0.1:8481` for the BMC and `sim` for the password.
+`--insecure http://127.0.0.1:8481` for the BMC and `sim` for the password.
 
 The simulated board does not run the firmware.
 [Testing the flash writer](nor.md#testing-the-flash-writer) says how

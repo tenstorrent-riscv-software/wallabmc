@@ -186,7 +186,7 @@ def connect(args):
             headers[k.strip()] = v.strip()
 
     ssl_ctx = None
-    if args.url.startswith("wss://"):
+    if args.url.lower().startswith("wss://"):
         ssl_ctx = ssl.create_default_context()
         if args.insecure:
             ssl_ctx.check_hostname = False
@@ -437,13 +437,15 @@ async def run_listen(args):
 async def main():
     parser = argparse.ArgumentParser(
         description="Connect a WallaBMC console websocket to stdin/stdout, a command, or a socket")
-    parser.add_argument("url", help="websocket URL, e.g. wss://10.0.0.1/console/host")
+    parser.add_argument("url", help="websocket URL, e.g. wss://10.0.0.1/console/host; "
+                                    "ws:// needs --insecure")
     parser.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
                         help="BMC admin password (default $WALLABMC_PASSWORD, else prompted for)")
     parser.add_argument("-H", "--header", action="append", default=[],
                         help="extra request header, e.g. 'X-Auth-Token: xyz'")
     parser.add_argument("-k", "--insecure", action="store_true",
-                        help="do not verify the TLS certificate")
+                        help="connect insecurely: over ws://, the password in the clear, or over wss:// "
+                             "without verifying the TLS certificate")
     parser.add_argument("-s", "--subprotocol", action="append", default=[],
                         help="websocket subprotocol to request")
     parser.add_argument("--ping", type=float, metavar="SECONDS",
@@ -470,6 +472,10 @@ async def main():
 
     if not 1 <= args.chunk <= CHUNK_MAX:
         parser.error(f"--chunk must be between 1 and {CHUNK_MAX}")
+    if not args.url.lower().startswith(("ws://", "wss://")):
+        parser.error("the URL must start with ws:// or wss://")
+    if args.url.lower().startswith("ws://") and not args.insecure:
+        parser.error("ws:// sends the admin password in the clear: give --insecure if that is meant")
     if args.listen and "/" not in args.listen:
         host, _, port = args.listen.rpartition(":")
         if not port.isdigit():

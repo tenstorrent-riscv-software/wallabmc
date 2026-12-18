@@ -1,0 +1,7 @@
+/*
+ * MCUboot for the Nucleo as Atlantis's test variant is MCUboot for the
+ * Nucleo as Atlantis: the test build's additions are the application
+ * image's alone. Zephyr applies only the variant's own files, so this
+ * includes the board's.
+ */
+#include "nucleo_f767zi_atlantis.overlay"

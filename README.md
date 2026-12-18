@@ -185,7 +185,8 @@ scripts/fw-upload.py -k <addr> build/wallabmc/zephyr/zephyr.signed.bin
 ```
 
 The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. A BMC that
-serves no HTTPS is given as ``http://<addr>``.
+serves no HTTPS is http, which needs ``-k``, as the
+password then crosses the network in the clear.
 
 Over plain HTTP, when the BMC serves it, curl works too:
 
@@ -318,7 +319,7 @@ nc 127.0.0.1 5001
 ```
 
 The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for; a BMC that
-serves no HTTPS is given as ``http://<addr>``.
+serves no HTTPS is http, which needs ``-k``.
 
 ### Board muxes
 
@@ -369,6 +370,20 @@ says ``held-only`` is routed that way alone: it stays on its default
 route, its member says ``HeldOnly``, and the shell, a PATCH, wallabmctl
 and the web UI refuse to move it. See [the bindings](dts/bindings/).
 
+### Board validation
+
+``scripts/bringup/board-test.py`` checks a board's MCU pins and buses through the
+BMC shell, over the network or the console UART: the inputs' idle levels, each mux's select lines on every
+route, the DIP switches, the spare pins at their test points, the I2C
+buses and what answers on them, the TMP117's alert made and seen, the
+JTAG chains and host console UARTs looped at the socket and the UARTs
+wired to each other, the muxes' USB and header routes looped from the
+bench PC, the host power sequence with the PMICs' view of it, the MCU's
+die temperature and its reset button. It
+needs the BMC built as its ``test`` board variant, which adds Zephyr's
+``gpio``, ``i2c`` and ``kernel`` shells and commands of its own. See
+[Board validation](docs/board-test.md).
+
 ### HTTPS certificates
 
 With ``CONFIG_APP_HTTPS`` each BMC generates its own HTTPS key on first boot
@@ -411,7 +426,8 @@ scripts/sd-write.py -k <addr> os.img
 ```
 
 The password is ``-p``, ``--password-file``, ``$WALLABMC_PASSWORD`` or
-prompted for. A BMC that serves no HTTPS is given as ``http://<addr>``.
+prompted for. A BMC that serves no HTTPS is http, which needs
+``-k``, as the password then crosses the network in the clear.
 
 ``os.img`` is the image, and ``-k`` accepts the BMC's self-signed
 certificate. On a terminal the tool shows the progress of the upload,
@@ -453,11 +469,13 @@ in [scripts/bringup](scripts/bringup/). The validation overwrites the
 card. Read the procedure's "Before you start" first: every use of
 the slot powers part of the host, with the SoC in reset, and that needs
 somebody's leave. The first step then powers the slot for a meter and
-writes nothing. ``<tty>`` is the BMC's serial console, where the test
-types the shell's ``sd`` commands:
+writes nothing; its ``sd hold`` is a command of the board validation
+build, so the BMC runs the board's ``test`` variant for it
+([docs/board-test.md](docs/board-test.md)). ``<tty>`` is the BMC's
+serial console, where the test types the shell's ``sd`` commands:
 
 ```
-scripts/bringup/test-sd.py --tty <tty> <bmc> hold
+scripts/bringup/test-sd.py -k --tty <tty> <bmc> hold
 ```
 
 ### Writing the boot flash
@@ -473,7 +491,8 @@ scripts/nor-write.py -k --offset <n> <addr> fw.bin
 ```
 
 The password is ``-p``, ``--password-file``, ``$WALLABMC_PASSWORD`` or
-prompted for. A BMC that serves no HTTPS is given as ``http://<addr>``.
+prompted for. A BMC that serves no HTTPS is http, which needs
+``-k``, as the password then crosses the network in the clear.
 
 ``fw.bin`` is the image, and ``-k`` accepts the BMC's self-signed
 certificate. ``--offset`` says at which byte of the flash the image
@@ -520,11 +539,13 @@ its scripts are in [scripts/bringup](scripts/bringup/). The validation
 overwrites the whole flash. Read the procedure's "Before you start"
 first: its questions are about the board, and need somebody who knows
 it. The first step then turns the mux to the BMC for a meter and
-writes nothing. ``<tty>`` is the BMC's serial console, where the test
-types the shell's ``nor`` commands:
+writes nothing; its ``nor hold`` is a command of the board validation
+build, so the BMC runs the board's ``test`` variant for it
+([docs/board-test.md](docs/board-test.md)). ``<tty>`` is the BMC's
+serial console, where the test types the shell's ``nor`` commands:
 
 ```
-scripts/bringup/test-nor.py --tty <tty> <bmc> hold
+scripts/bringup/test-nor.py -k --tty <tty> <bmc> hold
 ```
 
 ## Contributing

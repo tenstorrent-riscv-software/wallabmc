@@ -23,12 +23,12 @@ byte `N` for the length of the image, and the rest of it is kept.
 
 | Part of the command | Meaning |
 | --- | --- |
-| `-k`, or `--insecure` | Accept the BMC's self-signed certificate |
+| `-k`, or `--insecure` | Reach the BMC insecurely: over http, which sends the password in the clear, or over https with its self-signed certificate accepted |
 | `--cafile ca.pem` | Check the BMC's certificate against the CA certificate in `ca.pem` instead |
 | `-p PASSWORD` | The BMC's admin password. Without it the tool takes `$WALLABMC_PASSWORD`, and asks for the password if that is not set |
 | `--password-file FILE` | Read the password from `FILE` instead |
 | `--offset N` | Where in the flash the image goes, in bytes: a decimal number, or a hexadecimal one behind `0x`. Without it the image goes at the start of the flash |
-| `BMC` | The BMC's address. A BMC that serves no HTTPS is given as `http://address` |
+| `BMC` | The BMC's address. A BMC that serves no HTTPS is taken as http, which needs `-k` as the password then crosses the network in the clear |
 | `fw.bin` | The image |
 | `--pieces BYTES` | Send the image in requests of at most `BYTES` each, as a browser has to. One request is faster |
 
@@ -53,7 +53,7 @@ The BMC shell has the commands that need no image:
 | --- | --- |
 | `nor status` | Shows progress and the last result |
 | `nor probe` | Checks that the flash answers and shows its ID and size, without writing to it |
-| `nor hold [seconds]` | Turns the mux to the BMC and leaves the flash alone, so that the board can be measured. It holds the flash for 60 s, or for the number of seconds given (600 at most) |
+| `nor hold [seconds]` | In the board validation build only ([board-test.md](board-test.md)): turns the mux to the BMC and leaves the flash alone, so that the board can be measured. It holds the flash for 60 s, or for the number of seconds given (600 at most) |
 | `nor abort` | Stops a job |
 
 ## What the BMC does during a write
@@ -358,7 +358,7 @@ the writer took there on 2026-12-11.
 
 | Test | What it needs | What it covers | Does CI run it |
 | --- | --- | --- | --- |
-| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build | The jobs that need no image, on a simulated flash: a probe, a hold, the mux held meanwhile, as its lines and the `mux` command show, host power on refused meanwhile, and a job of either writer that keeps the other writer's jobs out | yes |
+| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no image, on a simulated flash: a probe, a hold, the mux held meanwhile, as its lines and the `mux` command show, host power on refused meanwhile, a job of either writer that keeps the other writer's jobs out | yes |
 | [run_qemu_nor.py](../scripts/run_qemu_nor.py) | A `qemu_cortex_m3` build with the Redfish server and without the SD card writer | The HTTP endpoints over plain HTTP: images that are sent whole, in pieces, at an offset, cut, aborted or turned down, with the simulated flash read out of the machine's memory and compared with what was sent, HTTP/2, the shell's `nor` commands during an upload, and `nor-write.py` | no |
 | [test-nor.py](../scripts/bringup/test-nor.py) `--tty TTY BMC firmware` | A board whose flash the BMC can reach, and its console. **The flash is overwritten** | What the writer does with requests, on hardware and with a real flash, over HTTPS: the tests of the set `firmware`, which `test-nor.py --list` names | no |
 | [run_nor_selftest.py](../scripts/bringup/run_nor_selftest.py) | No board. pyserial, as the test itself | `test-nor.py` itself, against the simulated board [nor_sim.py](../scripts/bringup/nor_sim.py). It does not run `src/nor.c` | no |
@@ -382,7 +382,7 @@ differs. No test makes the firmware end a job with `flash mux held`
 or `flash mux not routed` either: each was made to happen by hand,
 on QEMU, on 2026-12-17.
 
-With a board, run `scripts/bringup/test-nor.py --tty TTY BMC firmware`.
+With a board, run `scripts/bringup/test-nor.py -k --tty TTY BMC firmware`.
 `BMC` is the BMC's address and `TTY` its serial console, where the
 test types the shell's `nor` commands. [nor-slt.md](nor-slt.md) says
 what the run needs and how to read its result, and

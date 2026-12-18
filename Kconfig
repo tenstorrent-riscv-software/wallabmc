@@ -841,6 +841,16 @@ config APP_STACK_DEBUG
 	select THREAD_ANALYZER
 	select THREAD_ANALYZER_RUN_UNLOCKED
 
+config APP_BOARD_TEST
+	bool "Shell commands for the board validation build"
+	depends on SHELL
+	help
+	  The commands of src/board_test.c, and the sd hold and nor hold
+	  jobs of the writers, which keep a slot or a flash at the BMC so
+	  that the board can be measured. The test board variants set it,
+	  and the qemu_cortex_m3 build that CI runs; not for a production
+	  image.
+
 config APP_CONSOLE_LOGGER
 	bool "Console logger (capture the wallabmc,console-uart UARTs)"
 	depends on DT_HAS_WALLABMC_CONSOLE_UART_ENABLED

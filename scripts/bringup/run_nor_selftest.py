@@ -194,6 +194,8 @@ def run(sim, *args, yes=True, password=True, timeout=300, interrupt=None, termin
     if sim and "BMC" in args and "--tty" not in args:
         argv += ["--tty", sim.tty]
     argv += [a.replace("BMC", sim.url).replace("TTY", sim.tty) if sim else a for a in args]
+    if any(a.startswith("http://") for a in argv):  # the simulator is a loopback http:// BMC
+        argv.append("--insecure")
     master = None
     if terminal:
         master, slave = pty.openpty()
@@ -376,7 +378,8 @@ def tool(sim, data, *options, password=True):
     img = os.path.join(sim.dir, "tool.img")
     with open(img, "wb") as f:
         f.write(data)
-    argv = [sys.executable, NOR_WRITE, "--password-file", sim.pw if password else os.devnull]
+    argv = [sys.executable, NOR_WRITE, "--insecure",  # the simulator is a loopback http:// BMC
+            "--password-file", sim.pw if password else os.devnull]
     r = subprocess.run(argv + list(options) + [sim.url, img], capture_output=True, text=True,
                        timeout=120)
     lines = (r.stdout + r.stderr).strip().splitlines()

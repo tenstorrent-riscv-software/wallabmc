@@ -1,0 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * The board validation build of the Atlantis EVB MCU: the board's
+ * devicetree as it is, with the build's additions in the application's
+ * boards/ overlays. A variant does not inherit its board's .dts, so this
+ * one includes it.
+ */
+#include "atlantis_evb_mcu.dts"

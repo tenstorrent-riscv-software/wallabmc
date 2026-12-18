@@ -67,6 +67,21 @@ struct console *console_find(const char *name);
  * rate until it reboots.
  */
 int console_baud_set(struct console *c, uint32_t baud);
+#ifdef CONFIG_APP_BOARD_TEST
+/*
+ * For the test build's console loop (src/board_test.c) alone. Set the
+ * UART's rate alone, as console_baud_set() does before it saves, and
+ * the console's with it: the driver's error, if any.
+ */
+int console_uart_baud(struct console *c, uint32_t baud);
+/*
+ * Hold the rates: no console_baud_set() runs, and so none saves the rates,
+ * until the release. For a test that sets rates it does not keep: -EBUSY,
+ * rather than a wait, when another has them.
+ */
+int console_bauds_hold(void);
+void console_bauds_release(void);
+#endif
 /* Whether the UART reaches the BMC: true without a mux, else when the mux is on its route */
 bool console_connected(const struct console *c);
 ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos);
