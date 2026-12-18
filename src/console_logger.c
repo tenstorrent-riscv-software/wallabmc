@@ -8,7 +8,6 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(console_logger, LOG_LEVEL_INF);
 
-#include <zephyr/zvfs/eventfd.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/net/socket.h>
 #include <zephyr/sys/fdtable.h>
@@ -232,48 +231,6 @@ bool console_connected(const struct console *c)
 
 static uint8_t log_buffers[NCONSOLE][CONFIG_APP_CONSOLE_LOG_SIZE];
 
-static void rx_eventfd_notify(struct console *c)
-{
-#ifdef CONFIG_CONSOLE_BRIDGE
-	zvfs_eventfd_write(c->tcp_out_eventfd, 1);
-#endif
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-	zvfs_eventfd_write(c->ws_out_eventfd, 1);
-#endif
-}
-
-static void tx_eventfd_notify(struct console *c)
-{
-#ifdef CONFIG_CONSOLE_BRIDGE
-	zvfs_eventfd_write(c->tcp_in_eventfd, 1);
-#endif
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-	zvfs_eventfd_write(c->ws_in_eventfd, 1);
-#endif
-}
-
-/* Delay notifying console readers of new data, to coalesce operations */
-#define RX_DELAY_TIME_MS 5
-
-/* Delay notifying console writers of new space, to coalesce operations */
-#define TX_DELAY_TIME_MS 1
-
-static void rx_data_work_fn(struct k_work *work)
-{
-	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-	struct console *c = CONTAINER_OF(dwork, struct console, rx_work);
-
-	rx_eventfd_notify(c);
-}
-
-static void tx_data_work_fn(struct k_work *work)
-{
-	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-	struct console *c = CONTAINER_OF(dwork, struct console, tx_work);
-
-	tx_eventfd_notify(c);
-}
-
 /*
  * The console fd. The ISR raises the fd's k_poll signal, which is what
  * poll() sleeps on for the fd, so a poller is readied from the interrupt
@@ -284,6 +241,8 @@ static void tx_data_work_fn(struct k_work *work)
  * the socket service thread ends itself on a poll that returns nothing.
  */
 static const struct fd_op_vtable console_fd_vtable;
+static ssize_t console_read(struct console *c, uint8_t *data, size_t size, uint64_t *ppos);
+static ssize_t console_write(struct console *c, const uint8_t *data, size_t size);
 
 /* From the ISR: input data or output room has come for the fds polling for it */
 static void console_fd_wake(struct console *c, bool wake_in, bool wake_out)
@@ -413,12 +372,11 @@ static ssize_t console_fd_read_op(void *obj, void *buf, size_t sz)
 	struct console_fd *cfd = obj;
 	ssize_t ret;
 
-	ret = console_read_async(cfd->c, buf, sz, &cfd->pos);
+	ret = console_read(cfd->c, buf, sz, &cfd->pos);
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
 	}
-	console_read_consume(cfd->c, ret, &cfd->pos);
 
 	return ret;
 }
@@ -429,7 +387,7 @@ static ssize_t console_fd_write_op(void *obj, const void *buf, size_t sz)
 	struct console_fd *cfd = obj;
 	ssize_t ret;
 
-	ret = console_write_async(cfd->c, buf, sz);
+	ret = console_write(cfd->c, buf, sz);
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -595,10 +553,6 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 				if (nr < 0 || (size_t)nr < size) /* short/zero reads and -ve errors */
 					break;
 			}
-			if (RX_DELAY_TIME_MS)
-				k_work_schedule(&c->rx_work, K_MSEC(RX_DELAY_TIME_MS));
-			else
-				k_work_schedule(&c->rx_work, K_NO_WAIT);
 		}
 
 		if (uart_irq_tx_ready(dev) > 0) {
@@ -620,10 +574,6 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 					ring_buf_consume(&c->tx_ring_buf, nr);
 				}
 			}
-			if (TX_DELAY_TIME_MS)
-				k_work_schedule(&c->tx_work, K_MSEC(TX_DELAY_TIME_MS));
-			else
-				k_work_schedule(&c->tx_work, K_NO_WAIT);
 		}
 	}
 
@@ -631,14 +581,11 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 }
 
 /*
- * Non-blocking read from *ppos (or later, if the log has scrolled beyond it).
- *
- * Wait for more data by polling the eventfd. Eventfds are only armed after
- * more data comes in, not if there is data remaining, so a reader/poller must
- * not poll expecting a notification due to data available. Polling will work as
- * expected after a short or -EAGAIN read.
+ * Output from *ppos, or from the oldest byte kept when the log has
+ * scrolled past it, *ppos moved on by what was copied: the bytes, or
+ * -EAGAIN when there are none. The reader polls its fd for POLLIN.
  */
-ssize_t console_read_async(struct console *c, uint8_t *data, size_t size, uint64_t *ppos)
+static ssize_t console_read(struct console *c, uint8_t *data, size_t size, uint64_t *ppos)
 {
 	uint64_t pos = *ppos;
 	uint64_t start;
@@ -660,17 +607,9 @@ ssize_t console_read_async(struct console *c, uint8_t *data, size_t size, uint64
 		goto out;
 	}
 
-	if (c->received < c->size) {
-		start = 0;
-	} else {
-		start = c->received - c->size;
-	}
-
-	if (start > pos) {
-		/* lost characters, advance pos */
-		pos = start;
-		*ppos = pos;
-	}
+	start = c->received < c->size ? 0 : c->received - c->size;
+	if (start > pos)
+		pos = start; /* lost characters, advance pos */
 
 	while (copied < size) {
 		off = pos % c->size;
@@ -682,6 +621,7 @@ ssize_t console_read_async(struct console *c, uint8_t *data, size_t size, uint64
 		pos += len;
 		copied += len;
 	}
+	*ppos = pos;
 
 out:
 	k_spin_unlock(&c->rx_lock, key);
@@ -689,24 +629,13 @@ out:
 	return copied ? copied : ret;
 }
 
-void console_read_consume(struct console *c, size_t size, uint64_t *ppos)
-{
-	*ppos += size;
-}
-
 /*
- * Non-blocking write. No atomicity, if the ring buffer fills it can be
- * interleaved with characters from other writers.
- *
- * Returns -EAGAIN if no data could be written (or < nr if fewer bytes than
- * intended were written).
- *
- * Wait for more data by polling the eventfd. Eventfds are only armed after
- * more data is sent, not if there is room remaining, so a writer/poller must
- * not poll expecting a notification due to room available. Poll will work as
- * expected after a short or -EAGAIN write.
+ * Input into the transmit buffer, as much as it has room for: the bytes
+ * taken, or -EAGAIN when it took none. The writer polls its fd for
+ * POLLOUT. No atomicity: when the buffer fills, what a writer offers in
+ * pieces can be interleaved with another's.
  */
-ssize_t console_write_async(struct console *c, const uint8_t *data, size_t size)
+static ssize_t console_write(struct console *c, const uint8_t *data, size_t size)
 {
 	k_spinlock_key_t key;
 	uint32_t ret;
@@ -724,20 +653,6 @@ ssize_t console_write_async(struct console *c, const uint8_t *data, size_t size)
 	uart_irq_tx_enable(c->uart);
 
 	return ret;
-}
-
-int console_seek_end(struct console *c, uint64_t *ppos)
-{
-	k_spinlock_key_t key;
-
-	if (!c->ready)
-		return -ENODEV;
-
-	key = k_spin_lock(&c->rx_lock);
-	*ppos = c->received;
-	k_spin_unlock(&c->rx_lock, key);
-
-	return 0;
 }
 
 /* A console that fails to start is logged and skipped; the others carry on */
@@ -760,22 +675,6 @@ int console_logger_init(void)
 
 		c->size = CONFIG_APP_CONSOLE_LOG_SIZE;
 		sys_slist_init(&c->fds);
-		k_work_init_delayable(&c->rx_work, rx_data_work_fn);
-		k_work_init_delayable(&c->tx_work, tx_data_work_fn);
-#ifdef CONFIG_CONSOLE_BRIDGE
-		c->tcp_in_eventfd = zvfs_eventfd(0, 0);
-		c->tcp_out_eventfd = zvfs_eventfd(0, 0);
-		if (c->tcp_in_eventfd < 0 || c->tcp_out_eventfd < 0)
-			LOG_ERR("%s console: no eventfd for the TCP bridge (%d), see ZVFS_EVENTFD_MAX",
-				c->name, errno);
-#endif
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-		c->ws_in_eventfd = zvfs_eventfd(0, 0);
-		c->ws_out_eventfd = zvfs_eventfd(0, 0);
-		if (c->ws_in_eventfd < 0 || c->ws_out_eventfd < 0)
-			LOG_ERR("%s console: no eventfd for the websocket (%d), see ZVFS_EVENTFD_MAX",
-				c->name, errno);
-#endif
 		ring_buf_init(&c->tx_ring_buf, sizeof(c->tx_buf), c->tx_buf);
 		c->rx_buf = log_buffers[i];
 

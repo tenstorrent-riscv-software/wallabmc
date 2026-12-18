@@ -43,17 +43,6 @@ struct console {
 	/* The console fds open on it, under fd_lock: see struct console_fd */
 	sys_slist_t fds;
 	struct k_spinlock fd_lock;
-
-	struct k_work_delayable rx_work;
-	struct k_work_delayable tx_work;
-#ifdef CONFIG_CONSOLE_BRIDGE
-	int tcp_in_eventfd;
-	int tcp_out_eventfd;
-#endif
-#ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-	int ws_in_eventfd;
-	int ws_out_eventfd;
-#endif
 };
 
 extern struct console consoles[NCONSOLE];
@@ -121,11 +110,6 @@ void console_bauds_release(void);
 #endif
 /* Whether the UART reaches the BMC: true without a mux, else when the mux is on its route */
 bool console_connected(const struct console *c);
-ssize_t console_read_async(struct console *c, uint8_t *data, size_t size, uint64_t *ppos);
-void console_read_consume(struct console *c, size_t size, uint64_t *ppos);
-int console_seek_end(struct console *c, uint64_t *ppos);
-ssize_t console_write_async(struct console *c, const uint8_t *data, size_t size);
-
 /* The path of the console's websocket, with APP_WEB_TERMINAL_HOST_SERIAL */
 const char *console_ws_path(const struct console *c);
 

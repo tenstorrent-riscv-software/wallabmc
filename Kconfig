@@ -537,27 +537,26 @@ config NET_MAX_CONN
 	default $(add, 11, $(mul, 2, $(N_JTAGS)), $(mul, 3, $(N_CONSOLES)), $(N_HTTP_CLIENTS))
 
 # Zephyr sizes the fd table from what its own subsystems ask for; this is a
-# floor under it for the servers' sockets, websockets and eventfds.
+# floor under it for the servers' sockets, websockets, eventfds and the
+# console fds, one per host console for its TCP bridge and one for its
+# websocket.
 config ZVFS_OPEN_MAX
 	int
 	default 48
 
-# These two are sized for the TCP daemons as well as the web server, since
-# a build can have the daemons without it.
 config ZVFS_EVENTFD_MAX
 	int
-	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
+	depends on HTTP_SERVER || JTAG
 	# Four for the HTTP server, the socket service thread and the shell,
-	# two per host console for its TCP bridge and two for its websocket,
-	# one to wake each for console output and one for room for its input,
-	# one per host console for the websocket's own wakes, and one per JTAG
-	# chain for its websocket.
-	default $(add, 4, $(mul, 5, $(N_CONSOLES)), $(N_JTAGS)) if APP_WEB_TERMINAL_HOST_SERIAL && CONSOLE_BRIDGE
-	default $(add, 4, $(mul, 3, $(N_CONSOLES)), $(N_JTAGS))
+	# and one per host console and per JTAG chain for its websocket: the
+	# keepalive's wakes, and the turns it asks for itself.
+	default $(add, 4, $(N_CONSOLES), $(N_JTAGS))
 
 # The largest single poll() across the server threads, counting only the
 # active (non-negative) entries. Too few and the poll fails once enough is
-# connected, and the server closes every connection and starts again.
+# connected, and the server closes every connection and starts again. This
+# is sized for the TCP daemons as well as the web server, since a build can
+# have the daemons without it.
 #  - The HTTP server polls its stop eventfd, the listening socket of each
 #    service (src/http.c has two with APP_HTTPS) and every client.
 #  - The socket service thread polls, in one call, three for each host
@@ -566,18 +565,18 @@ config ZVFS_EVENTFD_MAX
 #    on in one of the two), and the eventfd that wakes it again; two for
 #    each JTAG chain (its websocket and the eventfd that wakes it again),
 #    two for the shell's, one for the DNS resolver and its own eventfd.
-#  - The console TCP daemon polls a listener, a client and two eventfds per
-#    console, for console output and for room for the client's input; the
-#    JTAG TCP daemon polls a listener and a client per chain.
+#  - The console TCP daemon polls a listener per console, and its client
+#    and the console fd, which take two between them as above; the JTAG
+#    TCP daemon polls a listener and a client per chain.
 config ZVFS_POLL_MAX
 	int
 	depends on HTTP_SERVER || CONSOLE_BRIDGE || JTAG
 	default $(max, 12, $(add, 3, $(mul, 2, $(N_HTTP_CLIENTS))), \
 		       $(add, 4, $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))), \
-		       $(mul, 4, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))) if APP_HTTPS
+		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))) if APP_HTTPS
 	default $(max, 12, $(add, 2, $(N_HTTP_CLIENTS)), \
 		       $(add, 4, $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS))), \
-		       $(mul, 4, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
+		       $(mul, 3, $(N_CONSOLES)), $(mul, 2, $(N_JTAGS)))
 
 # Zephyr sizes the websocket pool by SHELL_WEBSOCKET_BACKEND_COUNT, two.
 # Each host console and each JTAG chain served on a websocket needs one too,
@@ -876,8 +875,6 @@ config CONSOLE_BRIDGE
 	default n if APP_WEB_TERMINAL_HOST_SERIAL
 	default y
 	depends on APP_CONSOLE_LOGGER
-	# The console logger wakes the bridge through an eventfd
-	select ZVFS_EVENTFD
 	help
 	  Serve each host console raw on a TCP port, 22 for the first console
 	  and the next port for the next, with no authentication. Off by
