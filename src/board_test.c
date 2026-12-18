@@ -13,9 +13,11 @@
 #include <zephyr/shell/shell_string_conv.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/uart.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "jtag.h"
 #include "console_logger.h"
@@ -152,29 +154,29 @@ SHELL_CMD_REGISTER(jtag, &sub_jtag_cmds, "JTAG chain tests", NULL);
 #ifdef CONFIG_APP_CONSOLE_LOGGER
 
 /*
- * The pattern into the console, in the pieces its transmit buffer takes:
- * a write that took part is given that part's time on the wire before
- * the rest is offered, and one that took none, the buffer full, a
- * moment, up to the time the whole takes on the wire and 200 ms more,
+ * The pattern into the console's fd, in the pieces its transmit buffer
+ * takes: a write that took part is given that part's time on the wire
+ * before the rest is offered, and one that took none, the buffer full,
+ * a moment, up to the time the whole takes on the wire and 200 ms more,
  * then -ETIMEDOUT: a transmitter that never moves must not keep the
- * shell. The bytes taken, or the error.
+ * shell. The bytes taken, or -errno.
  */
-static ssize_t console_write_all(struct console *c, const uint8_t *buf, size_t n, unsigned long baud)
+static ssize_t console_write_all(int fd, const uint8_t *buf, size_t n, unsigned long baud)
 {
 	k_timepoint_t end = sys_timepoint_calc(K_MSEC(200 + (n * 10 * 1000) / baud));
 	size_t done = 0;
 
 	while (done < n) {
-		ssize_t rc = console_write_async(c, buf + done, n - done);
+		ssize_t rc = write(fd, buf + done, n - done);
 
-		if (rc == -EAGAIN || rc == 0) {
+		if (rc < 0 && errno == EAGAIN) {
 			if (sys_timepoint_expired(end))
 				return -ETIMEDOUT;
 			k_msleep(1);
 			continue;
 		}
 		if (rc < 0)
-			return rc;
+			return -errno;
 		done += rc;
 		if (done < n)
 			k_msleep(1 + (rc * 10 * 1000) / baud);
@@ -204,7 +206,8 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 	bool to_mux = false, to_baud = false;
 	char errs[48] = "";
 	int err = 0;
-	uint64_t pos;
+	struct console_fd cfd, cfd_to;
+	int fd = -1, fd_to = -1;
 	uint32_t saved, saved_to;
 	int rc, wrong = 0;
 
@@ -272,6 +275,20 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 		to_baud = true;
 	}
 
+	/* The pattern goes in by the sending console's fd and comes back out of the receiving one's */
+	fd = console_fd_open(&cfd, c);
+	if (fd < 0) {
+		shell_error(sh, "%s: no console fd (err=%d), see ZVFS_OPEN_MAX", c->name, fd);
+		rc = fd;
+		goto back;
+	}
+	fd_to = to == c ? fd : console_fd_open(&cfd_to, to);
+	if (fd_to < 0) {
+		shell_error(sh, "%s: no console fd (err=%d), see ZVFS_OPEN_MAX", to->name, fd_to);
+		rc = fd_to;
+		goto back;
+	}
+
 	for (unsigned long i = 0; i < n; i++)
 		pattern[i] = 0x55 ^ (uint8_t)(i * 29);
 	uart_err_check(to->uart); /* the flags from before, dropped */
@@ -279,29 +296,27 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 		ssize_t got;
 		int e;
 
-		console_seek_end(to, &pos);
-		rc = console_write_all(c, pattern, n, baud);
+		(void)lseek(fd_to, 0, SEEK_END); /* what comes back is what follows the newest output */
+		rc = console_write_all(fd, pattern, n, baud);
 		if (rc < 0)
 			break;
 		sent += rc;
 		/* The bytes' time on the wire and back into the ring, and some */
 		k_msleep(20 + 2 * (n * 10 * 1000) / baud);
-		got = console_read_async(to, back, n, &pos);
-		if (got == -EAGAIN)
+		got = read(fd_to, back, n);
+		if (got < 0 && errno == EAGAIN)
 			got = 0; /* nothing back: the totals say */
 		if (got < 0) {
-			rc = got;
+			rc = -errno;
 			break;
 		}
-		console_read_consume(to, got, &pos);
 		back_n += got;
 		for (ssize_t i = 0; i < got; i++) {
 			if (back[i] != pattern[i])
 				wrong++;
 		}
 		/* What follows the pattern is wrong too: count it, not skip it */
-		while ((got = console_read_async(to, back, n, &pos)) > 0) {
-			console_read_consume(to, got, &pos);
+		while ((got = read(fd_to, back, n)) > 0) {
 			back_n += got;
 			wrong += got;
 		}
@@ -324,6 +339,10 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 	if (rc >= 0 && (back_n != sent || wrong || err > 0))
 		rc = -EIO;
 back:
+	if (fd_to >= 0 && fd_to != fd)
+		close(fd_to);
+	if (fd >= 0)
+		close(fd);
 	/* A rate not put back is a failure of the test, whatever the pattern did */
 	if (console_uart_baud(c, saved)) {
 		shell_error(sh, "%s: could not put %u baud back", c->name, saved);
