@@ -34,9 +34,9 @@ words.
 | Step | Command | What it does | Writes to the card |
 | --- | --- | --- | --- |
 | [Before you start](#before-you-start) | | Questions to ask, the BMC's console, and what you need | |
-| [1](#step-1-power-the-slot-and-measure) | `scripts/bringup/test-sd.py --tty TTY BMC hold` | Powers the slot and turns the mux to the BMC for a minute, so that you can measure the board. Needs no card | no |
-| [2](#step-2-check-that-a-card-answers) | `scripts/bringup/test-sd.py --tty TTY BMC probe` | Checks that a card answers: once in the first look, then three more times | no |
-| [3](#step-3-run-the-validation) | `scripts/bringup/test-sd.py --tty TTY BMC` | The validation: about three minutes by its own estimate. It asks before it writes | **yes** |
+| [1](#step-1-power-the-slot-and-measure) | `scripts/bringup/test-sd.py -k --tty TTY BMC hold` | Powers the slot and turns the mux to the BMC for a minute, so that you can measure the board. Needs no card | no |
+| [2](#step-2-check-that-a-card-answers) | `scripts/bringup/test-sd.py -k --tty TTY BMC probe` | Checks that a card answers: once in the first look, then three more times | no |
+| [3](#step-3-run-the-validation) | `scripts/bringup/test-sd.py -k --tty TTY BMC` | The validation: about three minutes by its own estimate. It asks before it writes | **yes** |
 | [4](#step-4-read-the-card-in-another-reader) | `sudo scripts/bringup/test-sd.py --check-card /dev/sdX` | With the card in a card reader on your computer: checks that the card holds the data that the BMC was sent | no |
 | [5](#step-5-have-the-soc-read-a-card) | `scripts/sd-write.py --insecure BMC os.img`, then power the host on | Writes a real image. The SoC must then read it | **yes** |
 
@@ -50,8 +50,9 @@ In the commands on this page:
 | `logs/BOARD` | A directory of your choice for the logs, one for each board, such as `logs/slt-1`. The test makes it |
 
 Run the commands from the top of a checkout of this repository. The
-test does not check the BMC's certificate, and it looks a name up
-once, at the start.
+test checks the BMC's certificate as the writer does, so a bench BMC's
+self-signed one needs `-k`, or `--cafile` with the CA that signed it;
+and it looks a name up once, at the start.
 
 Every run against a BMC ends with one line that starts `=== PASS`,
 `=== FAIL`, `=== INCOMPLETE`, `=== NOT READY` or, after Ctrl-C,
@@ -214,14 +215,14 @@ close the terminal program: the run needs the port to itself. On a
 first board, keep its logs:
 
 ```
-$ scripts/bringup/test-sd.py --tty TTY --log-dir logs/BOARD BMC hold:300
+$ scripts/bringup/test-sd.py -k --tty TTY --log-dir logs/BOARD BMC hold:300
 ```
 
 `hold:300` holds the slot for five minutes, which is enough for the
 measurements. If the answer to question 1 gave a shorter limit, put a
 number of seconds under it in place of `300`. `hold` alone holds it
 for a minute. The option `--log-dir` can be left out: the shortest
-form of the command is `scripts/bringup/test-sd.py --tty TTY BMC hold`.
+form of the command is `scripts/bringup/test-sd.py -k --tty TTY BMC hold`.
 The run asks for the BMC's admin password.
 
 While the slot is held, the run shows one line and draws it again as
@@ -306,7 +307,7 @@ Things to know:
 Have the answer to question 2 first, and put a card in slot S2.
 
 ```
-$ scripts/bringup/test-sd.py --tty TTY --log-dir logs/BOARD BMC probe
+$ scripts/bringup/test-sd.py -k --tty TTY --log-dir logs/BOARD BMC probe
 ```
 
 The run takes its first look and then probes the card three more
@@ -331,11 +332,11 @@ the pull-ups off again. The second question of
 ## Step 3: run the validation
 
 ```
-$ scripts/bringup/test-sd.py --tty TTY --log-dir logs/BOARD BMC
+$ scripts/bringup/test-sd.py -k --tty TTY --log-dir logs/BOARD BMC
 ```
 
 Without the log directory the command is
-`scripts/bringup/test-sd.py --tty TTY BMC`.
+`scripts/bringup/test-sd.py -k --tty TTY BMC`.
 
 The run has four parts.
 
@@ -526,9 +527,8 @@ question 3 of [Questions to ask first](#questions-to-ask-first).
 
    `pw.txt` is a file whose one line is the BMC's admin password:
    without that option the tool asks for it. `os.img` is the image.
-   `--insecure` is needed because this tool, unlike the test,
-   checks the BMC's certificate, and a new BMC has one that it made
-   itself. The last line that the tool prints is `ok, crc32` and a
+   `--insecure` is needed, as `-k` is for the test, because a new BMC
+   has a certificate that it made itself. The last line that the tool prints is `ok, crc32` and a
    number. The image takes the same path to the card as the test's
    data, and the BMC reads the card back and compares.
    [Writing an SD card](../README.md#writing-an-sd-card) in the README
@@ -805,10 +805,10 @@ No test here checks these:
 
 ```
 $ scripts/bringup/test-sd.py --list
-$ scripts/bringup/test-sd.py --tty TTY BMC patterns big:1024
-$ scripts/bringup/test-sd.py --tty TTY --yes --password-file pw.txt --log-dir logs/BOARD BMC
-$ scripts/bringup/test-sd.py --tty TTY BMC firmware
-$ scripts/bringup/test-sd.py --tty TTY BMC all
+$ scripts/bringup/test-sd.py -k --tty TTY BMC patterns big:1024
+$ scripts/bringup/test-sd.py -k --tty TTY --yes --password-file pw.txt --log-dir logs/BOARD BMC
+$ scripts/bringup/test-sd.py -k --tty TTY BMC firmware
+$ scripts/bringup/test-sd.py -k --tty TTY BMC all
 ```
 
 - **Tests by name.** Tests that are written after the address run in

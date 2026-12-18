@@ -382,7 +382,7 @@ differs. No test makes the firmware end a job with `flash mux held`
 or `flash mux not routed` either: each was made to happen by hand,
 on QEMU, on 2026-12-17.
 
-With a board, run `scripts/bringup/test-nor.py --tty TTY BMC firmware`.
+With a board, run `scripts/bringup/test-nor.py -k --tty TTY BMC firmware`.
 `BMC` is the BMC's address and `TTY` its serial console, where the
 test types the shell's `nor` commands. [nor-slt.md](nor-slt.md) says
 what the run needs and how to read its result, and

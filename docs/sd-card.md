@@ -259,7 +259,7 @@ test: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#sd-card-writer)
 has both lines. That build has no TLS, so neither QEMU test sends a
 card image over HTTPS.
 
-With a board, run `scripts/bringup/test-sd.py --tty TTY BMC firmware`.
+With a board, run `scripts/bringup/test-sd.py -k --tty TTY BMC firmware`.
 `BMC` is the BMC's address and `TTY` its serial console, where the
 test types the shell's `sd` commands. [sd-slt.md](sd-slt.md) says what
 the run needs and how to read its result, and

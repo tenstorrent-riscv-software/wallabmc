@@ -175,10 +175,10 @@ What is different on this bench:
 
 ```
 $ scripts/bringup/test-sd.py --list
-$ scripts/bringup/test-sd.py --nucleo --password-file pw.txt --tty TTY BMC
-$ scripts/bringup/test-sd.py --nucleo --password-file pw.txt --tty TTY --log-dir logs BMC firmware
-$ scripts/bringup/test-sd.py --nucleo --password-file pw.txt --tty TTY --log-dir logs BMC all
-$ scripts/bringup/test-sd.py --nucleo --password-file pw.txt --tty TTY BMC big:1024,5
+$ scripts/bringup/test-sd.py -k --nucleo --password-file pw.txt --tty TTY BMC
+$ scripts/bringup/test-sd.py -k --nucleo --password-file pw.txt --tty TTY --log-dir logs BMC firmware
+$ scripts/bringup/test-sd.py -k --nucleo --password-file pw.txt --tty TTY --log-dir logs BMC all
+$ scripts/bringup/test-sd.py -k --nucleo --password-file pw.txt --tty TTY BMC big:1024,5
 ```
 
 | Line | What it runs |

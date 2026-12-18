@@ -459,7 +459,7 @@ writes nothing. ``<tty>`` is the BMC's serial console, where the test
 types the shell's ``sd`` commands:
 
 ```
-scripts/bringup/test-sd.py --tty <tty> <bmc> hold
+scripts/bringup/test-sd.py -k --tty <tty> <bmc> hold
 ```
 
 ### Writing the boot flash
@@ -527,7 +527,7 @@ writes nothing. ``<tty>`` is the BMC's serial console, where the test
 types the shell's ``nor`` commands:
 
 ```
-scripts/bringup/test-nor.py --tty <tty> <bmc> hold
+scripts/bringup/test-nor.py -k --tty <tty> <bmc> hold
 ```
 
 ## Contributing

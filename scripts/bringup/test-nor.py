@@ -63,7 +63,9 @@ says how a change to src/nor.c is tested.
 BMC is the host name or address of the board's BMC. It is taken as https,
 or http when nothing answers on port 443, and so is https:// or http:// in
 front; http needs --insecure, as the password then crosses the network in
-the clear. Its certificate is not checked. The admin password comes from the file of --password-file, or is asked for.
+the clear. An https BMC's certificate is checked against the system's CAs,
+or the CA of --cafile, unless -k says not to, as nor-write.py checks it. The
+admin password comes from the file of --password-file, or is asked for.
 
 Before anything is written the run takes a first look. It checks that the
 BMC answers and has the boot flash writer, that the host is off and the
@@ -149,6 +151,11 @@ PAGE = 256
 PIECE = 3072
 # What a request to the BMC can die of
 NETERR = (OSError, http.client.HTTPException, ValueError)
+
+
+def tls_options():
+    """The writer's options for the BMC's certificate, as this run has them."""
+    return (["--insecure"] if X.insecure else []) + (["--cafile", X.cafile] if X.cafile else [])
 # The flash of an Atlantis SLT, an MX25L12833F: its ID and its bytes
 SLT = ("c2 20 18", 16 * MIB)
 # The job errors of a sector that did not take its data. A pass over the
@@ -189,6 +196,7 @@ class Ctx:
 
 X = Ctx()
 X.insecure = False
+X.cafile = None
 
 
 def clock(seconds):
@@ -495,18 +503,35 @@ ERRORS = {
 }
 
 
+class Https(http.client.HTTPSConnection):
+    """A connection to the address the BMC's name gave, with the certificate checked against
+    the name, as a connection by the name would check it."""
+
+    def __init__(self, addr, port, name, ctx, timeout):
+        super().__init__(addr, port, timeout=timeout, context=ctx)
+        self.name = name
+        self.ctx = ctx
+
+    def connect(self):
+        http.client.HTTPConnection.connect(self)
+        self.sock = self.ctx.wrap_socket(self.sock, server_hostname=self.name)
+
+
 class Bmc:
-    def __init__(self, url, addr, password):
+    def __init__(self, url, addr, password, name=None, insecure=False, cafile=None):
         u = urllib.parse.urlsplit(url)
         self.addr = addr
+        self.name = name or addr
         self.port = u.port or (443 if u.scheme == "https" else 80)
         self.auth = "Basic " + base64.b64encode(b"admin:" + password.encode()).decode()
         self.ctx = None
         if u.scheme == "https":
-            # A BMC on a bench has a self-signed certificate
-            self.ctx = ssl.create_default_context()
-            self.ctx.check_hostname = False
-            self.ctx.verify_mode = ssl.CERT_NONE
+            # Checked against the system's CAs, or the one given: a BMC on a bench has a
+            # self-signed certificate, which -k accepts
+            self.ctx = ssl.create_default_context(cafile=cafile)
+            if insecure:
+                self.ctx.check_hostname = False
+                self.ctx.verify_mode = ssl.CERT_NONE
         self.keep = None
         self.asking = threading.RLock()     # one request on keep at a time
         self.said = None        # the shell's line for the job that was typed last
@@ -516,8 +541,7 @@ class Bmc:
     def connection(self, timeout=20):
         if self.ctx is None:
             return http.client.HTTPConnection(self.addr, self.port, timeout=timeout)
-        return http.client.HTTPSConnection(self.addr, self.port, timeout=timeout,
-                                           context=self.ctx)
+        return Https(self.addr, self.port, self.name, self.ctx, timeout)
 
     def req(self, method, path, body=None, auth=True, timeout=20):
         headers = {}
@@ -1308,9 +1332,10 @@ def t_client(arg):
             f.write(data)
         with open(os.open(pw, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
             f.write(X.password + "\n")
-        # The address the name gave at the start, as every other request
-        url = f"{urllib.parse.urlsplit(X.url).scheme}://{X.host}:{X.port}"
-        cmd = [sys.executable, NOR_WRITE, "--insecure", "--password-file", pw,
+        # The name, which the writer checks the certificate against; with -k, the address the name
+        # gave at the start, as every other request
+        url = f"{urllib.parse.urlsplit(X.url).scheme}://{X.host if X.insecure else X.name}:{X.port}"
+        cmd = [sys.executable, NOR_WRITE, *tls_options(), "--password-file", pw,
                "--offset", hex(offset), url, img]
         X.dirty = True
         for which in ("first", "second"):
@@ -2101,6 +2126,14 @@ ADVICE = {
              "port 80: the address alone asks 443, then 80, and `http://{name}` asks 80 alone, "
              "which needs --insecure either way."],
         see="docs/nor-slt.md, Before you start"),
+    "certificate": dict(
+        means="The BMC's certificate is not one the system's CAs, or the CA of --cafile, signed, or "
+              "it is not for the name {name}.",
+        slt=["A new BMC has a certificate that it made itself: -k takes it unchecked, as the "
+             "password then goes to whatever answers at {host}.",
+             "A BMC with a certificate from your own CA takes --cafile with that CA's certificate, "
+             "and its name, not its address, so that the certificate's name can be checked."],
+        see="docs/https-certificates.md"),
     "login": dict(
         means="The BMC answers and does not take the password (HTTP 401). The endpoints of "
               "the boot flash writer need the login of the user admin, as Redfish does.",
@@ -2589,6 +2622,9 @@ def first_look(told, names):
     reason to stop: its Fail is left in X.cold."""
     try:
         code, out = X.bmc.req("GET", "/nor")
+    except ssl.SSLCertVerificationError as e:
+        raise Setup("certificate", f"{X.name} answers on port {X.port} with a certificate that does "
+                    f"not verify: {e.verify_message}") from None
     except NETERR as e:
         refused = isinstance(e, ConnectionRefusedError)
         raise Setup("refused" if refused else "unreachable",
@@ -2786,7 +2822,11 @@ def main():
     ap.add_argument("--password-file", metavar="F",
                     help="file with the admin password; without it, asked for")
     ap.add_argument("-k", "--insecure", action="store_true",
-                    help="allow an http:// BMC: the password is sent in the clear")
+                    help="reach the BMC insecurely: over http, the password in the\n"
+                         "clear, or over https without checking its certificate")
+    ap.add_argument("--cafile", metavar="PEM",
+                    help="the CA certificate to check the BMC's against, in place\n"
+                         "of the system's")
     ap.add_argument("--tty", metavar="DEV",
                     help="the BMC's serial console: the shell's nor commands are\n"
                          "typed there, and what the BMC prints is read")
@@ -2870,6 +2910,7 @@ def main():
         ap.error(f"{a.bmc}: http:// sends the admin password in the clear: "
                  "give --insecure if that is meant")
     X.insecure = a.insecure
+    X.cafile = a.cafile
     if not a.tty:
         ap.error("the BMC's serial console is missing: a probe, a hold and an abort are "
                  "typed there, --tty DEV names it")
@@ -2936,7 +2977,7 @@ def main():
             raise Setup("name", f"{X.name}: {getattr(e, 'strerror', None) or e}") from None
         if X.host != X.name:
             told.append(f"{X.name} is {X.host}")
-        X.bmc = Bmc(X.url, X.host, X.password)
+        X.bmc = Bmc(X.url, X.host, X.password, X.name, X.insecure, X.cafile)
         try:
             X.con = Console(X.tty, os.path.join(X.log_dir, "test-nor-console.log"))
         except ImportError:
