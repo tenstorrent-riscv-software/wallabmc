@@ -157,8 +157,7 @@ SHELL_CMD_REGISTER(jtag, &sub_jtag_cmds, "JTAG chain tests", NULL);
  * the rest is offered, and one that took none, the buffer full, a
  * moment, up to the time the whole takes on the wire and 200 ms more,
  * then -ETIMEDOUT: a transmitter that never moves must not keep the
- * shell. One write takes it all where console_write() waits for the
- * UART. The bytes taken, or the error.
+ * shell. The bytes taken, or the error.
  */
 static ssize_t console_write_all(struct console *c, const uint8_t *buf, size_t n, unsigned long baud)
 {
@@ -166,7 +165,7 @@ static ssize_t console_write_all(struct console *c, const uint8_t *buf, size_t n
 	size_t done = 0;
 
 	while (done < n) {
-		ssize_t rc = console_write(c, buf + done, n - done);
+		ssize_t rc = console_write_async(c, buf + done, n - done);
 
 		if (rc == -EAGAIN || rc == 0) {
 			if (sys_timepoint_expired(end))
@@ -287,18 +286,22 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 		sent += rc;
 		/* The bytes' time on the wire and back into the ring, and some */
 		k_msleep(20 + 2 * (n * 10 * 1000) / baud);
-		got = console_read(to, back, n, &pos);
+		got = console_read_async(to, back, n, &pos);
+		if (got == -EAGAIN)
+			got = 0; /* nothing back: the totals say */
 		if (got < 0) {
 			rc = got;
 			break;
 		}
+		console_read_consume(to, got, &pos);
 		back_n += got;
 		for (ssize_t i = 0; i < got; i++) {
 			if (back[i] != pattern[i])
 				wrong++;
 		}
 		/* What follows the pattern is wrong too: count it, not skip it */
-		while ((got = console_read(to, back, n, &pos)) > 0) {
+		while ((got = console_read_async(to, back, n, &pos)) > 0) {
+			console_read_consume(to, got, &pos);
 			back_n += got;
 			wrong += got;
 		}

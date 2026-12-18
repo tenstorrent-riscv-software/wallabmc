@@ -8,6 +8,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/spinlock.h>
+#include <zephyr/sys/ring_buffer.h>
 #include <sys/types.h>
 
 #ifdef CONFIG_APP_CONSOLE_LOGGER
@@ -15,6 +16,8 @@
 #define NCONSOLE DT_NUM_INST_STATUS_OKAY(wallabmc_console_uart)
 
 struct mux;
+
+#define CONSOLE_TX_BUF_SIZE 64
 
 /* One wallabmc,console-uart devicetree node */
 struct console {
@@ -30,23 +33,21 @@ struct console {
 	int size;
 	struct k_spinlock rx_lock;
 
-	/* TX is serialized by tx_mutex; tx_done is given by the IRQ when
-	 * the pending buffer has been fully pushed to the FIFO.
-	 */
-	struct k_mutex tx_mutex;
-	struct k_sem tx_done;
-	const uint8_t *tx_buf;
-	size_t tx_len;
-	size_t tx_pos;
+	uint8_t tx_buf[CONSOLE_TX_BUF_SIZE];
+	struct ring_buf tx_ring_buf;
+	struct k_spinlock tx_lock;
 
-	uint8_t *buf;
+	uint8_t *rx_buf;
 
 	struct k_work_delayable rx_work;
+	struct k_work_delayable tx_work;
 #ifdef CONFIG_CONSOLE_BRIDGE
-	int tcp_eventfd;
+	int tcp_in_eventfd;
+	int tcp_out_eventfd;
 #endif
 #ifdef CONFIG_APP_WEB_TERMINAL_HOST_SERIAL
-	int ws_eventfd;
+	int ws_in_eventfd;
+	int ws_out_eventfd;
 #endif
 };
 
@@ -84,9 +85,10 @@ void console_bauds_release(void);
 #endif
 /* Whether the UART reaches the BMC: true without a mux, else when the mux is on its route */
 bool console_connected(const struct console *c);
-ssize_t console_read(struct console *c, uint8_t *buf, size_t size, uint64_t *ppos);
+ssize_t console_read_async(struct console *c, uint8_t *data, size_t size, uint64_t *ppos);
+void console_read_consume(struct console *c, size_t size, uint64_t *ppos);
 int console_seek_end(struct console *c, uint64_t *ppos);
-ssize_t console_write(struct console *c, const uint8_t *buf, size_t size);
+ssize_t console_write_async(struct console *c, const uint8_t *data, size_t size);
 
 /* The path of the console's websocket, with APP_WEB_TERMINAL_HOST_SERIAL */
 const char *console_ws_path(const struct console *c);

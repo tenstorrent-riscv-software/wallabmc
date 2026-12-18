@@ -144,7 +144,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 			ws_end_client_connection(ws);
 		return;
 	}
-	/* See zvfs_eventfd_write comment in console_bridge_ws.c */
+	/* Come back for what may be behind the frame, see the poll comment above */
 	zvfs_eventfd_write(ws->eventfd, 1);
 	if (rc == 0)
 		return;
