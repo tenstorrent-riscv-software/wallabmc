@@ -8,7 +8,6 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(console_bridge, LOG_LEVEL_INF);
 
-#include <zephyr/zvfs/eventfd.h>
 #include <zephyr/posix/fcntl.h>
 #include <zephyr/net/socket.h>
 #include <errno.h>
@@ -36,15 +35,16 @@ BUILD_ASSERT(CONFIG_SHELL_TELNET_PORT < CONSOLE_BRIDGE_PORT ||
  * which neither waits for the UART nor for the client: what the client
  * sent that the console has no room for yet waits in in[], and the
  * client is not read again until it has gone; what the console said
- * that the client did not take is read again from the console's log.
- * pos is how far the client has read through the log.
+ * that the client did not take is seeked back to in the console fd,
+ * whose position is how far the client has read through the log.
  */
 struct bridge {
 	struct console *c;
 	uint16_t listen_port;
 	int client_fd;
 	int listen_fd;
-	uint64_t pos;
+	int console_fd;
+	struct console_fd cfd;
 	uint8_t in[CONSOLE_BRIDGE_BUF_SIZE];
 	uint8_t in_nr;
 	uint8_t in_pos;
@@ -57,16 +57,16 @@ static struct k_thread console_thread;
 static int nr_consoles_enabled;
 
 /*
- * Per console: the listen fd, the client fd, the eventfd that wakes the
- * poll for console output, polled while the client has taken all there
- * was, and the eventfd that wakes it for room in the console, polled
- * while in[] holds input the console had no room for.
+ * Per console: the listen fd, the client fd and the console fd, polled
+ * for POLLIN, console output, while the client has taken all there was,
+ * and for POLLOUT, room in the console, while in[] holds input the
+ * console had no room for. Both are levels: what there is, the next
+ * poll returns at once.
  */
-#define POLL_GROUPS 4
+#define POLL_GROUPS 3
 static struct zsock_pollfd poll_fds[NCONSOLE * POLL_GROUPS];
 static struct zsock_pollfd *poll_fds_client;
 static struct zsock_pollfd *poll_fds_console;
-static struct zsock_pollfd *poll_fds_room;
 static int nr_poll_fds = NCONSOLE * POLL_GROUPS;
 
 static void console_handle_listen(int i, short revents)
@@ -99,9 +99,9 @@ static void console_handle_listen(int i, short revents)
 		return;
 	}
 
-	/* Without the eventfds nothing would wake the daemon for output or room */
-	if (c->tcp_out_eventfd < 0 || c->tcp_in_eventfd < 0) {
-		LOG_ERR("%s: no eventfds, refusing the TCP client", c->name);
+	/* Without the console fd nothing would wake the daemon for output or room */
+	if (b->console_fd < 0) {
+		LOG_ERR("%s: no console fd, refusing the TCP client", c->name);
 		close(client_fd);
 		return;
 	}
@@ -113,14 +113,14 @@ static void console_handle_listen(int i, short revents)
 
 	LOG_INF("%s: client connected on TCP port %u", c->name, b->listen_port);
 
-	/* Set active client */
-	console_seek_end(c, &b->pos);
+	/* Set active client, at the console's newest output */
+	(void)lseek(b->console_fd, 0, SEEK_END);
 	b->in_nr = 0;
 	b->client_fd = client_fd;
 	poll_fds_client[i].fd = client_fd;
 	poll_fds_client[i].events = ZSOCK_POLLIN | ZSOCK_POLLPRI | ZSOCK_POLLERR | ZSOCK_POLLHUP;
-	poll_fds_console[i].fd = c->tcp_out_eventfd;
-	poll_fds_room[i].fd = -1;
+	poll_fds_console[i].fd = b->console_fd;
+	poll_fds_console[i].events = ZSOCK_POLLIN;
 }
 
 static void console_disconnect(int i)
@@ -133,14 +133,13 @@ static void console_disconnect(int i)
 	b->in_nr = 0;
 	poll_fds_client[i].fd = -1;
 	poll_fds_console[i].fd = -1;
-	poll_fds_room[i].fd = -1;
 }
 
 /*
  * What the client sent, into the console: one read of the client when
  * in[] is empty, then as much of in[] as the console has room for. The
- * client is polled for more once in[] has gone, the room eventfd while
- * some is left. -1 ends the client.
+ * client is polled for more once in[] has gone, the console for room
+ * while some is left. -1 ends the client.
  */
 static int console_write_client(int i)
 {
@@ -149,7 +148,7 @@ static int console_write_client(int i)
 	ssize_t rc;
 
 	poll_fds_client[i].events &= ~ZSOCK_POLLIN;
-	poll_fds_room[i].fd = -1;
+	poll_fds_console[i].events &= ~ZSOCK_POLLOUT;
 
 	if (b->in_nr == 0) {
 		rc = recv(b->client_fd, b->in, sizeof(b->in), MSG_DONTWAIT);
@@ -169,19 +168,19 @@ static int console_write_client(int i)
 		b->in_nr = rc;
 	}
 
-	rc = console_write_async(c, b->in + b->in_pos, b->in_nr);
+	rc = write(b->console_fd, b->in + b->in_pos, b->in_nr);
 	if (rc < 0) {
-		if (rc != -EAGAIN) {
-			LOG_WRN("%s console: write error: %d", c->name, (int)rc);
+		if (errno != EAGAIN) {
+			LOG_WRN("%s console: write error: %d", c->name, errno);
 			return -1;
 		}
-		poll_fds_room[i].fd = c->tcp_in_eventfd;
+		poll_fds_console[i].events |= ZSOCK_POLLOUT;
 		return 0;
 	}
 	b->in_pos += rc;
 	b->in_nr -= rc;
 	if (b->in_nr)
-		poll_fds_room[i].fd = c->tcp_in_eventfd;
+		poll_fds_console[i].events |= ZSOCK_POLLOUT;
 	else
 		poll_fds_client[i].events |= ZSOCK_POLLIN;
 
@@ -190,11 +189,11 @@ static int console_write_client(int i)
 
 /*
  * What the console said, to the client: one buffer from the log, sent as
- * far as the client takes it, the rest left in the log to be read again
- * when the client is writable. The output eventfd is polled once the
- * client has it all; a full buffer means there may be more, so the
- * eventfd is poked for another pass once the other consoles have had
- * theirs. -1 ends the client.
+ * far as the client takes it, the rest seeked back to in the log to be
+ * read again when the client is writable. The console is polled for output once the
+ * client has it all; a full buffer means there may be more, which the
+ * next poll returns at once, once the other consoles have had their
+ * pass. -1 ends the client.
  */
 static int console_read_client(int i)
 {
@@ -204,15 +203,14 @@ static int console_read_client(int i)
 	ssize_t nr, rc;
 
 	poll_fds_client[i].events &= ~ZSOCK_POLLOUT;
-	poll_fds_console[i].fd = -1;
+	poll_fds_console[i].events |= ZSOCK_POLLIN;
 
-	nr = console_read_async(c, buf, sizeof(buf), &b->pos);
+	nr = read(b->console_fd, buf, sizeof(buf));
 	if (nr < 0) {
-		if (nr != -EAGAIN) {
-			LOG_WRN("%s console: read error: %d", c->name, (int)nr);
+		if (errno != EAGAIN) {
+			LOG_WRN("%s console: read error: %d", c->name, errno);
 			return -1;
 		}
-		poll_fds_console[i].fd = c->tcp_out_eventfd;
 		return 0;
 	}
 
@@ -224,13 +222,11 @@ static int console_read_client(int i)
 		}
 		rc = 0;
 	}
-	console_read_consume(c, rc, &b->pos);
 	if (rc < nr) {
+		/* Output waits for the client: back to what was not sent, and poll for its room, not for output */
+		(void)lseek(b->console_fd, rc - nr, SEEK_CUR);
 		poll_fds_client[i].events |= ZSOCK_POLLOUT;
-	} else {
-		poll_fds_console[i].fd = c->tcp_out_eventfd;
-		if (nr == sizeof(buf))
-			zvfs_eventfd_write(c->tcp_out_eventfd, 1);
+		poll_fds_console[i].events &= ~ZSOCK_POLLIN;
 	}
 
 	return 0;
@@ -254,25 +250,16 @@ static void console_handle_client(int i, short revents)
 		console_disconnect(i);
 }
 
-/* The eventfd for console output: take the count and send what there is */
-static void console_handle_console(int i)
+/* The console fd: room for the input that waits, output to send */
+static void console_handle_console(int i, short revents)
 {
 	struct bridge *b = &bridges[i];
-	zvfs_eventfd_t data;
 
-	zvfs_eventfd_read(b->c->tcp_out_eventfd, &data);
-	if (console_read_client(i) < 0)
+	if ((revents & ZSOCK_POLLOUT) && console_write_client(i) < 0) {
 		console_disconnect(i);
-}
-
-/* The eventfd for room in the console: take the count and write what waits */
-static void console_handle_room(int i)
-{
-	struct bridge *b = &bridges[i];
-	zvfs_eventfd_t data;
-
-	zvfs_eventfd_read(b->c->tcp_in_eventfd, &data);
-	if (console_write_client(i) < 0)
+		return;
+	}
+	if ((revents & ZSOCK_POLLIN) && b->client_fd >= 0 && console_read_client(i) < 0)
 		console_disconnect(i);
 }
 
@@ -299,10 +286,8 @@ static void console_daemon_thread(void *a, void *b, void *c)
 				console_handle_listen(i, revents);
 			else if (i < NCONSOLE * 2)
 				console_handle_client(i - NCONSOLE, revents);
-			else if (i < NCONSOLE * 3)
-				console_handle_console(i - NCONSOLE * 2);
 			else
-				console_handle_room(i - NCONSOLE * 3);
+				console_handle_console(i - NCONSOLE * 2, revents);
 		}
 	}
 }
@@ -329,8 +314,14 @@ int console_bridge_init(void)
 		b->c = c;
 		b->listen_port = console_bridge_port(c);
 		b->client_fd = -1;
+		b->console_fd = -1;
 		if (!c->ready)
 			continue;
+
+		b->console_fd = console_fd_open(&b->cfd, c);
+		if (b->console_fd < 0)
+			LOG_ERR("%s console: no console fd for the TCP bridge: %d, see ZVFS_OPEN_MAX",
+				c->name, b->console_fd);
 
 		listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 		if (listen_fd < 0) {
@@ -363,7 +354,6 @@ int console_bridge_init(void)
 	}
 	poll_fds_client = &poll_fds[NCONSOLE];
 	poll_fds_console = &poll_fds[NCONSOLE * 2];
-	poll_fds_room = &poll_fds[NCONSOLE * 3];
 
 	if (!nr_consoles_enabled) {
 		LOG_INF("No console interfaces.");
