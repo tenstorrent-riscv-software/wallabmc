@@ -23,8 +23,8 @@ jumper between two pins, a line driven from the USB bridge. Each of those
 says what to do and waits for Enter, or asks what is seen and takes y or
 n, as pressed; s skips one, and --batch skips them all. A check whose far
 end is a device on this machine, a tty at a console's far end given with
---far-tty or a USB bridge's channel given with --ftdi, runs by itself
-once the device is named.
+--far-tty, a USB bridge's channel given with --ftdi or an I2C master
+given with --far-i2c, runs by itself once the device is named.
 
 Every check starts with a line saying what it tests, and each of its steps
 ends with a PASS, FAIL, SKIP or INFO line; the exit status is 1 when any
@@ -255,6 +255,27 @@ class I2cBus:
 
 
 I2C_SPEEDS = ((1, "100 kHz"), (2, "400 kHz"), (3, "1 MHz"))  # the STM32 takes no more
+
+
+@dataclass
+class I2cFar:
+    """An I2C bus with a master on this machine at its far end, pyftdi's, and the BMC answering on
+    it as the test build's EEPROM target: the target registered, the master scans the bus, which
+    must find the target and nothing else, writes a pattern to it and reads it back, twice over
+    with different bytes so that a stale answer shows, and from an offset, at each speed; then
+    the target is unregistered, the bus the BMC's again. The devicetree's speed must work, the
+    rest are reported. The master is given with --far-i2c bus=URL, an FTDI in pyftdi's I2C mode,
+    AD0 SCL, AD1 and AD2 SDA, AD7 to SCL for the clock stretching the STM32 does, at the bus's
+    own level, 1.8 V through U67 on the SLT; without it the check is skipped."""
+
+    bus: str  # devicetree node label
+    name: str
+    target: str  # the EEPROM target's node label, as i2c target register takes it
+    addr: int  # its address
+    where: str  # where the master connects, and at what level
+    speeds: tuple = ((100000, "100 kHz"), (400000, "400 kHz"))
+    speed: int = 100000  # the devicetree's
+    rails: str = ""
 
 
 @dataclass
@@ -991,12 +1012,13 @@ async def tty_loopback(dev, baud, pattern):
 
 
 class Tester:
-    def __init__(self, shell, report, ask, far_ttys=None, ftdis=None):
+    def __init__(self, shell, report, ask, far_ttys=None, ftdis=None, far_i2c=None):
         self.sh = shell
         self.report = report
         self.ask = ask  # async (text, question) -> "y", "n" or "s" to skip; None when running --batch
         self.far_ttys = far_ttys or {}  # "route/console" -> the tty on this machine at that route's far end
         self.ftdis = ftdis or {}  # a USB bridge channel's name, as the tables have it -> its pyftdi URL
+        self.far_i2c = far_i2c or {}  # an I2C bus's label -> the pyftdi URL of a master at its far end
         self.rails_up = None  # the rail the power sequence is held up to, with the host off
         # A hold or a release went out without an answer seen: release again. True until start() has
         # released what a run that was killed left behind
@@ -1424,6 +1446,82 @@ class Tester:
             finally:
                 await self.tidy("i2c", c.bus, f"speed not put back to {c.speed}",
                                 self.sh.ok(f"i2c speed {c.bus} {c.speed}"))
+
+    async def i2c_far(self, c):
+        """The BMC a target on the bus while a master at the far end scans it and writes and
+        reads it, at each speed."""
+        url = self.far_i2c.get(c.bus)
+        if url is None:
+            self.report("SKIP", "i2c", c.bus, f"needs --far-i2c {c.bus}=URL, {c.where}")
+            return
+        # With nobody at the bench, the master is taken as connected
+        if self.ask is not None and not await self.hands("i2c", c.bus, f"With {c.where}, {READY[0].lower() + READY[1:]}"):
+            return
+        out = await self.sh.run(f"i2c target register {c.target}")
+        if not any("Successfully registered" in line for line in out):
+            self.report("FAIL", "i2c", c.bus, f"the BMC's target {c.target} not registered: {' / '.join(out) or 'no answer'}")
+            return
+        try:
+            for hz, name in c.speeds:
+                status = "FAIL" if hz <= c.speed else "INFO"
+                try:
+                    await asyncio.to_thread(self.i2c_far_speed, c, url, hz, name, status)
+                except CheckError as e:
+                    self.report(status, "i2c", c.bus, f"at {name}, from the far master: {e}")
+        finally:
+            out = await self.sh.run(f"i2c target unregister {c.target}")
+            if not any("Successfully unregistered" in line for line in out):
+                self.report("FAIL", "i2c", c.bus, f"the BMC's target {c.target} not unregistered, so the BMC answers at "
+                            f"0x{c.addr:02x} on {c.bus} until it reboots: {' / '.join(out) or 'no answer'}")
+
+    def i2c_far_speed(self, c, url, hz, name, status):
+        """One speed from the far master: a scan, and the writes and reads; blocking USB I/O, run
+        off the event loop. A CheckError for a master that cannot be opened, or no pyftdi."""
+        try:
+            from pyftdi.i2c import I2cController, I2cNackError
+        except ImportError:
+            raise CheckError("the pyftdi package is needed for a master at the far end") from None
+        master = I2cController()
+        try:
+            # The STM32 stretches the clock while its interrupt takes a byte: the master must wait
+            master.configure(url, frequency=hz, clockstretching=True)
+        except Exception as e:  # no such device, a bad URL, the channel in use
+            raise CheckError(f"{url}: {e}") from None
+        try:
+            found = [addr for addr in range(0x08, 0x78) if master.poll(addr, write=True)]
+            names = ", ".join(f"0x{a:02x}" for a in found if a != c.addr)
+            if found == [c.addr]:
+                self.report("PASS", "i2c", c.bus, f"at {name}, the far master finds 0x{c.addr:02x}, the BMC's target, "
+                            "and nothing else")
+            elif c.addr in found:
+                self.report(status, "i2c", c.bus, f"at {name}, the far master finds 0x{c.addr:02x}, the BMC's target, "
+                            f"and {names} too")
+            else:
+                self.report(status, "i2c", c.bus, f"at {name}, the far master does not find 0x{c.addr:02x}, the BMC's "
+                            f"target: {names + ' answer' if names else 'nothing answers'}")
+                return
+            port = master.get_port(c.addr)
+            for seed in (0x5A, 0xA5):
+                data = bytes((seed ^ (i * 29)) & 0xFF for i in range(16))
+                try:
+                    port.write_to(0, data)
+                    back = port.read_from(0, len(data))
+                    part = port.read_from(8, len(data) - 8)
+                except I2cNackError as e:
+                    self.report(status, "i2c", c.bus, f"at {name}, the BMC's target stops acknowledging the far master: {e}")
+                    return
+                if back != data or part != data[8:]:
+                    self.report(status, "i2c", c.bus, f"at {name}, wrote {readable(data)} at 0 from the far master, read "
+                                f"back {readable(back)}, and {readable(part)} from 8")
+                    return
+            self.report("PASS", "i2c", c.bus, f"at {name}, 16 bytes written to the BMC's target from the far master and "
+                        "read back, twice over, and the last 8 from offset 8")
+        except Exception as e:  # the FTDI gone, an I/O error
+            if isinstance(e, CheckError):
+                raise
+            raise CheckError(str(e)) from None
+        finally:
+            master.close()
 
     async def i2c_alert(self, c):
         """The alert armed, seen, disarmed and cleared, each end reported on its own."""
@@ -2100,11 +2198,11 @@ HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, JtagLoop, UartLoop, U
 
 KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
-           I2cBus: "i2c", I2cAlert: "i2c", JtagLoop: "jtag",
+           I2cBus: "i2c", I2cAlert: "i2c", I2cFar: "i2c", JtagLoop: "jtag",
            UartLoop: "uart",
            UartCross: "uart", UartPath: "uart", UartFar: "uart", Power: "power", Reset: "reset"}
 # The Tester method that runs a check, where it is not the group's name
-METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert",
+METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
           UartCross: "uart_cross", UartPath: "uart_path", UartFar: "uart_far"}
 
 
@@ -2144,6 +2242,8 @@ def title(check):
         return f"I2C bus {check.bus} ({check.name})"
     if isinstance(check, I2cAlert):
         return f"{check.name} alert on {named(check.pin)}"
+    if isinstance(check, I2cFar):
+        return f"I2C bus {check.bus} ({check.name}) from its far end"
     if isinstance(check, JtagLoop):
         return f"JTAG chain {check.chain} looped"
     if isinstance(check, UartLoop):
@@ -2196,6 +2296,9 @@ def steps(check):
     elif isinstance(check, I2cBus):
         if check.need:
             out.append(f"Answer whether {check.need}")
+    elif isinstance(check, I2cFar):
+        out.append(f"Connect {check.where}")
+        out.append(f"Name it with --far-i2c {check.bus}=URL")
     elif isinstance(check, JtagLoop):
         on = None
         for _, _, far in check.lines:
@@ -2252,7 +2355,7 @@ def describe(check):
         return f"{check.console} and its far tty"
     if isinstance(check, Switch):
         return f"{check.name} ({check.mux} mux)"
-    if isinstance(check, (I2cBus, I2cAlert)):
+    if isinstance(check, (I2cBus, I2cAlert, I2cFar)):
         return check.bus
     if isinstance(check, Power):
         return "power"
@@ -2387,6 +2490,13 @@ ATLANTIS_SLT = [
     Read(Pin("PA9", "SDIO1_DET"), None, "S2 card detect, 1 is a card, its pull-up on DVDD_3V3", flags="l", rails=HOLD3),
     Drive(Pin("PA3", "GPIO2_3V3"), "U67 pin 8 (GPIO2), the SoC side of its shifter", rails=HOLD3),
     Drive(Pin("PA4", "GPIO8_3V3"), "U67 pin 9 (GPIO8), the SoC side of its shifter", rails=HOLD3),
+    # The SoC link from the SoC's side of U67, the BMC answering as the test build's EEPROM: the
+    # scan above finds nothing on it, which says nothing of the lines. The master must be at
+    # 1.8 V, DVDD_1V8 being U67's supply there, and honour clock stretching: an FT232H with its
+    # VCCIO at 1.8 V, AD0 to SCL, AD1 and AD2 to SDA, AD7 to SCL
+    I2cFar("i2c1", "I2C2 to the SoC through U67", "i2c1_target", 0x50,
+           "an I2C master at 1.8 V on the SoC side of U67: SCL to U67 pin 1 (I2C2_SCL_1V8), SDA to U67 pin 3 "
+           "(I2C2_SDA_1V8), ground to ground, an FT232H with VCCIO at 1.8 V and AD7 wired to SCL", rails=HOLD3),
     # U20 on SD slot S2, wired like the boot flash's, runs on DVDD_3V3: its select pins are not driven
     # high into it unpowered
     MuxLines("SD", [Pin("PG3", "SDIO_MUX_IN1"), Pin("PG4", "SDIO_MUX_IN2"), Pin("PE8", "SDIO_MUX_EN", low=True)],
@@ -2483,6 +2593,9 @@ NUCLEO = [
     Drive(Pin("PE9", "D6"), "CN10 D6"),
     Loop(Pin("PF15", "D2"), Pin("PF14", "D4"), ("CN10 D2", "CN10 D4")),
     I2cBus("i2c1", "Arduino D14 SDA, D15 SCL", {}),
+    I2cFar("i2c1", "Arduino D14 SDA, D15 SCL", "i2c1_target", 0x50,
+           "an I2C master at 3.3 V on the Arduino header: SCL to D15, SDA to D14, GND to GND, 4.7K pull-ups to 3.3 V "
+           "unless the master has them, an FT232H with AD7 wired to SCL"),
     UartLoop("Host", ("CN10 D1 (USART6 TX)", "CN10 D0 (USART6 RX)"), 115200),
     UartFar("Host", "a 3.3 V USB serial cable: its RX to CN10 D1 (USART6 TX), its TX to CN10 D0 (USART6 RX), GND to GND",
             115200),
@@ -2821,6 +2934,11 @@ async def main():
                         "and its pyftdi URL, ftdi://ftdi:4232h:SERIAL/1 for channel A of the FT4232H with that serial "
                         "number, /2 for B: the script drives its lines itself, in bitbang mode, where the prompts would "
                         "ask for a one-liner, and reads TDO there for the jtag group")
+    parser.add_argument("--far-i2c", metavar="BUS=URL", action="append", default=[],
+                        help="an I2C master on this machine at the far end of a bus the BMC can answer on, the SoC link: "
+                        "i2c1=ftdi://ftdi:232h/1, an FTDI in pyftdi's I2C mode, AD0 SCL, AD1 and AD2 SDA, AD7 to SCL for "
+                        "clock stretching, at the bus's level, 1.8 V on the SLT; the script makes the BMC a target and "
+                        "writes and reads it from there")
     parser.add_argument("--board", choices=sorted(BOARDS), help="the board, when the BMC's board target does not say")
     parser.add_argument("--only", metavar="GROUPS", help="run these check groups alone, comma separated")
     parser.add_argument("--skip", metavar="GROUPS", help="leave these check groups out, comma separated")
@@ -2856,6 +2974,12 @@ async def main():
         if not name or not url.startswith("ftdi://"):
             parser.error(f"--ftdi takes NAME=ftdi://..., not {arg!r}")
         ftdis[name] = url
+    far_i2c = {}
+    for arg in args.far_i2c:
+        bus, _, url = arg.partition("=")
+        if not bus or not url.startswith("ftdi://"):
+            parser.error(f"--far-i2c takes BUS=ftdi://..., not {arg!r}")
+        far_i2c[bus] = url
     tests = [t.lower() for t in args.test]
     selected = lambda check: ((not only or KIND_OF[type(check)] in only) and KIND_OF[type(check)] not in skip
                               and (not tests or any(t in title(check).lower() for t in tests)))
@@ -2906,7 +3030,7 @@ async def main():
     interrupts = Interrupts(asyncio.current_task())
     loop.add_signal_handler(signal.SIGINT, interrupts)
     try:
-        rc = await run_checks(link, args, selected, report, counts, far_ttys, ftdis, campaign, interrupts)
+        rc = await run_checks(link, args, selected, report, counts, far_ttys, ftdis, far_i2c, campaign, interrupts)
     except CheckError as e:
         print(f"{link.name}: {e}", file=sys.stderr)
         if isinstance(e, LinkLost):
@@ -3013,7 +3137,7 @@ async def campaign_end(campaign, args, checks, stopped=False):
           f"{campaign.summary(checks)}")
 
 
-async def run_checks(link, args, selected, report, counts, far_ttys, ftdis, campaign, interrupts):
+async def run_checks(link, args, selected, report, counts, far_ttys, ftdis, far_i2c, campaign, interrupts):
     """Open the shell, name the board, run what the menu chooses, keeping each check's result as it
     ends; 0, 130 when stopped by Ctrl-C, or 2 when the board or the build is not one to test."""
     async with Shell(link) as sh:
@@ -3069,7 +3193,7 @@ async def run_checks(link, args, selected, report, counts, far_ttys, ftdis, camp
             lines.append(report_text(status, kind, what, detail))
             report(status, kind, what, detail)
 
-        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, ftdis)
+        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, ftdis, far_i2c)
         stopped = None  # what stopped the run short: a Ctrl-C, or the link lost
         try:
             await tester.start()
