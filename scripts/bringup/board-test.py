@@ -23,7 +23,8 @@ jumper between two pins, a line driven from the USB bridge. Each of those
 says what to do and waits for Enter, or asks what is seen and takes y or
 n, as pressed; s skips one, and --batch skips them all. A check whose far
 end is a device on this machine, a tty at a console's far end given with
---far-tty, runs by itself once the device is named.
+--far-tty or a USB bridge's channel given with --ftdi, runs by itself
+once the device is named.
 
 Every check starts with a line saying what it tests, and each of its steps
 ends with a PASS, FAIL, SKIP or INFO line; the exit status is 1 when any
@@ -230,7 +231,9 @@ class External:
     pin: Pin
     bridge: str  # whose line it is: the SoC-side or the STM32-side USB bridge
     where: str  # the line: the bridge's channel and bit, and its USB connector
-    how: str  # how to drive that: the bit in pyftdi
+    how: str  # how to drive that: the bit in pyftdi, for the operator
+    channel: str = ""  # the channel as --ftdi names it, and the line's bit: given, the script drives it
+    bit: int = -1
 
 
 @dataclass
@@ -273,6 +276,23 @@ class I2cAlert:
 
 
 @dataclass
+class JtagUsb:
+    """A JTAG chain's USB route: the mux on USB, so that the USB bridge sees its own line back on TDO
+    through the connection the loop has, driven over its USB with pyftdi in bitbang mode, as the
+    external checks drive lines, the chosen bit an output and no other. With the bridge's channel
+    named by --ftdi the script drives each line and reads TDO itself; without it the operator
+    drives TDI, the last line, with the one-liner in the table's comment, and says whether TDO
+    followed. The bridge's half of the mux, which a loop through the BMC never crosses."""
+
+    mux: str
+    channel: str  # the bridge's channel as --ftdi names it
+    bits: dict  # the lines' bits on the channel, as jtag loop names them, tdo among them
+    where: str  # the channel and its USB connector, for the result lines
+    how: str  # the channel and bits, for the operator's pyftdi one-liner
+    route: str = "USB"
+
+
+@dataclass
 class JtagLoop:
     """A JTAG chain looped at its far end: each output connected to TDO in turn, and a pattern the
     bit-bang drives read back through "jtag loop", as fast as the GPIOs go."""
@@ -282,21 +302,7 @@ class JtagLoop:
     tdo: str  # the far end of TDO
     bits: int = 1000
     rails: str = ""  # the rail to hold the power sequence up to, the host off, for what this needs
-
-
-@dataclass
-class JtagPath:
-    """A JTAG chain's USB route: the mux on USB and the chain's TDI connected to TDO at the far end,
-    so that the USB bridge sees its own bit back, driven over its USB with pyftdi in bitbang mode
-    as the external checks are, the operator saying whether TDO followed. The bridge's half of the
-    mux, which a loop through the BMC never crosses."""
-
-    chain: str
-    mux: str
-    link: tuple  # the far ends of TDI and TDO, connected
-    how: str  # the bridge's channel and bits, for the pyftdi one-liner in the table's comment
-    route: str = "USB"
-    rails: str = ""  # the rail to hold the power sequence up to, the host off, for what this needs
+    usb: JtagUsb | None = None  # the chain's USB route, tested through the same connections
 
 
 @dataclass
@@ -387,6 +393,9 @@ class Bench:
     pin: Pin | None = None
     level: int = 0
     rails: str = ""
+    channel: str = ""  # a USB bridge channel's line, as --ftdi names the channel, the script drives to drive
+    bit: int = -1  # in place of the operator doing what do says
+    drive: int = 1
 
 
 @dataclass
@@ -917,6 +926,49 @@ class FarTty:
         return bytes(self.got)
 
 
+class FtdiPins:
+    """A USB bridge channel's lines in pyftdi's bitbang mode, as the tables' one-liners drive them:
+    the bits made outputs are driven by write(), and no other, so that a channel's other lines, a
+    reset or an eFuse's disable among them, stay inputs; read() is the levels of them all. close()
+    puts the channel back as it was found, every line an input. A CheckError for a channel that
+    cannot be opened, or without the pyftdi package."""
+
+    def __init__(self, url, outputs=0):
+        try:
+            from pyftdi.gpio import GpioAsyncController
+        except ImportError:
+            raise CheckError("the pyftdi package is needed to drive a USB bridge from here") from None
+        self.url = url
+        self.gpio = GpioAsyncController()
+        try:
+            self.gpio.configure(url, direction=outputs)
+        except Exception as e:  # no such device, a bad URL, the channel in use
+            raise CheckError(f"{url}: {e}") from None
+
+    def outputs(self, mask, outputs):
+        """The lines in mask made outputs where outputs has their bit, and inputs where not."""
+        try:
+            self.gpio.set_direction(mask, outputs)
+        except Exception as e:
+            raise CheckError(f"{self.url}: {e}") from None
+
+    def write(self, value):
+        try:
+            self.gpio.write(value)
+        except Exception as e:
+            raise CheckError(f"{self.url}: {e}") from None
+
+    def read(self):
+        """The channel's eight lines as a byte, inputs and outputs alike."""
+        try:
+            return self.gpio.read(peek=True)
+        except Exception as e:
+            raise CheckError(f"{self.url}: {e}") from None
+
+    def close(self):
+        self.gpio.close()  # the port reset: every line an input again
+
+
 def wrong_bytes(got, pattern):
     """How many of got differ from pattern, those beyond its end included."""
     return sum(a != b for a, b in zip(got, pattern)) + max(0, len(got) - len(pattern))
@@ -939,11 +991,12 @@ async def tty_loopback(dev, baud, pattern):
 
 
 class Tester:
-    def __init__(self, shell, report, ask, far_ttys=None):
+    def __init__(self, shell, report, ask, far_ttys=None, ftdis=None):
         self.sh = shell
         self.report = report
         self.ask = ask  # async (text, question) -> "y", "n" or "s" to skip; None when running --batch
         self.far_ttys = far_ttys or {}  # "route/console" -> the tty on this machine at that route's far end
+        self.ftdis = ftdis or {}  # a USB bridge channel's name, as the tables have it -> its pyftdi URL
         self.rails_up = None  # the rail the power sequence is held up to, with the host off
         # A hold or a release went out without an answer seen: release again. True until start() has
         # released what a run that was killed left behind
@@ -1009,6 +1062,15 @@ class Tester:
             raise
         except CheckError as e:
             self.report("FAIL", kind, what, f"{doing}: {e}")
+
+    def unattended(self, check):
+        """Whether a check that is otherwise all hands runs with nobody at the bench: its far end
+        is a device on this machine, named on the command line, and so is taken as set up."""
+        if isinstance(check, (UartPath, UartFar)):
+            return f"{check.route}/{check.console}" in self.far_ttys
+        if isinstance(check, External):
+            return check.channel in self.ftdis
+        return False
 
     async def hands(self, kind, what, text):
         """Ask the operator to do something; a SKIP result when they, or --batch, decline: the
@@ -1187,18 +1249,27 @@ class Tester:
         if self.ask is None:
             self.report("SKIP", "drive", c.name, "needs hands")
             return
-        was = None
+        url = self.ftdis.get(c.channel)
+        was = pins = None
         try:
             if c.pin is not None:
                 was = await self.sh.get(c.pin)
                 await self.sh.set(c.pin, c.level)
-            if not await self.hands("drive", c.name, f"{c.do}, then press Enter"):
-                return
+            if url is not None:  # the script does what do says, the line driven for as long as the question takes
+                pins = FtdiPins(url, 1 << c.bit)
+                pins.write(c.drive << c.bit)
+                did = f"{c.channel} bit {c.bit} driven {'high' if c.drive else 'low'} from here"
+            else:
+                if not await self.hands("drive", c.name, f"{c.do}, then press Enter"):
+                    return
+                did = c.do
             seen = await self.seen("drive", c.name, c.question)
             if seen is None:
                 return
-            self.report("PASS" if seen else "FAIL", "drive", c.name, f"{c.do}: {'yes' if seen else 'no'}, {c.question}")
+            self.report("PASS" if seen else "FAIL", "drive", c.name, f"{did}: {'yes' if seen else 'no'}, {c.question}")
         finally:
+            if pins is not None:
+                pins.close()
             if was is not None:
                 await self.tidy("drive", c.name, f"{c.pin.name} not put back to {was}", self.sh.set(c.pin, was))
 
@@ -1260,6 +1331,10 @@ class Tester:
 
     async def external(self, c):
         await self.sh.conf(c.pin, "i")
+        url = self.ftdis.get(c.channel)
+        if url is not None:
+            await self.external_driven(c, url)
+            return
         if not await self.hands("external", c.pin.name, f"With {c.where} undriven, press Enter"):
             return
         before = await self.sh.get(c.pin)
@@ -1272,6 +1347,32 @@ class Tester:
             self.report("PASS", "external", c.pin.name, f"reads {after} driven {drive} from {c.where}")
         else:
             self.report("FAIL", "external", c.pin.name, f"still reads {before} driven {drive} from {c.where}")
+
+    async def external_driven(self, c, url):
+        """The line driven from here, through the bridge's channel on its USB: the pin read with
+        every line of the channel an input, with the line driven the other way, and with it an
+        input again."""
+        pins = FtdiPins(url)  # every line an input
+        try:
+            before = await self.sh.get(c.pin)
+            self.report("INFO", "external", c.pin.name, f"reads {before} with {c.where} undriven")
+            level = 1 - before
+            drive = "high" if level else "low"
+            pins.outputs(1 << c.bit, 1 << c.bit)
+            pins.write(level << c.bit)
+            after = await self.sh.get(c.pin)
+            if after != before:
+                self.report("PASS", "external", c.pin.name, f"reads {after} driven {drive} from {c.where}")
+            else:
+                self.report("FAIL", "external", c.pin.name, f"still reads {before} driven {drive} from {c.where}")
+            pins.outputs(1 << c.bit, 0)
+            back = await self.sh.get(c.pin)
+            if back == before:
+                self.report("PASS", "external", c.pin.name, f"reads {back} again with {c.where} released")
+            else:
+                self.report("FAIL", "external", c.pin.name, f"reads {back} with {c.where} released, not {before} as before")
+        finally:
+            pins.close()
 
     async def i2c(self, c):
         """Each device expected on the bus reported as answering or not, whatever else answers
@@ -1452,50 +1553,91 @@ class Tester:
     # The links to the host, looped at their far end
 
     async def jtag(self, c):
+        """Each line in turn connected to TDO at the far end, the BMC's loop through it, and then,
+        with the chain's mux on USB, the bridge's: the line driven from here when --ftdi names the
+        channel, or TDI alone by the operator's one-liner."""
+        usb, url, chosen = c.usb, None, None
+        if usb is not None:
+            url = self.ftdis.get(usb.channel)
+            found = await self.sh.mux(usb.mux)
+            if found is None:
+                self.report("SKIP", "jtag", f"{c.chain} by {usb.route}", f"has no {usb.mux} mux on this build")
+                usb = None
+            elif found[1]:
+                self.report("SKIP", "jtag", f"{c.chain} by {usb.route}", f"{usb.mux} is held by {found[1]}")
+                usb = None
+            else:
+                chosen = found[0]
         on = None  # the line connected to TDO
-        for line, pin, far in c.lines:
-            what = f"{c.chain} {line}"
-            if not await self.hands("jtag", what, f"{connect((far, c.tdo))}, then press Enter" if on is None else
-                                    f"Disconnect {on} and connect {far} to {c.tdo}, then press Enter"):
-                continue
-            on = far
-            out = await self.sh.run(f"jtag loop {c.chain} {line} {c.bits}")
-            m = next((m for m in map(JTAG_LOOP.match, out) if m), None)
-            if m is None:
-                self.report("FAIL", "jtag", c.chain, f"{line}: {' / '.join(out) if out else 'no answer'}")
-                continue
-            bits, wrong, first, us = (int(x) if x is not None else None for x in m.groups())
-            rate = f" at {bits / us:.2g} Mbit/s" if us else ""
-            if wrong:
-                self.report("FAIL", "jtag", c.chain, f"{line}, {pin.name} to TDO: {wrong} of {bits} bits wrong, "
-                            f"the first bit {first}{rate}")
-            else:
-                self.report("PASS", "jtag", c.chain, f"{line}, {pin.name} to TDO: {bits} bits back{rate}")
-
-    async def jtag_path(self, c):
-        what = f"{c.chain} by {c.route}"
-        found = await self.sh.mux(c.mux)
-        if found is None:
-            self.report("SKIP", "jtag", what, f"has no {c.mux} mux on this build")
-            return
-        chosen, holder = found
-        if holder:
-            self.report("SKIP", "jtag", what, f"{c.mux} is held by {holder}")
-            return
-        if not await self.hands("jtag", what, READY):
-            return
-        try:  # the route change too: a reply lost, or Ctrl-C, after the BMC made it
-            await self.sh.route(c.mux, c.route)
-            seen = await self.seen("jtag", what, f"Drive TDI high, then low, from {c.how}: does TDO read 1, then 0?")
-            if seen is None:
-                return
-            if seen:
-                self.report("PASS", "jtag", what, f"TDO follows TDI driven from {c.how}")
-            else:
-                self.report("FAIL", "jtag", what, f"TDO does not follow TDI driven from {c.how}")
+        routed = False  # the mux put on the USB route, once, for the bridge's half
+        try:
+            for line, pin, far in c.lines:
+                what = f"{c.chain} {line}"
+                if not await self.hands("jtag", what, f"{connect((far, c.tdo))}, then press Enter" if on is None else
+                                        f"Disconnect {on} and connect {far} to {c.tdo}, then press Enter"):
+                    continue
+                on = far
+                out = await self.sh.run(f"jtag loop {c.chain} {line} {c.bits}")
+                m = next((m for m in map(JTAG_LOOP.match, out) if m), None)
+                if m is None:
+                    self.report("FAIL", "jtag", c.chain, f"{line}: {' / '.join(out) if out else 'no answer'}")
+                else:
+                    bits, wrong, first, us = (int(x) if x is not None else None for x in m.groups())
+                    rate = f" at {bits / us:.2g} Mbit/s" if us else ""
+                    if wrong:
+                        self.report("FAIL", "jtag", c.chain, f"{line}, {pin.name} to TDO: {wrong} of {bits} bits wrong, "
+                                    f"the first bit {first}{rate}")
+                    else:
+                        self.report("PASS", "jtag", c.chain, f"{line}, {pin.name} to TDO: {bits} bits back{rate}")
+                if usb is None or line not in usb.bits:
+                    continue
+                # The route change too: a reply lost, or Ctrl-C, after the BMC made it. jtag loop
+                # holds the mux on the BMC's route while it runs, whatever it is left on here
+                if not routed:
+                    await self.sh.route(usb.mux, usb.route)
+                    routed = True
+                if url is not None:
+                    await self.jtag_usb_line(c, usb, url, line)
+                elif line == "tdi":
+                    await self.jtag_usb_hand(c, usb)
         finally:
-            if chosen:
-                await self.tidy("jtag", what, f"{c.mux} not put back on {chosen}", self.sh.route(c.mux, chosen))
+            if routed and chosen:
+                await self.tidy("jtag", c.chain, f"{usb.mux} not put back on {chosen}", self.sh.route(usb.mux, chosen))
+
+    async def jtag_usb_line(self, c, usb, url, line):
+        """The line driven high and low from the bridge's channel, TDO read there."""
+        what = f"{c.chain} {line} by {usb.route}"
+        bit, tdo = usb.bits[line], usb.bits["tdo"]
+        try:
+            pins = FtdiPins(url, 1 << bit)
+        except CheckError as e:
+            self.report("FAIL", "jtag", what, f"from {usb.where}: {e}")
+            return
+        got = []
+        try:
+            for level in (1, 0):
+                pins.write(level << bit)
+                got.append(pins.read() >> tdo & 1)
+        except CheckError as e:
+            self.report("FAIL", "jtag", what, f"from {usb.where}: {e}")
+            return
+        finally:
+            pins.close()
+        if got == [1, 0]:
+            self.report("PASS", "jtag", what, f"from {usb.where}: TDO follows it high and low")
+        else:
+            self.report("FAIL", "jtag", what, f"from {usb.where}: TDO reads {got[0]} with it high and {got[1]} with it low")
+
+    async def jtag_usb_hand(self, c, usb):
+        """TDI driven from the bridge by the operator, who says whether TDO followed."""
+        what = f"{c.chain} tdi by {usb.route}"
+        seen = await self.seen("jtag", what, f"Drive TDI high, then low, from {usb.how}: does TDO read 1, then 0?")
+        if seen is None:
+            return
+        if seen:
+            self.report("PASS", "jtag", what, f"TDO follows TDI driven from {usb.where}")
+        else:
+            self.report("FAIL", "jtag", what, f"TDO does not follow TDI driven from {usb.where}")
 
     async def uart(self, c):
         if not await self.hands("uart", c.console, READY):
@@ -1934,7 +2076,7 @@ class Tester:
         method = METHOD.get(type(check), kind)
         try:
             rail = getattr(check, "rails", "")
-            if self.ask is None and isinstance(check, HANDS_ONLY):
+            if self.ask is None and isinstance(check, HANDS_ONLY) and not self.unattended(check):
                 self.report("SKIP", kind, describe(check), "needs hands")  # before it touches anything
                 return
             if rail and not await self.hold(rail):
@@ -1953,16 +2095,16 @@ class Tester:
 
 
 # The checks that are all the operator's doing: with no operator, --batch, they ask for nothing
-# A far-tty check with its tty given runs without them
-HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, JtagLoop, JtagPath, UartLoop, UartCross, Reset)
+# One whose far end is a device named on the command line runs without them: Tester.unattended()
+HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, JtagLoop, UartLoop, UartCross, Reset)
 
 KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
-           I2cBus: "i2c", I2cAlert: "i2c", JtagLoop: "jtag", JtagPath: "jtag",
+           I2cBus: "i2c", I2cAlert: "i2c", JtagLoop: "jtag",
            UartLoop: "uart",
            UartCross: "uart", UartPath: "uart", UartFar: "uart", Power: "power", Reset: "reset"}
 # The Tester method that runs a check, where it is not the group's name
-METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", JtagPath: "jtag_path",
+METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert",
           UartCross: "uart_cross", UartPath: "uart_path", UartFar: "uart_far"}
 
 
@@ -2004,8 +2146,6 @@ def title(check):
         return f"{check.name} alert on {named(check.pin)}"
     if isinstance(check, JtagLoop):
         return f"JTAG chain {check.chain} looped"
-    if isinstance(check, JtagPath):
-        return f"JTAG chain {check.chain} by {check.route}"
     if isinstance(check, UartLoop):
         return f"console {check.console} looped"
     if isinstance(check, UartCross):
@@ -2043,14 +2183,16 @@ def steps(check):
     elif isinstance(check, Watch):
         out.append(f"Watch {check.where}")
     elif isinstance(check, Bench):
-        out.append(check.do)
+        out.append(check.do if not check.channel else f"{check.do}, or name the channel with --ftdi {check.channel}=URL "
+                   "and it is driven from here")
         out.append(f"Answer: {check.question}")
     elif isinstance(check, Loop):
         out.append(f"Leave {check.ends[0]} and {check.ends[1]} not connected until asked")
         out.append(f"{connect(check.ends)} when asked")
     elif isinstance(check, External):
         out.append(f"Leave {check.where} undriven until asked")
-        out.append(f"Drive {check.where} when asked, {check.how}")
+        out.append(f"Drive {check.where} when asked, {check.how}, or name the channel with --ftdi {check.channel}=URL "
+                   "and it is driven from here")
     elif isinstance(check, I2cBus):
         if check.need:
             out.append(f"Answer whether {check.need}")
@@ -2060,10 +2202,10 @@ def steps(check):
             out.append(f"{connect((far, check.tdo))} when asked" if on is None else
                        f"Disconnect {on} and connect {far} to {check.tdo} when asked")
             on = far
-    elif isinstance(check, JtagPath):
-        out.append(f"{connect(check.link)}, no other line on TDO")
-        out.append(f"Drive TDI high, then low, from the SoC-side bridge when asked: {check.how}")
-        out.append("Answer whether TDO followed")
+        if check.usb:
+            out.append(f"Name {check.usb.where} with --ftdi {check.usb.channel}=URL for each line to be driven from it "
+                       f"through {check.usb.mux} on {check.usb.route} too, or drive TDI from it when asked, {check.usb.how}, "
+                       "and answer whether TDO followed")
     elif isinstance(check, UartLoop):
         out.append(connect(check.link))
     elif isinstance(check, UartCross):
@@ -2108,8 +2250,6 @@ def describe(check):
         return f"{check.console} by {check.route}"
     if isinstance(check, UartFar):
         return f"{check.console} and its far tty"
-    if isinstance(check, JtagPath):
-        return f"{check.chain} by {check.route}"
     if isinstance(check, Switch):
         return f"{check.name} ({check.mux} mux)"
     if isinstance(check, (I2cBus, I2cAlert)):
@@ -2196,14 +2336,15 @@ ATLANTIS_SLT = [
     # The USB bridges' spare lines, from the computer on their USB. Both are FT4232Hs and the lines are on
     # channel A of each, beside the SoC JTAG0 lines and SYS_RSTN (U73) or the MCU's SWD lines (U42),
     # so drive them in pyftdi's bitbang mode, which makes outputs of the chosen bits alone, never in
-    # MPSSE mode, which takes ADBUS0-3 as well. With the bridge's serial number in the URL, or one
-    # bridge plugged in:
+    # MPSSE mode, which takes ADBUS0-3 as well. The script does so itself with the channel named,
+    # --ftdi U73A=ftdi://ftdi:4232h:SERIAL/1; by hand, with the bridge's serial number in the URL,
+    # or one bridge plugged in:
     #   python3 -c "from pyftdi.gpio import GpioAsyncController as G; g = G();
     #               g.configure('ftdi://ftdi:4232h/1', direction=0xc0); g.write(0x40)"
-    External(Pin("PF3", "FT4232_GPIO2"), "the SoC-side bridge", "U73 channel A ADBUS6 (J71)", "bit 6 in pyftdi"),
-    External(Pin("PF4", "FT4232_GPIO3"), "the SoC-side bridge", "U73 channel A ADBUS7 (J71)", "bit 7 in pyftdi"),
+    External(Pin("PF3", "FT4232_GPIO2"), "the SoC-side bridge", "U73 channel A ADBUS6 (J71)", "bit 6 in pyftdi", "U73A", 6),
+    External(Pin("PF4", "FT4232_GPIO3"), "the SoC-side bridge", "U73 channel A ADBUS7 (J71)", "bit 7 in pyftdi", "U73A", 7),
     External(Pin("PC0", "FT232_GPIO"), "the STM32-side bridge", "U42 channel A ADBUS5 (J39)",
-             "bit 5 in pyftdi, direction 0x20"),
+             "bit 5 in pyftdi, direction 0x20", "U42A", 5),
     # The buses, by the MCU's peripheral: I2C6 is i2c2, the SoC link I2C2 is i2c1, the PMIC bus I2C5 is i2c4
     I2cBus("i2c2", "I2C6", {0x49: "TMP117 U41", 0x56: "M24M01 U24", 0x57: "M24M01 upper half"}, [
         ("TMP117 device ID", 0x49, "0f", 2, tmp117_id),
@@ -2236,10 +2377,11 @@ ATLANTIS_SLT = [
     Drive(Pin("PG5", "SYS_RSTN_3V3"), "the x16 slot PERST# (J81 fitted, J51 open) or U100's input, with J71 "
           "unplugged", owned=True, high="low", low="high", rails=HOLD3),
     # The bridge's half of the reset: U73 ADBUS4, FT4232_SYS_RSTN_3V3, is OR'd with PG5 into Q1, so with
-    # PG5 low it alone puts the SoC in reset. Driven in pyftdi's bitbang mode, bit 4
+    # PG5 low it alone puts the SoC in reset. Driven in pyftdi's bitbang mode, bit 4, by the script
+    # with --ftdi U73A or by the operator
     Bench("SYS_RSTN from U73", "Drive the SoC-side bridge's SYS_RSTN line, U73 channel A ADBUS4, high "
           "(pyftdi direction 0x10, write 0x10)", "is SYS_RSTN low at R533, Q1's drain (sheet 8)?",
-          pin=Pin("PG5", "SYS_RSTN_3V3"), level=0, rails=HOLD3),
+          pin=Pin("PG5", "SYS_RSTN_3V3"), level=0, rails=HOLD3, channel="U73A", bit=4),
     Read(Pin("PG0", "TJ_MAX_3V3"), 1, "U61's pull-up with no SoC driving it, DVDD_1V8 up", rails=HOLD3),
     Read(Pin("PA8", "SDIO0_DET"), None, "S1 card detect, 1 is a card, its pull-up on DVDD_3V3", flags="l", rails=HOLD3),
     Read(Pin("PA9", "SDIO1_DET"), None, "S2 card detect, 1 is a card, its pull-up on DVDD_3V3", flags="l", rails=HOLD3),
@@ -2253,11 +2395,13 @@ ATLANTIS_SLT = [
     # through their muxes and the shifters U77 and U64, TDO back through U88; the console UARTs through
     # the UART mux and U89. The STM32's USART3 is the SoC's UART1, the Host console, and USART2 is
     # UART0, the RCPU console. The shifters are TSSOP-16s, 0.65 mm pitch: a micro-grabber a pin.
-    # Each chain's loop, TDI last so that it is left on TDO, then its usb route with that: the
-    # bridge U73 driving TDI and reading TDO at the same pads, in pyftdi's bitbang mode as the
-    # external checks are, which drives the chosen bits alone; its channel A is JTAG0 with SYS_RSTN
-    # on ADBUS4, channel B JTAG1 with the 12 V eFuse's disable on BDBUS7, both to be left inputs,
-    # so the direction is 0x02, TDI, and no more:
+    # Each chain's loop, and through each connection its USB route as well: the bridge U73 driving
+    # the line and reading TDO at the same pads, in pyftdi's bitbang mode as the external checks
+    # are, which drives the chosen bit alone. Its channel A is JTAG0, TCK0 ADBUS0, TDI0 ADBUS1,
+    # TDO0 ADBUS2, TMS0 ADBUS3 and TRST0 ADBUS5 (sheet 55), with SYS_RSTN on ADBUS4; channel B is
+    # JTAG1, the same bits 0 to 3 and no TRST, with the 12 V eFuse's disable on BDBUS7: both of
+    # those are left inputs. The script drives the lines with --ftdi U73A=URL and U73B=URL; by
+    # hand TDI, the last line, is left on TDO, and the direction is 0x02, TDI, and no more:
     #   python3 -c "from pyftdi.gpio import GpioAsyncController as G; g = G();
     #               g.configure('ftdi://ftdi:4232h/1', direction=0x02); g.write(2);
     #               print(g.read() >> 2 & 1); g.write(0); print(g.read() >> 2 & 1)"
@@ -2265,17 +2409,17 @@ ATLANTIS_SLT = [
                          ("tms", Pin("PG9", "STM32_JTAG1_TMS"), "U77 pin 6 (ASC_JTGTMS)"),
                          ("trst", Pin("PG13", "STM32_JTAG1_TRST"), "U77 pin 7 (ASC_JTGTRSTN)"),
                          ("tdi", Pin("PG11", "STM32_JTAG1_TDI"), "U77 pin 5 (ASC_JTGTDI)")],
-             tdo="U88 pin 5 (ASC_JTGTDO)", rails=HOLD3),
-    JtagPath("Ascalon", "JTAG-Ascalon", ("U77 pin 5 (ASC_JTGTDI)", "U88 pin 5 (ASC_JTGTDO)"),
-             "U73 channel B, ftdi://ftdi:4232h/2, TDI BDBUS1 as direction 0x02 and TDO bit 2, BDBUS7 left an input",
-             rails=HOLD3),
+             tdo="U88 pin 5 (ASC_JTGTDO)", rails=HOLD3,
+             usb=JtagUsb("JTAG-Ascalon", "U73B", {"tck": 0, "tdi": 1, "tdo": 2, "tms": 3}, "U73 channel B (J71)",
+                         "U73 channel B, ftdi://ftdi:4232h/2, TDI BDBUS1 as direction 0x02 and TDO bit 2, BDBUS7 "
+                         "left an input")),
     JtagLoop("RCPU", [("tck", Pin("PF12", "STM32_JTAG0_TCK"), "U64 pin 4 (JTAG_TCK_SOC_1V8)"),
                       ("tms", Pin("PF11", "STM32_JTAG0_TMS"), "U64 pin 6 (JTAG_TMS_SOC_1V8)"),
                       ("trst", Pin("PF15", "STM32_JTAG0_TRST"), "U64 pin 7 (JTAG_TRSTN_SOC_1V8)"),
                       ("tdi", Pin("PF13", "STM32_JTAG0_TDI"), "U64 pin 5 (JTAG_TDI_SOC_1V8)")],
-             tdo="U88 pin 4 (JTAG_TDO_SOC_1V8)", rails=HOLD3),
-    JtagPath("RCPU", "JTAG-RCPU", ("U64 pin 5 (JTAG_TDI_SOC_1V8)", "U88 pin 4 (JTAG_TDO_SOC_1V8)"),
-             "U73 channel A, ftdi://ftdi:4232h/1, TDI ADBUS1 as direction 0x02 and TDO bit 2", rails=HOLD3),
+             tdo="U88 pin 4 (JTAG_TDO_SOC_1V8)", rails=HOLD3,
+             usb=JtagUsb("JTAG-RCPU", "U73A", {"tck": 0, "tdi": 1, "tdo": 2, "tms": 3, "trst": 5}, "U73 channel A (J71)",
+                         "U73 channel A, ftdi://ftdi:4232h/1, TDI ADBUS1 as direction 0x02 and TDO bit 2")),
     # Each console's loop, then a tty at the same pads instead of the loop, each direction on its own,
     # then the loop again with the UART mux on its other routes, the near end
     # then a tty on this machine: the SoC-side bridge U73's channels C and D, the third and fourth
@@ -2672,6 +2816,11 @@ async def main():
                         "a serial cable on the RCPU console's header, each looped through; without it the operator "
                         "answers for a terminal on the tty; BMC/Host=/dev/ttyACM0 a tty at the console's own far end, "
                         "its pads, which the BMC sends to and receives from")
+    parser.add_argument("--ftdi", metavar="NAME=URL", action="append", default=[],
+                        help="a USB bridge channel on this machine, as the tables name it, U73A, U73B or U42A on the SLT, "
+                        "and its pyftdi URL, ftdi://ftdi:4232h:SERIAL/1 for channel A of the FT4232H with that serial "
+                        "number, /2 for B: the script drives its lines itself, in bitbang mode, where the prompts would "
+                        "ask for a one-liner, and reads TDO there for the jtag group")
     parser.add_argument("--board", choices=sorted(BOARDS), help="the board, when the BMC's board target does not say")
     parser.add_argument("--only", metavar="GROUPS", help="run these check groups alone, comma separated")
     parser.add_argument("--skip", metavar="GROUPS", help="leave these check groups out, comma separated")
@@ -2701,6 +2850,12 @@ async def main():
         if not dev or key.count("/") != 1:
             parser.error(f"--far-tty takes route/console=DEV, not {arg!r}")
         far_ttys[key] = dev
+    ftdis = {}
+    for arg in args.ftdi:
+        name, _, url = arg.partition("=")
+        if not name or not url.startswith("ftdi://"):
+            parser.error(f"--ftdi takes NAME=ftdi://..., not {arg!r}")
+        ftdis[name] = url
     tests = [t.lower() for t in args.test]
     selected = lambda check: ((not only or KIND_OF[type(check)] in only) and KIND_OF[type(check)] not in skip
                               and (not tests or any(t in title(check).lower() for t in tests)))
@@ -2751,7 +2906,7 @@ async def main():
     interrupts = Interrupts(asyncio.current_task())
     loop.add_signal_handler(signal.SIGINT, interrupts)
     try:
-        rc = await run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts)
+        rc = await run_checks(link, args, selected, report, counts, far_ttys, ftdis, campaign, interrupts)
     except CheckError as e:
         print(f"{link.name}: {e}", file=sys.stderr)
         if isinstance(e, LinkLost):
@@ -2858,7 +3013,7 @@ async def campaign_end(campaign, args, checks, stopped=False):
           f"{campaign.summary(checks)}")
 
 
-async def run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts):
+async def run_checks(link, args, selected, report, counts, far_ttys, ftdis, campaign, interrupts):
     """Open the shell, name the board, run what the menu chooses, keeping each check's result as it
     ends; 0, 130 when stopped by Ctrl-C, or 2 when the board or the build is not one to test."""
     async with Shell(link) as sh:
@@ -2914,7 +3069,7 @@ async def run_checks(link, args, selected, report, counts, far_ttys, campaign, i
             lines.append(report_text(status, kind, what, detail))
             report(status, kind, what, detail)
 
-        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys)
+        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, ftdis)
         stopped = None  # what stopped the run short: a Ctrl-C, or the link lost
         try:
             await tester.start()
