@@ -16,6 +16,22 @@
 };
 
 /*
+ * The SoC link, with a device the BMC can answer as: an EEPROM, 256 bytes
+ * at 0x50, for an I2C master at the SoC side of the shifter to write and
+ * read through the BMC's controller, the far end of a link that has no
+ * device on it otherwise. Registered only while the board test's check
+ * runs, `i2c target register i2c1_target`, the bus being the BMC's to
+ * drive the rest of the time.
+ */
+&i2c1 {
+	i2c1_target: eeprom@50 {
+		compatible = "zephyr,i2c-target-eeprom";
+		reg = <0x50>;
+		size = <256>;
+	};
+};
+
+/*
  * The checks route every mux by hand, there being no SoC to protect in
  * this build, so BootFlash and SD are not held-only here.
  */

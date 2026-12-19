@@ -60,12 +60,17 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
   skips; their other steps run on either build.
 - The Atlantis boards: the `i2c` shell, with the PMIC bus controller
   `i2c4` enabled, which on the EVB reaches its bus only after the
-  R930-R933 rework its `doc/hardware.rst` describes. `BootFlash` and `SD` are not held-only here, so that
+  R930-R933 rework its `doc/hardware.rst` describes, and an EEPROM the
+  BMC can answer as on the SoC link `i2c1`, 256 bytes at 0x50, for an
+  I2C master at the far end of the link to write and read through: the
+  `i2c` group registers it for its far-end check and unregisters it
+  after, the bus being the BMC's to drive otherwise. `BootFlash` and `SD` are not held-only here, so that
   the `mux` check can route them by hand; the hogs and the default
   route stay the board's, and the SoC boots from NOR under the test
   image as under the production one. The host power sequencer logs
   each step at debug level, for the `power` check's order and timing.
-- The Nucleo boards: the `i2c` shell, for the Arduino header's `i2c1`.
+- The Nucleo boards: the `i2c` shell, for the Arduino header's `i2c1`,
+  and the same EEPROM on it, for a master on D14 and D15.
 
 The shells drive pins behind the firmware's back. A pin reconfigured by
 `gpio conf` loses the polarity and pull its driver gave it until that
@@ -244,6 +249,8 @@ i2c read i2c2 49 0f 2              # TMP117 device ID, two bytes
 i2c speed i2c2 3                   # 1 MHz; 1 is 100 kHz, 2 is 400 kHz (the devicetree's for I2C6)
 i2c write i2c2 49 02 00 00         # TMP117 high limit to 0 C: PD3 asserts within a second
 i2c write i2c2 49 02 60 00         # and back to 192 C; i2c read i2c2 49 01 2 clears the flags
+i2c target register i2c1_target    # the BMC answers at 0x50 on i2c1 as a 256-byte EEPROM, for a master at the far end
+i2c target unregister i2c1_target  # and is the bus's controller again
 nor hold 300                       # the flash's mux at the BMC for five minutes, for a meter: nor-slt.md's first step
 jtag loop Ascalon tdi 1000         # TDI jumpered to TDO: bits, wrong ones, time
 console loop Host 3000000 256 Host 16   # TX jumpered to RX: 16 x 256 bytes sent and back at 3 Mbaud
