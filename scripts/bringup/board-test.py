@@ -95,6 +95,13 @@ READY = "Press Enter when ready"  # the prompt where the heading has said what t
 RULE = "-" * 80  # between checks
 
 
+def step_gaps(logs):
+    """The sequencer's steps from its log, (enable, ms after the first), in order; nothing when
+    the debug level's lines, "rail_on: P5V on", are not there."""
+    steps = [(t, m.group(1)) for t, msg in logs for m in [re.match(r"^(?:\w+: )?(\S+) on$", msg)] if m]
+    return [(name, round((t - steps[0][0]) * 1000)) for t, name in steps]
+
+
 def log_entry(line):
     """A log line as (seconds into the day, module, message), or None for anything else."""
     m = LOGSTAMP.match(line)
@@ -106,6 +113,7 @@ def log_entry(line):
 
 KINDS = ("read", "sensor", "mux", "switch", "drive", "loop", "external", "i2c", "jtag", "uart", "power",
          "reset")
+SCOPE_CHANNELS = 4  # an oscilloscope's channels, unless --scope-channels says
 
 
 class CheckError(Exception):
@@ -448,6 +456,29 @@ class Power:
     pmic: Pmic | None = None
     module: str = "wallabmc_power"  # the sequencer's log module
     measure: list = field(default_factory=list)  # (what, where, want) for a meter with the host on
+
+
+@dataclass
+class Scope:
+    """The host rails on an oscilloscope through power on, power off and the thermal trip, for the
+    timing and voltages the MCU sees only as power goods. The first rail is the reference, on
+    channel 1 in every pass and the trigger; the others take the scope's other channels,
+    --scope-channels of them in all, a pass at a time. Each pass powers the host on, single shot on
+    the reference rising, the operator reading each rail's settled voltage, judged against its
+    nominal to within tolerance, and saying whether the rails rose in the sequencer's order, each
+    once, with no dip or overshoot; powers off on the reference falling, the operator saying
+    whether every rail fell, the reference last, 100 ms after the rest; and powers on again for
+    the trip, the operator moving channel 1 to the fault's far side as the trigger, grounding it
+    and driving it high, and saying whether the rails on the other channels fell within a few
+    milliseconds of the edge. What the operator notes of the timing is kept with the results."""
+
+    name: str
+    probes: list  # (net, nominal volts, where to probe), the first the reference
+    fault: Pin
+    trip: str  # the fault's far side, grounded then driven high, and the trip pass's trigger
+    order: str  # the rails' order up, as the sequencer enables them, for the question
+    module: str = "wallabmc_power"  # the sequencer's log module
+    tolerance: float = 0.05  # of the nominal, each way
 
 
 def button(label, looks):
@@ -1012,10 +1043,13 @@ async def tty_loopback(dev, baud, pattern):
 
 
 class Tester:
-    def __init__(self, shell, report, ask, far_ttys=None, ftdis=None, far_i2c=None):
+    def __init__(self, shell, report, ask, far_ttys=None, ftdis=None, far_i2c=None, ask_line=None,
+                 scope_channels=SCOPE_CHANNELS):
         self.sh = shell
         self.report = report
         self.ask = ask  # async (text, question) -> "y", "n" or "s" to skip; None when running --batch
+        self.ask_line = ask_line  # async (prompt) -> what the operator typed; None when running --batch
+        self.scope_channels = scope_channels
         self.far_ttys = far_ttys or {}  # "route/console" -> the tty on this machine at that route's far end
         self.ftdis = ftdis or {}  # a USB bridge channel's name, as the tables have it -> its pyftdi URL
         self.far_i2c = far_i2c or {}  # an I2C bus's label -> the pyftdi URL of a master at its far end
@@ -2025,18 +2059,16 @@ class Tester:
 
     def power_steps(self, c, logs):
         """The sequencer's step log against the expected order, with the time each step took."""
-        # The debug level's lines carry the function's name first, rail_on: P5V on
-        steps = [(t, m.group(1)) for t, msg in logs for m in [re.match(r"^(?:\w+: )?(\S+) on$", msg)] if m]
+        steps = step_gaps(logs)
         if not steps:
             self.report("FAIL", "power", "power on", "logged no steps, so the order is not checked: the sequencer's "
                         "debug log is off or lost; the board validation build compiles it in (CONFIG_APP_BOARD_TEST)")
             return
-        names = [name for _, name in steps]
+        names = [name for name, _ in steps]
         if names != c.steps:
             self.report("FAIL", "power", "power on", f"logged the steps {', '.join(names)}; expected {', '.join(c.steps)}")
             return
-        t0 = steps[0][0]
-        gaps = ", ".join(f"{name} +{round((t - t0) * 1000)} ms" for t, name in steps)
+        gaps = ", ".join(f"{name} +{ms} ms" for name, ms in steps)
         self.report("PASS", "power", "power on", f"logged its {len(steps)} steps in order: {gaps}")
 
     async def power_pins(self, c, stage, reset, goods, outs):
@@ -2117,6 +2149,130 @@ class Tester:
         self.report("PASS", "power", f"{c.fault.signal} trip", f"{trip}, off {round((times[off] - times[trip]) * 1000)} ms later")
         return True
 
+    # The host rails on an oscilloscope, the operator reading it
+
+    async def scope(self, c):
+        await self.release()  # the sequence runs from nothing
+        state = await self.sh.value("power state")
+        if not state.endswith(": off"):
+            self.report("SKIP", "power", "scope", f"not tried: {state.lower()}; power the host off first")
+            return
+        ref, *others = c.probes
+        per_pass = max(1, self.scope_channels - 1)
+        groups = [others[i:i + per_pass] for i in range(0, len(others), per_pass)]
+        try:
+            for n, group in enumerate(groups, 1):
+                rails = [ref, *group]
+                probes = "; ".join(f"channel {i} on {net} at {where}" for i, (net, _, where) in enumerate(rails, 1))
+                if not await self.hands("power", "scope", f"Pass {n} of {len(groups)}: put {probes}; single shot, "
+                                        f"triggered on channel 1 rising at {ref[1] / 2:g} V, 200 ms a division; "
+                                        "then press Enter"):
+                    return
+                if not await self.scope_pass(c, rails, n):
+                    return
+        finally:
+            # Powered off whatever the passes did, as the power check does; already off, it says nothing
+            try:
+                out = await self.sh.run("power off", timeout=POWER_TIMEOUT)
+            except LinkLost:
+                raise
+            except CheckError as e:
+                out = [str(e)]
+            if out:
+                self.report("FAIL", "power", "power off", f"at the end: {' / '.join(out)}")
+
+    async def scope_pass(self, c, rails, n):
+        """One set of rails on the scope through power on, power off and the trip. Returns
+        whether the host is off and the next pass can go."""
+        what = f"rails (pass {n})"
+        logs = await self.power_logs(c, "power on")
+        if logs is None:
+            return False
+        steps = step_gaps(logs)
+        if steps:
+            self.report("INFO", "power", what, "the enables went " + ", ".join(f"{name} +{ms} ms" for name, ms in steps))
+        for net, nominal, where in rails if n == 1 else rails[1:]:  # the reference read once
+            volts = await self.scope_volts(what, net, nominal, c.tolerance)
+            if volts is None:
+                return False
+        seen = await self.seen("power", what, f"Did the rails rise in order, {c.order}, each once, with no dip or "
+                               f"overshoot past {c.tolerance:.0%}?")
+        if seen is None:
+            return False
+        self.report("PASS" if seen else "FAIL", "power", what,
+                    f"power on: the rails {'rise' if seen else 'do not rise'} in order, each once, within {c.tolerance:.0%}")
+        await self.scope_note(what, "power on")
+        if not await self.hands("power", what, "Re-arm the scope, triggered on channel 1 falling, then press Enter"):
+            return False
+        if await self.power_logs(c, "power off") is None:
+            return False
+        seen = await self.seen("power", what, f"Did every rail fall, {rails[0][0]} last, about 100 ms after the others, "
+                               "and none rise again?")
+        if seen is None:
+            return False
+        self.report("PASS" if seen else "FAIL", "power", what,
+                    f"power off: {'every rail falls, ' + rails[0][0] + ' last' if seen else 'the rails do not fall as they should'}")
+        await self.scope_note(what, "power off")
+        # The trip: the host on again, the fault's far side grounded first, as the power check does,
+        # since the shifter's pull-up holds it high and the sequencer acts on a rising edge alone
+        if not await self.hands("power", what, f"Move channel 1 to {c.trip}, the trigger on it rising at 0.9 V, 2 ms a "
+                                "division; then press Enter"):
+            return False
+        if await self.power_logs(c, "power on") is None:
+            return False
+        if not await self.hands("power", what, f"Ground {c.trip}, then press Enter"):
+            return False
+        level = await self.sh.get(c.fault)
+        if level:
+            self.report("FAIL", "power", what, f"{c.fault.signal} reads 1 with its far side grounded: the drive does not "
+                        "reach it")
+            return False
+        state = await self.sh.value("power state")
+        if not state.endswith(": on"):
+            self.report("FAIL", "power", what, f"{state.lower()} once {c.fault.signal} is grounded: tripped on the way?")
+            return False
+        self.sh.take_logs()  # the trip's lines are those from here
+        if not await self.hands("power", what, "Re-arm the scope, single shot, then drive it to 1.8 V, then press Enter"):
+            return False
+        off = await self.power_trip(c)
+        seen = await self.seen("power", what, f"Did the rails on channels 2 to {len(rails)} fall within a few milliseconds "
+                               f"of the {c.fault.signal} edge?")
+        if seen is not None:
+            self.report("PASS" if seen else "FAIL", "power", what,
+                        f"trip: the rails {'fall' if seen else 'do not fall'} within milliseconds of {c.fault.signal}")
+            await self.scope_note(what, "the trip")
+        return off
+
+    async def scope_volts(self, what, net, nominal, tolerance):
+        """The rail's settled voltage as the operator reads it off the scope, judged against its
+        nominal: the volts, 0 for a reading skipped, or None when the operator skips the check."""
+        low, high = nominal * (1 - tolerance), nominal * (1 + tolerance)
+        while True:
+            text = (await self.ask_line(f"  >> {net}: its settled voltage on the scope, in V [a number, Enter to skip "
+                                        "it, or s to skip the check] ")).strip().lower()
+            if text in ("s", "skip"):
+                self.report("SKIP", "power", what, f"{net} not read")
+                return None
+            if not text:
+                self.report("SKIP", "power", what, f"{net} not read")
+                return 0
+            try:
+                volts = float(text.rstrip("v").strip())
+                break
+            except ValueError:
+                print("  A number of volts, as 1.79")
+        if low <= volts <= high:
+            self.report("PASS", "power", what, f"{net} settles at {volts:g} V, {nominal:g} V nominal")
+        else:
+            self.report("FAIL", "power", what, f"{net} settles at {volts:g} V, outside {low:.3g} to {high:.3g} V")
+        return volts
+
+    async def scope_note(self, what, when):
+        """What the operator saw of the timing, kept as an INFO line when there is anything."""
+        note = (await self.ask_line(f"  >> Ramp times, order, or anything else seen at {when} [Enter for nothing] ")).strip()
+        if note:
+            self.report("INFO", "power", what, f"{when}, seen: {note}")
+
     # The MCU's reset: the shell gone and back
 
     async def reset(self, c):
@@ -2194,15 +2350,15 @@ class Tester:
 
 # The checks that are all the operator's doing: with no operator, --batch, they ask for nothing
 # One whose far end is a device named on the command line runs without them: Tester.unattended()
-HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, JtagLoop, UartLoop, UartCross, Reset)
+HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, JtagLoop, UartLoop, UartCross, Scope, Reset)
 
 KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
            I2cBus: "i2c", I2cAlert: "i2c", I2cFar: "i2c", JtagLoop: "jtag",
            UartLoop: "uart",
-           UartCross: "uart", UartPath: "uart", UartFar: "uart", Power: "power", Reset: "reset"}
+           UartCross: "uart", UartPath: "uart", UartFar: "uart", Power: "power", Scope: "power", Reset: "reset"}
 # The Tester method that runs a check, where it is not the group's name
-METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
+METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far", Scope: "scope",
           UartCross: "uart_cross", UartPath: "uart_path", UartFar: "uart_far"}
 
 
@@ -2258,6 +2414,8 @@ def title(check):
         return f"reset button {check.button}"
     if isinstance(check, Power):
         return f"{check.name} on and off"
+    if isinstance(check, Scope):
+        return f"{check.name} on the scope"
     raise TypeError(check)
 
 
@@ -2333,6 +2491,16 @@ def steps(check):
             out.append(f"Measure {where} when asked: {want}")
         out.append(f"Ground {check.trip} when asked")
         out.append("Drive it to 1.8 V when asked")
+    elif isinstance(check, Scope):
+        ref, *others = check.probes
+        out.append("Turn 12 V on")
+        out.append("Put J17 at 2-5")
+        out.append("Leave the socket empty, or fit a SoC meant to run")
+        out.append(f"Put the scope's channel 1 on {ref[0]} at {ref[2]}, the trigger, and its other channels on the "
+                   f"rails each pass names (--scope-channels says how many): " +
+                   ", ".join(f"{net} at {where}" for net, _, where in others))
+        out.append("Read each rail's settled voltage off the scope when asked, and say whether the rails rose and fell in order")
+        out.append(f"Move channel 1 to {check.trip} for each pass's trip, ground it and drive it to 1.8 V when asked")
     return out
 
 
@@ -2359,6 +2527,8 @@ def describe(check):
         return check.bus
     if isinstance(check, Power):
         return "power"
+    if isinstance(check, Scope):
+        return "scope"
     if isinstance(check, Reset):
         return f"{check.button} ({check.signal})"
     if hasattr(check, "pin"):
@@ -2579,6 +2749,24 @@ ATLANTIS_SLT = [
                    ("PWR2_GD at the SoC", "across R867 (PWR2_GD_1V8 to ground)", "about 1.65 V, not 3.3 V"),
                    ("OTP_PWRRDY at the SoC", "across R871 (OTP_PWRRDY to ground)", "about 1.65 V, not 3.3 V"),
                    ("PG_PH1", "PC7 (PG_PH1, clamped by DS2)", "at least 2.3 V, the MCU's input high level")]),
+    # The rails themselves, on a scope, where the regulators' outputs can be reached: the inductor's
+    # output side, or the MPM54304's VOUT pins (power.md of the schematic notes, sheets 41 to 45).
+    # Nominals are the dividers' (DVDD_3V3 is set to 3.32 V, DDR_VDD2L to 0.898 V); P5V, the first
+    # up and the last down, is the reference on channel 1
+    Scope("host rails", [("P5V", 5.0, "L54's output side (sheet 45)"),
+                         ("VCORE_0V8", 0.8, "L17's output side (sheet 41)"),
+                         ("DVDD_1V8", 1.8, "U53 pin 15 (VOUT1, sheet 43)"),
+                         ("DVDD_3V3", 3.32, "U53 pin 9 (VOUT2, sheet 43)"),
+                         ("AVDD_1V8", 1.8, "U53 pin 32 (VOUT3, sheet 43)"),
+                         ("AVDD_0V8", 0.8, "U53 pin 23 (VOUT4, sheet 43)"),
+                         ("DDR_VDD1", 1.8, "L23's output side (sheet 44)"),
+                         ("DDR_VDD2H", 1.05, "L24's output side (sheet 44)"),
+                         ("DDR_VDD2L", 0.9, "U27's output (sheet 44)"),
+                         ("DDR_VDDQ", 0.5, "U26's VDDQ output (sheet 44)"),
+                         ("PCIE_0V8", 0.8, "L45's output side (sheet 42)"),
+                         ("PCIE_1V8", 1.8, "L46's output side (sheet 42)")],
+          fault=Pin("PG0", "TJ_MAX_3V3"), trip="U61 pin 7 (TJ_MAX_1V8)",
+          order="P5V, VCORE_0V8, the MPM54304's four together, DDR_VDD1 then VDD2H, DDR_VDD2L, DDR_VDDQ, PCIE_0V8, PCIE_1V8"),
     Reset("B3", "the MCU reset button"),
 ]
 
@@ -2939,6 +3127,9 @@ async def main():
                         "i2c1=ftdi://ftdi:232h/1, an FTDI in pyftdi's I2C mode, AD0 SCL, AD1 and AD2 SDA, AD7 to SCL for "
                         "clock stretching, at the bus's level, 1.8 V on the SLT; the script makes the BMC a target and "
                         "writes and reads it from there")
+    parser.add_argument("--scope-channels", type=int, default=SCOPE_CHANNELS, metavar="N",
+                        help=f"the oscilloscope's channels, for the power group's rails check: the reference rail and N-1 "
+                        f"others a pass (default {SCOPE_CHANNELS})")
     parser.add_argument("--board", choices=sorted(BOARDS), help="the board, when the BMC's board target does not say")
     parser.add_argument("--only", metavar="GROUPS", help="run these check groups alone, comma separated")
     parser.add_argument("--skip", metavar="GROUPS", help="leave these check groups out, comma separated")
@@ -2980,6 +3171,8 @@ async def main():
         if not bus or not url.startswith("ftdi://"):
             parser.error(f"--far-i2c takes BUS=ftdi://..., not {arg!r}")
         far_i2c[bus] = url
+    if args.scope_channels < 2:
+        parser.error("--scope-channels takes 2 or more")
     tests = [t.lower() for t in args.test]
     selected = lambda check: ((not only or KIND_OF[type(check)] in only) and KIND_OF[type(check)] not in skip
                               and (not tests or any(t in title(check).lower() for t in tests)))
@@ -3193,7 +3386,8 @@ async def run_checks(link, args, selected, report, counts, far_ttys, ftdis, far_
             lines.append(report_text(status, kind, what, detail))
             report(status, kind, what, detail)
 
-        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, ftdis, far_i2c)
+        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, ftdis, far_i2c,
+                        None if args.batch else read_line, args.scope_channels)
         stopped = None  # what stopped the run short: a Ctrl-C, or the link lost
         try:
             await tester.start()

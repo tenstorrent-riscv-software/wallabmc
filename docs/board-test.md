@@ -134,7 +134,9 @@ the clock stretching the STM32 does while its interrupt takes a byte,
 at the link's own level, 1.8 V through U67 on the SLT, which an FT232H
 gives with its VCCIO at 1.8 V. A check whose far end is a device named
 this way runs without an operator, under `--batch` too, when nothing
-else needs hands.
+else needs hands. `--scope-channels N` says how many channels the
+oscilloscope has for the rails check, four unless said: the reference
+rail and N-1 others a pass.
 
 The checks come in groups, `--only` and `--skip` taking a comma
 separated list of them:
@@ -152,7 +154,7 @@ separated list of them:
 | `jtag` | With a chain's output connected to TDO at their shifters' 1.8 V pins, one line at a time, has `jtag loop` drive a pattern as the bit-bang does and read it back, and reports the rate. Through the same connection, with the chain's mux on `USB`, the SoC-side bridge's half of the mux: with its channel named by `--ftdi U73A=URL` or `U73B=URL`, the script drives the line from the bridge in pyftdi's bitbang mode and reads TDO there, high and low, for each of the four lines; without it, with TDI left on TDO, asks for TDI to be driven from the bridge with the one-liner in the table's comment, and whether TDO followed. | A connection, moved four times, the bridge on J71 driving through each, or the operator through the last |
 | `uart` | With a host console's UART looped at its shifter's 1.8 V pins, TX connected to RX, has `console loop` send 4 KiB, as 16 patterns of 256 bytes, and read it back at each baud rate from 9600 or 115200 to 6 Mbaud: the devicetree's rate must work, the rest say where the path gives out, and a closing line says the highest rate it held. Then, with a tty on the machine running the script at the same pins in place of the loop, named with `--far-tty BMC/Host=DEV`, has `console send` send the 4 KiB to it and `console recv` await the 4 KiB sent from it, at each rate up to 3 Mbaud, each direction on its own, with a closing line each. Then, with the loop again and the `UART` mux on `USB` and on `Header`, sends 4 KiB out of a tty on the machine running the script, the SoC-side bridge's channel or a serial cable on the header, and reads it back there at each rate up to 3 Mbaud: the halves of the mux a loopback through the BMC never crosses. Then, with the mux put on `BMC`, nothing must come back: the mux switches. Each tty is named with `--far-tty`; without it the operator opens the tty in a terminal, with local echo off, and says whether typed characters come back, on the route and then off it. Last, with the two consoles connected to each other, TX to the other's RX, sends from each and reads back on the other at each rate: a receiver against the other transmitter's clock, which a loopback never is, so a baud rate off on one UART shows. | A connection, then a 1.8 V tty at the same pins, then the connection again with the bridge on J71 and a serial cable, then two connections |
 | `reset` | Has the operator press the MCU's reset button while it watches the uptime: the shell must go away, and come back, over the console or the network alike, with an uptime shorter than the wait. Runs after the rest, the shell being lost and found again, and only with auto power-on off in the BMC's configuration, since a BMC that boots with it on powers the host on. | The button |
-| `power` | Reads the host reset, the power goods and the handshakes with the host off, then runs `power on`: the sequencer's step log must name every rail in order, and is timed; the pins are read again, and the PMICs' status registers, the MPM54304's power good a buck and the TPS62868s' fault flags; the operator measures the handshakes at the SoC's balls and PG_PH1 at the MCU; the operator grounds TJ_MAX at its SoC side, where the shifter's pull-up holds it high with no SoC, and then drives it high, the rising edge of which must power the host off, or `power off` runs; the pins and PMICs are read once more, and the host is powered off at the end whichever stage fails. Needs 12 V, J17 at 2-5 and the socket empty, or a SoC meant to run. | The confirmation, the PMIC jumpers, a 1.8 V drive on TJ_MAX |
+| `power` | Reads the host reset, the power goods and the handshakes with the host off, then runs `power on`: the sequencer's step log must name every rail in order, and is timed; the pins are read again, and the PMICs' status registers, the MPM54304's power good a buck and the TPS62868s' fault flags; the operator measures the handshakes at the SoC's balls and PG_PH1 at the MCU; the operator grounds TJ_MAX at its SoC side, where the shifter's pull-up holds it high with no SoC, and then drives it high, the rising edge of which must power the host off, or `power off` runs; the pins and PMICs are read once more, and the host is powered off at the end whichever stage fails. Needs 12 V, J17 at 2-5 and the socket empty, or a SoC meant to run. Then puts the rails themselves on an oscilloscope, the SLT's twelve, where the regulators' outputs can be reached: P5V, the first up and the last down, on channel 1 as the trigger in every pass, and the others on the scope's remaining channels, `--scope-channels` of them in all, a pass at a time. Each pass powers the host on, single shot on P5V rising, and asks for each rail's settled voltage, judged against its nominal to 5 %, and whether the rails rose in the sequencer's order with no dip or overshoot; powers off on P5V falling, and asks whether every rail fell, P5V last; and powers on again for the trip, channel 1 moved to TJ_MAX's far side as the trigger, which the operator grounds and drives high, and asks whether the rails fell within milliseconds of the edge. Whatever the operator notes of the timing is kept with the results, and the enables' own times from the log are printed beside them. | The confirmation, the PMIC jumpers, a 1.8 V drive on TJ_MAX; a scope, its probes moved a pass at a time |
 
 A check that needs a host rail with the host off, the SoC-side level
 shifters' DVDD_1V8 or the SD slot's DVDD_3V3, has the script hold the
@@ -226,10 +228,11 @@ PASS: input PC13 reads 1 while B1 is held.
 --------------------------------------------------------------------------------
 ```
 
-What it does not cover: the rails' voltages, which the `power` group
-sees only through the power goods and the PMICs' status registers (the
-bring-up checklist in the board's `doc/hardware.rst` has the meter
-steps); the SD card path, which `scripts/bringup/test-sd.py` brings up
+What it does not cover: the rails' voltages and ramps by any means but
+the operator's reading of a scope, the `power` group's own view being
+the power goods and the PMICs' status registers (the bring-up
+checklist in the board's `doc/hardware.rst` has the meter steps); the
+SD card path, which `scripts/bringup/test-sd.py` brings up
 ([docs/sd-slt.md](sd-slt.md)), though the slot's mux and the card
 detects are read here; the boot flash, which `scripts/bringup/test-nor.py`
 validates through the writer ([docs/nor-slt.md](nor-slt.md)); the
