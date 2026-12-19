@@ -21,7 +21,9 @@ need hands, or a word: a DIP switch section to flip while the MCU reads
 its line, a pin the MCU drives while a meter is on its test point, a
 jumper between two pins, a line driven from the USB bridge. Each of those
 says what to do and waits for Enter, or asks what is seen and takes y or
-n, as pressed; s skips one, and --batch skips them all.
+n, as pressed; s skips one, and --batch skips them all. A check whose far
+end is a device on this machine, a tty at a console's far end given with
+--far-tty, runs by itself once the device is named.
 
 Every check starts with a line saying what it tests, and each of its steps
 ends with a PASS, FAIL, SKIP or INFO line; the exit status is 1 when any
@@ -76,9 +78,14 @@ POWER_TIMEOUT = 30  # eleven steps of up to a second each, and their settling
 # What "jtag loop" and "console loop" print
 JTAG_LOOP = re.compile(r"^\S+ \S+: (\d+) bits, (\d+) wrong(?:, first at bit (\d+))?, (\d+) us$")
 UART_LOOP = re.compile(r"^\S+ (?:to \S+ )?at (\d+) baud: (\d+) sent, (\d+) back, (\d+) wrong(, errors:.*)?$")
+UART_SEND = re.compile(r"^\S+ at (\d+) baud: (\d+) sent$")  # what "console send" prints
+UART_RECV = re.compile(r"^\S+ at (\d+) baud: (\d+) expected, (\d+) back, (\d+) wrong(, errors:.*)?$")  # and "console recv"
 HEXDUMP = re.compile(r"^[0-9A-Fa-f]{8}: ((?:[0-9a-f]{2}\s+)+)\|")  # shell_hexdump_line
 UART_LOOP_BYTES = 256  # what a console loop sends at each rate, console loop's most
 UART_LOOP_PASSES = 16  # and how many times over
+# The pattern the console commands send and expect, src/board_test.c's: byte i is 0x55 ^ (i * 29)
+UART_PATTERN = bytes((0x55 ^ (i * 29)) & 0xFF for i in range(UART_LOOP_BYTES)) * UART_LOOP_PASSES
+FAR_TTY_START = 0.3  # seconds for the shell to have taken "console recv" and set the rate, before the tty sends
 SENSOR = re.compile(r"^Sensor (\S+): (-?\d+\.\d+) °C$")  # what "sensors show" prints
 UPTIME = re.compile(r"^Uptime: (\d+) ms$")  # what "kernel uptime" prints
 AUTO_POWERON = re.compile(r"^Host auto poweron: (\d+)$")  # a line of "config show"
@@ -349,6 +356,23 @@ class UartPath:
     baud: int  # the devicetree's rate, which must work
     bauds: tuple = (115200, 460800, 921600, 1500000, 3000000)  # the rates termios names, to 3 Mbaud
     off: str = "BMC"  # the route the mux is put on to show nothing comes back then
+    rails: str = ""  # the rail to hold the power sequence up to, the host off, for what this needs
+
+
+@dataclass
+class UartFar:
+    """A host console's UART with a tty on this machine at its far end, the shifter's 1.8 V pins,
+    the mux on the BMC's route: the pattern sent out of the console by "console send" and read at
+    the tty, then written at the tty and awaited by "console recv", at each baud rate, each
+    direction on its own, which a loopback never is. The tty is given with --far-tty BMC/console=DEV:
+    a J-Link's VCOM with its VTref on DVDD_1V8, or a 1.8 V USB serial cable; without it the check
+    is skipped, there being no one to read the far end."""
+
+    console: str
+    port: str  # what the tty is and where it connects: its RX to the console's TX, TX to RX, ground
+    baud: int  # the devicetree's rate, which must work
+    bauds: tuple = (115200, 460800, 921600, 1500000, 3000000)  # the rates termios names, to 3 Mbaud
+    route: str = "BMC"  # the mux's route to the BMC, the key's first half
     rails: str = ""  # the rail to hold the power sequence up to, the host off, for what this needs
 
 
@@ -681,12 +705,16 @@ class Shell:
                 raise LinkLost(f"no shell back within {timeout:g} s: {last}")
             await asyncio.sleep(1)
 
-    async def run(self, cmd, timeout=CMD_TIMEOUT):
+    async def run(self, cmd, timeout=CMD_TIMEOUT, meanwhile=None):
         """Send cmd and return its output lines: without the echo, the prompt, the log lines that
-        share the channel, and the escape sequences. None sends nothing and waits for a prompt."""
+        share the channel, and the escape sequences. None sends nothing and waits for a prompt.
+        meanwhile is awaited once the command has gone, before its answer is read: what the far
+        end does while the command runs."""
         if cmd is not None:
             await self.flush()
             await self.link.send(cmd + "\n")
+        if meanwhile is not None:
+            await meanwhile
         text = ""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -804,70 +832,106 @@ class Shell:
             raise CheckError(f"mux {name} {route}: {line}")
 
 
+class FarTty:
+    """A tty on this machine at the far end of a console, raw at a baud rate: what arrives is kept
+    for read(), and write() sends. Opened for one rate and closed after it, the tty's own settings
+    put back for whatever uses it next. A CheckError for a tty that cannot be opened, goes away,
+    or a rate termios does not name."""
+
+    def __init__(self, dev, baud):
+        self.dev = dev
+        self.baud = baud
+        self.fd = None
+        self.was = None
+        self.got = bytearray()
+        self.gone = None  # how the tty went, once it has
+
+    async def __aenter__(self):
+        speed = getattr(termios, f"B{self.baud}", None)
+        if speed is None:
+            raise CheckError(f"{self.baud} baud is not a rate the tty takes")
+        try:
+            self.fd = os.open(self.dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            raise CheckError(f"{self.dev}: {os_error_text(e)}") from None
+        try:
+            self.was = termios.tcgetattr(self.fd)
+            tty.setraw(self.fd)
+            attrs = termios.tcgetattr(self.fd)
+            attrs[2] = (attrs[2] & ~(termios.CRTSCTS | termios.CSTOPB)) | termios.CLOCAL | termios.CREAD
+            attrs[4] = attrs[5] = speed
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            termios.tcflush(self.fd, termios.TCIOFLUSH)
+        except (OSError, termios.error) as e:
+            await self.__aexit__()
+            raise CheckError(f"{self.dev}: {os_error_text(e)}") from None
+        asyncio.get_running_loop().add_reader(self.fd, self._readable)
+        return self
+
+    async def __aexit__(self, *exc):
+        loop = asyncio.get_running_loop()
+        loop.remove_reader(self.fd)
+        if self.was is not None:
+            try:
+                termios.tcsetattr(self.fd, termios.TCSANOW, self.was)
+            except (OSError, termios.error):
+                pass
+        os.close(self.fd)
+        self.fd = None
+
+    def _readable(self):
+        try:
+            data = os.read(self.fd, 4096)
+        except BlockingIOError:
+            return
+        except OSError as e:  # the tty gone
+            data, self.gone = b"", os_error_text(e)
+        if not data:  # hung up: the descriptor stays readable
+            self.gone = self.gone or "hung up"
+            asyncio.get_running_loop().remove_reader(self.fd)
+            return
+        self.got.extend(data)
+
+    async def write(self, data, deadline):
+        """Send data, by the loop time deadline: a CheckError when the tty took only part of it."""
+        loop = asyncio.get_running_loop()
+        left = data
+        while left and loop.time() < deadline:
+            try:
+                left = left[os.write(self.fd, left):]
+            except BlockingIOError:
+                await asyncio.sleep(0.01)
+            except OSError as e:
+                raise CheckError(f"{self.dev}: {os_error_text(e)}") from None
+        if left:
+            raise CheckError(f"{self.dev} took {len(data) - len(left)} of {len(data)} bytes")
+
+    async def read(self, n, deadline):
+        """What has arrived, once n bytes have, or at the loop time deadline: all of it, the
+        bytes beyond n included."""
+        loop = asyncio.get_running_loop()
+        while len(self.got) < n and loop.time() < deadline and not self.gone:
+            await asyncio.sleep(0.02)
+        if self.gone:
+            raise CheckError(f"{self.dev}: {self.gone}")
+        return bytes(self.got)
+
+
+def wrong_bytes(got, pattern):
+    """How many of got differ from pattern, those beyond its end included."""
+    return sum(a != b for a, b in zip(got, pattern)) + max(0, len(got) - len(pattern))
+
+
 async def tty_loopback(dev, baud, pattern):
     """Send pattern out of a tty on this machine, raw at baud, and read back what comes while it goes:
     (bytes back, bytes wrong), the wrong ones counted against the pattern, and any beyond it. A
     CheckError for a tty that cannot be opened, goes away or does not take the whole pattern, or a
     rate termios does not name: nothing back from such a tty says nothing of the far end."""
-    speed = getattr(termios, f"B{baud}", None)
-    if speed is None:
-        raise CheckError(f"{baud} baud is not a rate the tty takes")
-    try:
-        fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    except OSError as e:
-        raise CheckError(f"{dev}: {os_error_text(e)}") from None
-    loop = asyncio.get_running_loop()
-    got = bytearray()
-    was = None
-    gone = None  # how the tty went while the pattern was out
-
-    def readable():
-        nonlocal gone
-        try:
-            data = os.read(fd, 4096)
-        except BlockingIOError:
-            return
-        except OSError as e:  # the tty gone
-            data, gone = b"", os_error_text(e)
-        if not data:  # hung up: the descriptor stays readable
-            gone = gone or "hung up"
-            loop.remove_reader(fd)
-            return
-        got.extend(data)
-    try:
-        was = termios.tcgetattr(fd)
-        tty.setraw(fd)
-        attrs = termios.tcgetattr(fd)
-        attrs[2] = (attrs[2] & ~(termios.CRTSCTS | termios.CSTOPB)) | termios.CLOCAL | termios.CREAD
-        attrs[4] = attrs[5] = speed
-        termios.tcsetattr(fd, termios.TCSANOW, attrs)
-        termios.tcflush(fd, termios.TCIOFLUSH)
-        loop.add_reader(fd, readable)
-        deadline = loop.time() + 2 + 4 * len(pattern) * 10 / baud  # the wire time, four times over
-        data = pattern
-        while data and loop.time() < deadline:
-            try:
-                data = data[os.write(fd, data):]
-            except BlockingIOError:
-                await asyncio.sleep(0.01)
-        while len(got) < len(pattern) and loop.time() < deadline:
-            await asyncio.sleep(0.05)
-        if gone:
-            raise CheckError(f"{dev}: {gone}")
-        if data:
-            raise CheckError(f"{dev} took {len(pattern) - len(data)} of {len(pattern)} bytes")
-    except (OSError, termios.error) as e:
-        raise CheckError(f"{dev}: {os_error_text(e)}") from None
-    finally:
-        loop.remove_reader(fd)
-        if was is not None:
-            try:
-                termios.tcsetattr(fd, termios.TCSANOW, was)  # as it was, for whatever uses it next
-            except (OSError, termios.error):
-                pass
-        os.close(fd)
-    wrong = sum(a != b for a, b in zip(got, pattern)) + max(0, len(got) - len(pattern))
-    return len(got), wrong
+    async with FarTty(dev, baud) as far:
+        deadline = asyncio.get_running_loop().time() + 2 + 4 * len(pattern) * 10 / baud  # the wire time, four times over
+        await far.write(pattern, deadline)
+        got = await far.read(len(pattern), deadline)
+    return len(got), wrong_bytes(got, pattern)
 
 
 # ---------------------------------------------------------------------------
@@ -1474,8 +1538,8 @@ class Tester:
         if holder:
             self.report("SKIP", "uart", what, f"{c.mux} is held by {holder}")
             return
-        if dev is not None:
-            ready = await self.hands("uart", what, f"With {dev} free, {READY[0].lower() + READY[1:]}")
+        if dev is not None:  # with nobody at the bench, the tty is taken as set up
+            ready = self.ask is None or await self.hands("uart", what, f"With {dev} free, {READY[0].lower() + READY[1:]}")
         else:
             ready = await self.hands("uart", what, f"Plug in {c.port}, and open that tty in a terminal at {c.baud} baud "
                                      f"with local echo off (screen DEV {c.baud}), then press Enter")
@@ -1531,6 +1595,92 @@ class Tester:
             self.report("PASS", "uart", what, f"at {baud} baud, {back} bytes back through {dev}")
             return True
         self.report(status, "uart", what, f"at {baud} baud, {back} of {len(pattern)} bytes back through {dev}, {wrong} wrong")
+        return False
+
+    async def uart_far(self, c):
+        what = f"{c.console} and its far tty"
+        key = f"{c.route}/{c.console}"
+        dev = self.far_ttys.get(key)
+        if dev is None:
+            self.report("SKIP", "uart", what, f"needs --far-tty {key}=DEV, {c.port}")
+            return
+        try:
+            os.close(os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK))
+        except OSError as e:
+            self.report("FAIL", "uart", what, f"{dev}: {e.strerror}")
+            return
+        # With nobody at the bench, the tty is taken as connected
+        if self.ask is not None and not await self.hands("uart", what, f"With {dev} connected, {READY[0].lower() + READY[1:]}"):
+            return
+        out, back = [], []
+        for baud in sorted({c.baud, *c.bauds}):
+            status = "FAIL" if baud <= c.baud else "INFO"
+            out.append((baud, await self.far_send(c, dev, baud, what, status)))
+            back.append((baud, await self.far_recv(c, dev, baud, what, status)))
+        self.held("uart", f"{c.console} to the tty", out, lambda r: f"{r} baud", "the fastest tried")
+        self.held("uart", f"{c.console} from the tty", back, lambda r: f"{r} baud", "the fastest tried")
+
+    async def far_send(self, c, dev, baud, what, status):
+        """console send at the rate, the pattern read at the tty, reported; status is what a loss
+        is. Returns whether every byte came."""
+        wire = len(UART_PATTERN) * 10 / baud
+        try:
+            async with FarTty(dev, baud) as far:
+                out = await self.sh.run(f"console send {c.console} {baud} {UART_LOOP_BYTES} {UART_LOOP_PASSES}",
+                                        timeout=CMD_TIMEOUT + 2 * wire)
+                # The last bytes are off the wire once the command returns; the USB's latency remains
+                got = await far.read(len(UART_PATTERN), asyncio.get_running_loop().time() + 1)
+        except LinkLost:
+            raise
+        except CheckError as e:
+            self.report(status, "uart", what, f"at {baud} baud, to the tty: {e}")
+            return False
+        m = next((m for m in map(UART_SEND.match, out) if m), None)
+        not_put_back = any("could not put" in line for line in out)
+        if m is None or not_put_back:
+            self.report("FAIL" if m or not_put_back else status, "uart", what,
+                        f"at {baud} baud, to the tty: {' / '.join(out) if out else 'no answer'}")
+            return False
+        sent = int(m.group(2))
+        wrong = wrong_bytes(got, UART_PATTERN)
+        if sent == len(UART_PATTERN) == len(got) and not wrong:
+            self.report("PASS", "uart", what, f"at {baud} baud, {sent} bytes to the tty")
+            return True
+        short = f"{sent} of {len(UART_PATTERN)} bytes sent, " if sent != len(UART_PATTERN) else ""
+        self.report(status, "uart", what, f"at {baud} baud, {short}{len(got)} of {sent} bytes at the tty, {wrong} wrong")
+        return False
+
+    async def far_recv(self, c, dev, baud, what, status):
+        """console recv at the rate, the pattern written at the tty while it waits, reported; status
+        is what a loss is. Returns whether every byte came."""
+        wire = len(UART_PATTERN) * 10 / baud
+        timeout_ms = int(2000 + 1000 * wire)
+
+        async def feed(far):
+            await asyncio.sleep(FAR_TTY_START)
+            await far.write(UART_PATTERN, asyncio.get_running_loop().time() + 2 + 4 * wire)
+
+        try:
+            async with FarTty(dev, baud) as far:
+                out = await self.sh.run(f"console recv {c.console} {baud} {UART_LOOP_BYTES} {UART_LOOP_PASSES} {timeout_ms}",
+                                        timeout=CMD_TIMEOUT + timeout_ms / 1000 + 2 * wire, meanwhile=feed(far))
+        except LinkLost:
+            raise
+        except CheckError as e:
+            self.report(status, "uart", what, f"at {baud} baud, from the tty: {e}")
+            return False
+        m = next((m for m in map(UART_RECV.match, out) if m), None)
+        not_put_back = any("could not put" in line for line in out)
+        if m is None or not_put_back:
+            self.report("FAIL" if m or not_put_back else status, "uart", what,
+                        f"at {baud} baud, from the tty: {' / '.join(out) if out else 'no answer'}")
+            return False
+        _, want, back, wrong = (int(x) for x in m.groups()[:4])
+        errors = m.group(5) or ""
+        if back == want and not wrong and not errors:
+            self.report("PASS", "uart", what, f"at {baud} baud, {back} bytes from the tty")
+            return True
+        self.report(status, "uart", what, f"at {baud} baud, {back} of {want} bytes from the tty, {wrong} wrong{errors}")
         return False
 
     async def uart_run(self, src, dst, baud, status):
@@ -1803,16 +1953,17 @@ class Tester:
 
 
 # The checks that are all the operator's doing: with no operator, --batch, they ask for nothing
-HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, JtagLoop, JtagPath, UartLoop, UartCross, UartPath, Reset)
+# A far-tty check with its tty given runs without them
+HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, JtagLoop, JtagPath, UartLoop, UartCross, Reset)
 
 KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
            I2cBus: "i2c", I2cAlert: "i2c", JtagLoop: "jtag", JtagPath: "jtag",
            UartLoop: "uart",
-           UartCross: "uart", UartPath: "uart", Power: "power", Reset: "reset"}
+           UartCross: "uart", UartPath: "uart", UartFar: "uart", Power: "power", Reset: "reset"}
 # The Tester method that runs a check, where it is not the group's name
 METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", JtagPath: "jtag_path",
-          UartCross: "uart_cross", UartPath: "uart_path"}
+          UartCross: "uart_cross", UartPath: "uart_path", UartFar: "uart_far"}
 
 
 def connect(link):
@@ -1861,6 +2012,8 @@ def title(check):
         return f"consoles {check.a} and {check.b} connected"
     if isinstance(check, UartPath):
         return f"console {check.console} by {check.route}"
+    if isinstance(check, UartFar):
+        return f"console {check.console} with a tty at its far end"
     if isinstance(check, Reset):
         return f"reset button {check.button}"
     if isinstance(check, Power):
@@ -1920,6 +2073,9 @@ def steps(check):
         out.append(f"Plug in {check.port}")
         out.append(f"Name that tty with --far-tty {check.route}/{check.console}=DEV and leave it free, or open it in a "
                    f"terminal at {check.baud} baud with local echo off and answer the prompts")
+    elif isinstance(check, UartFar):
+        out.append(f"Connect {check.port}")
+        out.append(f"Name that tty with --far-tty {check.route}/{check.console}=DEV and leave it free")
     elif isinstance(check, Reset):
         out.append(f"Press {button(check.button, check.looks)} when asked, within {RESET_WAIT} s")
     elif isinstance(check, Power):
@@ -1950,6 +2106,8 @@ def describe(check):
         return f"{check.a} and {check.b}"
     if isinstance(check, UartPath):
         return f"{check.console} by {check.route}"
+    if isinstance(check, UartFar):
+        return f"{check.console} and its far tty"
     if isinstance(check, JtagPath):
         return f"{check.chain} by {check.route}"
     if isinstance(check, Switch):
@@ -2118,17 +2276,24 @@ ATLANTIS_SLT = [
              tdo="U88 pin 4 (JTAG_TDO_SOC_1V8)", rails=HOLD3),
     JtagPath("RCPU", "JTAG-RCPU", ("U64 pin 5 (JTAG_TDI_SOC_1V8)", "U88 pin 4 (JTAG_TDO_SOC_1V8)"),
              "U73 channel A, ftdi://ftdi:4232h/1, TDI ADBUS1 as direction 0x02 and TDO bit 2", rails=HOLD3),
-    # Each console's loop, then the same loop with the UART mux on its other routes, the near end
+    # Each console's loop, then a tty at the same pads instead of the loop, each direction on its own,
+    # then the loop again with the UART mux on its other routes, the near end
     # then a tty on this machine: the SoC-side bridge U73's channels C and D, the third and fourth
     # ttyUSB the J71 cable makes, carry UART0 and UART1; headers J77 and J78 take a 3.3 V USB serial
     # cable, its TX to pin 1, RX to pin 2, GND to pin 4. Each is given with --far-tty route/console=DEV.
     # Last, the two consoles connected to each other.
     UartLoop("Host", HOST_PADS, 115200, rails=HOLD3),
+    UartFar("Host", f"a 1.8 V tty at the Host console's pads: its RX to {HOST_PADS[0]}, its TX to {HOST_PADS[1]}, "
+            "ground to ground, a J-Link's VCOM with VTref on U89 pin 1 (DVDD_1V8), or a 1.8 V serial cable",
+            115200, rails=HOLD3),
     UartPath("Host", "UART", "USB", "the J71 cable: its fourth tty is U73 channel D, the Host console", HOST_PADS, 115200,
              rails=HOLD3),
     UartPath("Host", "UART", "Header", "a 3.3 V USB serial cable on J78: TX to pin 1, RX to pin 2, GND to pin 4",
              HOST_PADS, 115200, rails=HOLD3),
     UartLoop("RCPU", RCPU_PADS, 9600, rails=HOLD3),
+    UartFar("RCPU", f"a 1.8 V tty at the RCPU console's pads: its RX to {RCPU_PADS[0]}, its TX to {RCPU_PADS[1]}, "
+            "ground to ground, a J-Link's VCOM with VTref on U89 pin 1 (DVDD_1V8), or a 1.8 V serial cable",
+            9600, rails=HOLD3),
     UartPath("RCPU", "UART", "USB", "the J71 cable: its third tty is U73 channel C, the RCPU console", RCPU_PADS, 9600,
              rails=HOLD3),
     UartPath("RCPU", "UART", "Header", "a 3.3 V USB serial cable on J77: TX to pin 1, RX to pin 2, GND to pin 4",
@@ -2175,6 +2340,8 @@ NUCLEO = [
     Loop(Pin("PF15", "D2"), Pin("PF14", "D4"), ("CN10 D2", "CN10 D4")),
     I2cBus("i2c1", "Arduino D14 SDA, D15 SCL", {}),
     UartLoop("Host", ("CN10 D1 (USART6 TX)", "CN10 D0 (USART6 RX)"), 115200),
+    UartFar("Host", "a 3.3 V USB serial cable: its RX to CN10 D1 (USART6 TX), its TX to CN10 D0 (USART6 RX), GND to GND",
+            115200),
     Reset("B2", "the black RESET button"),
 ]
 
@@ -2500,10 +2667,11 @@ async def main():
                         help="the BMC's serial console, /dev/ttyUSB2: the shell is driven there, with no network")
     parser.add_argument("--baud", type=int, default=115200, help="the console tty's rate (default 115200)")
     parser.add_argument("--far-tty", metavar="ROUTE/CONSOLE=DEV", action="append", default=[],
-                        help="a tty on this machine at the far end of a console's mux route, for the uart group's loops "
-                        "through it: USB/Host=/dev/ttyUSB7 is the USB bridge's channel for the Host console, "
-                        "Header/RCPU=/dev/ttyUSB8 a serial cable on the RCPU console's header; without it the "
-                        "operator answers for a terminal on the tty")
+                        help="a tty on this machine at the far end of a console's mux route, for the uart group: "
+                        "USB/Host=/dev/ttyUSB7 is the USB bridge's channel for the Host console, Header/RCPU=/dev/ttyUSB8 "
+                        "a serial cable on the RCPU console's header, each looped through; without it the operator "
+                        "answers for a terminal on the tty; BMC/Host=/dev/ttyACM0 a tty at the console's own far end, "
+                        "its pads, which the BMC sends to and receives from")
     parser.add_argument("--board", choices=sorted(BOARDS), help="the board, when the BMC's board target does not say")
     parser.add_argument("--only", metavar="GROUPS", help="run these check groups alone, comma separated")
     parser.add_argument("--skip", metavar="GROUPS", help="leave these check groups out, comma separated")
