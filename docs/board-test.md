@@ -50,7 +50,9 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
   the bit-bang does and reads it back on TDO, and `console loop`, which
   sends a pattern out of a host console's UART at any baud rate and
   reads it back on that UART or on another, each through a jumper or a
-  wire at the far end of the link. The writers' `sd hold` and `nor
+  wire at the far end of the link; `console send` and `console recv`
+  send the same pattern to, and await it from, a tty at the far end,
+  one direction at a time. The writers' `sd hold` and `nor
   hold`, which keep the slot powered or the flash's mux at the BMC for
   a meter, are this build's too: the first step of the bring-up
   procedures [sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md), and
@@ -246,6 +248,8 @@ nor hold 300                       # the flash's mux at the BMC for five minutes
 jtag loop Ascalon tdi 1000         # TDI jumpered to TDO: bits, wrong ones, time
 console loop Host 3000000 256 Host 16   # TX jumpered to RX: 16 x 256 bytes sent and back at 3 Mbaud
 console loop Host 115200 64 RCPU   # Host TX connected to RCPU RX: read back on the RCPU console
+console send Host 115200 256 16    # 16 x 256 bytes out of the Host console, for a tty at its far end to read
+console recv Host 115200 256 16    # and awaited from that tty, 2 s and their wire time: back, wrong, errors
 power hold MPM54304_EN             # steps 1 to 3 up, the host in reset: DVDD_1V8 and DVDD_3V3 for the links and the SD slot
 power release                      # and down again
 power on                           # the step log follows, at debug level

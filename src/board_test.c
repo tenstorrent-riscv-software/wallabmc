@@ -417,12 +417,151 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 	return rc < 0 ? rc : 0;
 }
 
+/*
+ * console send <console> <baud> [bytes] [passes]: the pattern out of the
+ * console's UART at the baud rate, as console loop sends it, for whatever
+ * is at the far end to read: a tty on the machine running the board test,
+ * which checks it there. The bytes sent are printed, once the last are
+ * off the wire, and the rate is put back.
+ */
+static int cmd_console_send(const struct shell *sh, size_t argc, char **argv)
+{
+	static uint8_t pattern[PATTERN_MAX];
+	struct console *c = console_find(argv[1]);
+	unsigned long baud = strtoul(argv[2], NULL, 10);
+	unsigned long n = argc > 3 ? strtoul(argv[3], NULL, 10) : 64;
+	unsigned long passes = argc > 4 ? strtoul(argv[4], NULL, 10) : 1;
+	unsigned long sent = 0;
+	struct console_test t;
+	int rc;
+
+	if (!c || !c->ready) {
+		shell_error(sh, "No console %s", argv[1]);
+		return -ENOENT;
+	}
+	if (!console_test_args_ok(sh, baud, n, passes))
+		return -EINVAL;
+	rc = console_test_begin(sh, &t, c, c, baud, "console send");
+	if (rc)
+		return rc;
+
+	for (unsigned long i = 0; i < n; i++)
+		pattern[i] = pattern_byte(i);
+	for (unsigned long pass = 0; pass < passes; pass++) {
+		rc = console_write_all(c, pattern, n, baud);
+		if (rc < 0)
+			break;
+		sent += rc;
+	}
+	/* The transmit buffer's worth may still be going out: its time on the wire before the rate changes */
+	k_msleep(20 + (CONSOLE_TX_BUF_SIZE * 10 * 1000) / baud);
+
+	shell_print(sh, "%s at %lu baud: %lu sent", c->name, baud, sent);
+	if (rc >= 0 && sent != n * passes)
+		rc = -EIO;
+	if (console_test_end(sh, &t))
+		rc = -EIO;
+	return rc < 0 ? rc : 0;
+}
+
+/*
+ * console recv <console> <baud> [bytes] [passes] [timeout-ms]: the rate
+ * set and the pattern, bytes long and passes times over, awaited from
+ * whatever is at the far end, read from the console's ring as it comes
+ * and checked against the pattern, until all of it has come or the
+ * timeout has passed, 2 s and the pattern's time on the wire unless
+ * said. What comes after it, or instead of it, is wrong. The totals are
+ * printed, with the UART's error flags when it raised any, and the rate
+ * is put back.
+ */
+static int cmd_console_recv(const struct shell *sh, size_t argc, char **argv)
+{
+	static uint8_t back[PATTERN_MAX];
+	struct console *c = console_find(argv[1]);
+	unsigned long baud = strtoul(argv[2], NULL, 10);
+	unsigned long n = argc > 3 ? strtoul(argv[3], NULL, 10) : 64;
+	unsigned long passes = argc > 4 ? strtoul(argv[4], NULL, 10) : 1;
+	unsigned long want = n * passes, got = 0, timeout;
+	struct console_test t;
+	k_timepoint_t end;
+	char errs[48];
+	int err, rc;
+	uint64_t pos;
+	ssize_t r;
+	int wrong = 0;
+
+	if (!c || !c->ready) {
+		shell_error(sh, "No console %s", argv[1]);
+		return -ENOENT;
+	}
+	if (!console_test_args_ok(sh, baud, n, passes))
+		return -EINVAL;
+	timeout = argc > 5 ? strtoul(argv[5], NULL, 10) : 2000 + (want * 10 * 1000) / baud;
+	if (timeout == 0 || timeout > 30000) {
+		shell_error(sh, "Up to 30000 ms");
+		return -EINVAL;
+	}
+	rc = console_test_begin(sh, &t, c, c, baud, "console recv");
+	if (rc)
+		return rc;
+
+	console_seek_end(c, &pos);
+	uart_err_check(c->uart); /* the flags from before, dropped */
+	end = sys_timepoint_calc(K_MSEC(timeout));
+	while (got < want) {
+		r = console_read_async(c, back, MIN(sizeof(back), want - got), &pos);
+		if (r == -EAGAIN || r == 0) {
+			if (sys_timepoint_expired(end))
+				break;
+			k_msleep(1);
+			continue;
+		}
+		if (r < 0) {
+			rc = r;
+			break;
+		}
+		console_read_consume(c, r, &pos);
+		for (ssize_t i = 0; i < r; i++) {
+			if (back[i] != pattern_byte((got + i) % n))
+				wrong++;
+		}
+		got += r;
+	}
+	if (rc >= 0) {
+		/* A moment for what follows the pattern, which is wrong too: count it, not skip it */
+		k_msleep(20 + 2 * (n * 10 * 1000) / baud);
+		while ((r = console_read_async(c, back, sizeof(back), &pos)) > 0) {
+			console_read_consume(c, r, &pos);
+			got += r;
+			wrong += r;
+		}
+	}
+	err = uart_err_check(c->uart);
+	uart_errors(errs, sizeof(errs), err);
+
+	shell_print(sh, "%s at %lu baud: %lu expected, %lu back, %d wrong%s", c->name, baud, want, got,
+		    wrong, errs);
+	if (rc >= 0 && (got != want || wrong || err > 0))
+		rc = -EIO;
+	if (console_test_end(sh, &t))
+		rc = -EIO;
+	return rc < 0 ? rc : 0;
+}
+
 /* The test build's own console command: the image has none otherwise */
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_console_cmds,
 	SHELL_CMD_ARG(loop, NULL,
 		      "<console> <baud> [bytes] [to] [passes]: TX jumpered to RX at the far end, or "
 		      "wired to the console to's RX, a pattern sent at the baud rate and read back there",
 		      cmd_console_loop, 3, 3),
+	SHELL_CMD_ARG(send, NULL,
+		      "<console> <baud> [bytes] [passes]: the pattern sent at the baud rate, for the "
+		      "far end to read",
+		      cmd_console_send, 3, 2),
+	SHELL_CMD_ARG(recv, NULL,
+		      "<console> <baud> [bytes] [passes] [timeout-ms]: the pattern awaited from the "
+		      "far end at the baud rate and checked",
+		      cmd_console_recv, 3, 3),
 	SHELL_SUBCMD_SET_END);
 SHELL_CMD_REGISTER(console, &sub_console_cmds, "Host console tests", NULL);
 
