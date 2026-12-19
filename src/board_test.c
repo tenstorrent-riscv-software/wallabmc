@@ -151,6 +151,150 @@ SHELL_CMD_REGISTER(jtag, &sub_jtag_cmds, "JTAG chain tests", NULL);
 
 #ifdef CONFIG_APP_CONSOLE_LOGGER
 
+/* The pattern the console tests send, this long at most: byte i is 0x55 ^ (i * 29) */
+#define PATTERN_MAX 256
+
+static uint8_t pattern_byte(unsigned long i)
+{
+	return 0x55 ^ (uint8_t)(i * 29);
+}
+
+/*
+ * The arguments every console test takes: 1200 to 15000000 baud, up to
+ * PATTERN_MAX bytes, up to 1000 passes, and no more than 30 s of sending,
+ * a pass being the bytes' time on the wire three times over and 20 ms.
+ */
+static bool console_test_args_ok(const struct shell *sh, unsigned long baud, unsigned long n,
+				 unsigned long passes)
+{
+	if (baud < 1200 || baud > 15000000 || n == 0 || n > PATTERN_MAX || passes == 0 || passes > 1000 ||
+	    passes * (20 + 3 * n * 10000 / baud) > 30000) {
+		shell_error(sh, "1200 to 15000000 baud, up to %u bytes, up to 1000 passes, 30 s in all",
+			    PATTERN_MAX);
+		return false;
+	}
+	return true;
+}
+
+/* The receiving UART's error flags, as the totals line says them */
+static void uart_errors(char *buf, size_t size, int err)
+{
+	if (err > 0)
+		snprintf(buf, size, ", errors:%s%s%s%s%s", (err & UART_ERROR_OVERRUN) ? " overrun" : "",
+			 (err & UART_ERROR_FRAMING) ? " framing" : "", (err & UART_ERROR_PARITY) ? " parity" : "",
+			 (err & UART_ERROR_NOISE) ? " noise" : "", (err & UART_BREAK) ? " break" : "");
+	else
+		buf[0] = '\0';
+}
+
+/*
+ * A console, or two, taken for a test at a baud rate: their muxes held on
+ * the BMC's routes, the rates held so that nothing saves the test's, and
+ * the UARTs at the rate, who naming the command that holds the muxes.
+ * console_test_end() puts the rates back and lets go of it all.
+ */
+struct console_test {
+	struct console *c;	/* the console that sends */
+	struct console *to;	/* the one that receives: c itself in a loop */
+	uint32_t saved;		/* their rates from before */
+	uint32_t saved_to;
+	bool to_mux;		/* to's mux is held too */
+	bool to_baud;		/* to's rate was set */
+};
+
+static int console_test_end(const struct shell *sh, struct console_test *t);
+
+static int console_test_begin(const struct shell *sh, struct console_test *t, struct console *c,
+			      struct console *to, unsigned long baud, const char *who)
+{
+	int rc;
+
+	*t = (struct console_test){ .c = c, .to = to };
+	if (c->mux) {
+		rc = mux_hold(c->mux, c->mux_route, who);
+		if (rc) {
+			shell_error(sh, "%s: mux %s not routed to the BMC (err=%d)", c->name,
+				    c->mux_label, rc);
+			return rc;
+		}
+	}
+	/* The receiving console's mux too, unless it is behind the same one, which cannot be held on two routes */
+	if (to != c && to->mux && to->mux == c->mux && strcmp(to->mux_route, c->mux_route)) {
+		shell_error(sh, "%s and %s need %s on different routes", c->name, to->name, c->mux_label);
+		rc = -EINVAL;
+		goto out;
+	}
+	if (to != c && to->mux && to->mux != c->mux) {
+		rc = mux_hold(to->mux, to->mux_route, who);
+		if (rc) {
+			shell_error(sh, "%s: mux %s not routed to the BMC (err=%d)", to->name,
+				    to->mux_label, rc);
+			goto out;
+		}
+		t->to_mux = true;
+	}
+
+	/*
+	 * As console_baud_set() does, but the rates are not kept, and no
+	 * other change of rate saves the rates meanwhile, with these in them
+	 */
+	rc = console_bauds_hold();
+	if (rc) {
+		shell_error(sh, "the rates are being changed: try again");
+		goto out;
+	}
+	t->saved = c->baud;
+	t->saved_to = to->baud;
+	rc = console_uart_baud(c, baud);
+	if (rc) {
+		shell_error(sh, "%s: %lu baud refused (err=%d)", c->name, baud, rc);
+		console_bauds_release();
+		goto out;
+	}
+	if (to != c) {
+		rc = console_uart_baud(to, baud);
+		if (rc) {
+			shell_error(sh, "%s: %lu baud refused (err=%d)", to->name, baud, rc);
+			console_test_end(sh, t); /* c's rate back, and the holds let go */
+			return rc;
+		}
+		t->to_baud = true;
+	}
+
+	return 0;
+out:
+	if (t->to_mux)
+		mux_release(to->mux);
+	if (c->mux)
+		mux_release(c->mux);
+	return rc;
+}
+
+/*
+ * The rates back and the holds let go: -EIO when a rate would not go
+ * back, which fails the test whatever the pattern did, since it leaves
+ * the console wrong.
+ */
+static int console_test_end(const struct shell *sh, struct console_test *t)
+{
+	int rc = 0;
+
+	if (console_uart_baud(t->c, t->saved)) {
+		shell_error(sh, "%s: could not put %u baud back", t->c->name, t->saved);
+		rc = -EIO;
+	}
+	if (t->to_baud && console_uart_baud(t->to, t->saved_to)) {
+		shell_error(sh, "%s: could not put %u baud back", t->to->name, t->saved_to);
+		rc = -EIO;
+	}
+	console_bauds_release();
+	if (t->to_mux)
+		mux_release(t->to->mux);
+	if (t->c->mux)
+		mux_release(t->c->mux);
+	return rc;
+}
+
 /*
  * The pattern into the console, in the pieces its transmit buffer takes:
  * a write that took part is given that part's time on the wire before
@@ -194,18 +338,17 @@ static ssize_t console_write_all(struct console *c, const uint8_t *buf, size_t n
  */
 static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 {
-	static uint8_t pattern[256], back[256];
+	static uint8_t pattern[PATTERN_MAX], back[PATTERN_MAX];
 	struct console *c = console_find(argv[1]);
 	struct console *to = argc > 4 ? console_find(argv[4]) : c;
 	unsigned long baud = strtoul(argv[2], NULL, 10);
 	unsigned long n = argc > 3 ? strtoul(argv[3], NULL, 10) : 64;
 	unsigned long passes = argc > 5 ? strtoul(argv[5], NULL, 10) : 1;
 	unsigned long sent = 0, back_n = 0;
-	bool to_mux = false, to_baud = false;
-	char errs[48] = "";
+	struct console_test t;
+	char errs[48];
 	int err = 0;
 	uint64_t pos;
-	uint32_t saved, saved_to;
 	int rc, wrong = 0;
 
 	if (!c || !c->ready) {
@@ -216,64 +359,14 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 		shell_error(sh, "No console %s", argv[4]);
 		return -ENOENT;
 	}
-	if (baud < 1200 || baud > 15000000 || n == 0 || n > sizeof(pattern) || passes == 0 || passes > 1000 ||
-	    passes * (20 + 3 * n * 10000 / baud) > 30000) {
-		shell_error(sh, "1200 to 15000000 baud, up to %u bytes, up to 1000 passes, 30 s in all",
-			    (unsigned int)sizeof(pattern));
+	if (!console_test_args_ok(sh, baud, n, passes))
 		return -EINVAL;
-	}
-	if (c->mux) {
-		rc = mux_hold(c->mux, c->mux_route, "console loop");
-		if (rc) {
-			shell_error(sh, "%s: mux %s not routed to the BMC (err=%d)", c->name,
-				    c->mux_label, rc);
-			return rc;
-		}
-	}
-	/* The receiving console's mux too, unless it is behind the same one, which cannot be held on two routes */
-	if (to != c && to->mux && to->mux == c->mux && strcmp(to->mux_route, c->mux_route)) {
-		shell_error(sh, "%s and %s need %s on different routes", c->name, to->name, c->mux_label);
-		rc = -EINVAL;
-		goto out;
-	}
-	if (to != c && to->mux && to->mux != c->mux) {
-		rc = mux_hold(to->mux, to->mux_route, "console loop");
-		if (rc) {
-			shell_error(sh, "%s: mux %s not routed to the BMC (err=%d)", to->name,
-				    to->mux_label, rc);
-			goto out;
-		}
-		to_mux = true;
-	}
-
-	/*
-	 * As console_baud_set() does, but the rates are not kept, and no
-	 * other change of rate saves the rates meanwhile, with these in them
-	 */
-	rc = console_bauds_hold();
-	if (rc) {
-		shell_error(sh, "the rates are being changed: try again");
-		goto out;
-	}
-	saved = c->baud;
-	saved_to = to->baud;
-	rc = console_uart_baud(c, baud);
-	if (rc) {
-		shell_error(sh, "%s: %lu baud refused (err=%d)", c->name, baud, rc);
-		console_bauds_release();
-		goto out;
-	}
-	if (to != c) {
-		rc = console_uart_baud(to, baud);
-		if (rc) {
-			shell_error(sh, "%s: %lu baud refused (err=%d)", to->name, baud, rc);
-			goto back;
-		}
-		to_baud = true;
-	}
+	rc = console_test_begin(sh, &t, c, to, baud, "console loop");
+	if (rc)
+		return rc;
 
 	for (unsigned long i = 0; i < n; i++)
-		pattern[i] = 0x55 ^ (uint8_t)(i * 29);
+		pattern[i] = pattern_byte(i);
 	uart_err_check(to->uart); /* the flags from before, dropped */
 	for (unsigned long pass = 0; pass < passes; pass++) {
 		ssize_t got;
@@ -309,11 +402,7 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 		if (e > 0)
 			err |= e;
 	}
-	if (err > 0) {
-		snprintf(errs, sizeof(errs), ", errors:%s%s%s%s%s", (err & UART_ERROR_OVERRUN) ? " overrun" : "",
-			 (err & UART_ERROR_FRAMING) ? " framing" : "", (err & UART_ERROR_PARITY) ? " parity" : "",
-			 (err & UART_ERROR_NOISE) ? " noise" : "", (err & UART_BREAK) ? " break" : "");
-	}
+	uart_errors(errs, sizeof(errs), err);
 
 	if (to != c)
 		shell_print(sh, "%s to %s at %lu baud: %lu sent, %lu back, %d wrong%s", c->name, to->name,
@@ -323,22 +412,8 @@ static int cmd_console_loop(const struct shell *sh, size_t argc, char **argv)
 			    back_n, wrong, errs);
 	if (rc >= 0 && (back_n != sent || wrong || err > 0))
 		rc = -EIO;
-back:
-	/* A rate not put back is a failure of the test, whatever the pattern did */
-	if (console_uart_baud(c, saved)) {
-		shell_error(sh, "%s: could not put %u baud back", c->name, saved);
+	if (console_test_end(sh, &t))
 		rc = -EIO;
-	}
-	if (to_baud && console_uart_baud(to, saved_to)) {
-		shell_error(sh, "%s: could not put %u baud back", to->name, saved_to);
-		rc = -EIO;
-	}
-	console_bauds_release();
-out:
-	if (to_mux)
-		mux_release(to->mux);
-	if (c->mux)
-		mux_release(c->mux);
 	return rc < 0 ? rc : 0;
 }
 
