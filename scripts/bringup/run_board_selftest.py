@@ -230,12 +230,12 @@ def board_test():
 # ------------------------------------------------------------------- cases
 
 def c_list():
-    """the five checks have their headings, between power and reset"""
+    """the five checks have their headings, after the power group and before reset"""
     with tempfile.TemporaryDirectory(prefix="board-selftest-") as tmp:
         r = subprocess.run([sys.executable, "-B", TEST, "--list", "--board", "atlantis_slt", "--status",
                             os.path.join(tmp, "none.json")], capture_output=True, text=True, timeout=60)
     titles = [line[6:-1] for line in r.stdout.splitlines() if line.startswith("Test: ")]
-    want = ["host rails on and off", CARD + "probed", CARD + "detect, the card out and in",
+    want = ["host rails on and off", "host rails on the scope", CARD + "probed", CARD + "detect, the card out and in",
             CARD + "written and read back", FLASH + "probed", FLASH + "written and read back, every sector",
             "reset button B3"]
     if r.returncode or titles[-len(want):] != want:
