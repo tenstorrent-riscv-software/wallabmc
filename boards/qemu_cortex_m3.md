@@ -109,3 +109,61 @@ That build has no TLS, because the machine has no room for it. So this
 test does not send an image over HTTPS.
 
 CI does not make that build or run that test.
+
+### Testing the EEPROM checks
+
+The `eeprom` checks of
+[scripts/bringup/board-test.py](../scripts/bringup/board-test.py)
+check the identity EEPROM of an Atlantis SLT board through the BMC's
+shell ([docs/eeprom-slt.md](../docs/eeprom-slt.md)). QEMU has no I2C
+bus that this firmware can use. [sim/test-devices](../sim/test-devices)
+is a Zephyr module with one for tests: on it are a model of that
+EEPROM, an M24M01, and a device where those boards have a temperature
+sensor. Zephyr's own AT24 driver and its `eeprom` and `i2c` shell
+commands run on top of it, and the bus and the EEPROM have the names
+that they have on an Atlantis board. `fakei2c` in the shell gives the
+bus or the part a fault that a board can have, and by itself says
+which faults are set, how many writes the part took and how many of
+its pages are not blank. The module's configuration leaves the SD
+card writer out of the image: the checks do not use it, and the
+machine's 64 KB of RAM have little room. It adds the `gpio` shell,
+without which `board-test.py` takes an image for no board validation
+build. Its overlay and configuration put it on this board:
+
+```
+cd wallabmc
+T=$PWD/sim/test-devices
+west build -p always -b qemu_cortex_m3 -d build-eeprom -- \
+    -DEXTRA_ZEPHYR_MODULES=$T \
+    -DEXTRA_DTC_OVERLAY_FILE=$T/eeprom.overlay \
+    -DEXTRA_CONF_FILE=$T/eeprom.conf
+```
+
+[scripts/bringup/run_eeprom_selftest.py](../scripts/bringup/run_eeprom_selftest.py)
+runs `board-test.py` against that image, with QEMU's console on a
+pseudo-terminal and `--board atlantis_slt`, since the image names
+another board. It needs `qemu-system-arm` on the PATH, as
+`run_qemu_ci.py` does:
+
+```
+python3 scripts/bringup/run_eeprom_selftest.py --qemu build-eeprom/zephyr/zephyr.elf
+```
+
+It takes the cases of the self-test that can run there, 35 of them,
+in four minutes, and expects of the firmware what it expects of
+the simulated board: the same results of each check, as many
+writes and the same bytes in the EEPROM afterwards. For the bytes it
+reads the three pages whole where a case can leave some, and asks the
+model how many pages are not blank. Which lines the firmware's shell
+ran it cannot see: that is for the simulated board to show. The run
+shows what the simulated board cannot: that the script reads the real
+shell, with its colours, its echo and its late log lines, and that
+Zephyr's driver makes of the checks' lines the transfers that such a
+part takes, at both of its addresses and through its write cycle. It
+shows nothing about the I2C controller of an Atlantis board's MCU,
+its serial port or the part itself, nor about the 5 ms that the driver
+waits for a write: QEMU's kernel clock ticks every 10 ms, so that the
+wait is 20 ms there, and the case `slow` takes 40. It runs the script
+on the console alone: this image has no web server, and so no shell
+on a websocket. The script needs no host port, so it can run next to
+`run_qemu_ci.py`. CI neither builds this image nor runs the test.

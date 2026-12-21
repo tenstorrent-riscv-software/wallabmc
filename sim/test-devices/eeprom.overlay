@@ -1,0 +1,31 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * For tests on qemu_cortex_m3, see boards/qemu_cortex_m3.md: the I2C bus
+ * that carries the identity EEPROM of the Atlantis boards. The bus and
+ * the EEPROM have the names they have on those boards, and the EEPROM's
+ * node is the one of boards/tenstorrent/common/atlantis_mcu.dtsi.
+ */
+
+#include <mem.h>
+#include <zephyr/dt-bindings/i2c/i2c.h>
+
+/ {
+	i2c2: i2c@40005800 {
+		compatible = "wallabmc,fake-i2c";
+		reg = <0x40005800 0x400>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clock-frequency = <I2C_BITRATE_FAST>;
+
+		eeprom0: eeprom@56 {
+			compatible = "atmel,at24";
+			reg = <0x56>;
+			size = <DT_SIZE_K(128)>;
+			pagesize = <256>;
+			address-width = <16>;
+			timeout = <5>;
+		};
+	};
+};

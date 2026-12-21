@@ -12,6 +12,18 @@ bring-up checklist in the hardware reference.
 The MCU console (UART8) is channel C of the FT4232H behind the USB-C debug
 port and header J70.
 
+### Identity EEPROM
+
+The `eeprom` checks of
+[scripts/bringup/board-test.py](../scripts/bringup/board-test.py)
+check at bring-up that the BMC reaches the board's identity EEPROM,
+`eeprom0` on the bus `i2c2`, and on a yes that it takes a write:
+[docs/eeprom-slt.md](../docs/eeprom-slt.md) is the procedure. They type
+Zephyr's `eeprom` shell command, which this image does not have. Its
+`test` variant, the build of
+[Board validation](../docs/board-test.md), has it. No Atlantis board
+has run them.
+
 ### Host serial consoles
 
 Two consoles come through the board's UART muxes, which the MCU points
