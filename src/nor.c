@@ -56,6 +56,7 @@ LOG_MODULE_REGISTER(wallabmc_nor, LOG_LEVEL_INF);
 #define NOR_ROOM_MS	5000	/* nor_write_data() waits this long for room */
 #define NOR_STALL_MS	15000	/* a job that has not moved for this long is stalled */
 #define NOR_HOLD_MAX_S	600	/* the longest "nor hold" */
+#define NOR_PEEK_S	30	/* nor_peek() and nor_poke() wait this long */
 #define NOR_PRIO	K_LOWEST_APPLICATION_THREAD_PRIO
 
 /* nor_sector() has one bit of a word for each page */
@@ -70,6 +71,17 @@ BUILD_ASSERT(!IS_ENABLED(CONFIG_KERNEL_COHERENCE),
 /* The hardware handler returns 0 for an error, which reads as a CRC here */
 BUILD_ASSERT(!IS_ENABLED(CONFIG_CRC_HW_HANDLER),
 	     "the boot flash writer needs the software CRC-32: CONFIG_CRC_HW_HANDLER=n");
+
+/* What nor_peek() or nor_poke() asks of a job, and where the job answers */
+struct nor_peek {
+	uint64_t off;		/* bytes of the flash from here on */
+	size_t len;
+	uint8_t *data;		/* where they go, or */
+	const uint8_t *poke;	/* the bytes to write there */
+	struct k_sem done;	/* the job is over */
+	int ret;		/* how it ended: 0 or -errno */
+	const char *error;
+};
 
 /* One wallabmc,nor node */
 struct nor_flash {
@@ -95,12 +107,16 @@ struct nor_flash {
 
 	/*
 	 * What the job is to do: a write if size is set, a hold if hold is,
-	 * a probe if neither. Written by nor_start() under lock.
+	 * a peek if peek is, a probe if none is. Written by nor_start()
+	 * under lock.
 	 */
 	struct {
-		uint64_t size;	/* image bytes; 0 for a probe or a hold */
+		uint64_t size;	/* image bytes; 0 for any other job */
 		uint64_t offset;	/* where in the flash the image goes */
 		uint16_t hold;	/* seconds to hold the mux, flash left alone */
+		size_t peek;	/* bytes to read at off for nor_peek() */
+		uint64_t off;
+		bool poke;	/* nor_poke(): the bytes are written, not read */
 	} job;
 
 	/* What nor_get_status() reads. The nor thread writes each as it goes. */
@@ -125,6 +141,14 @@ struct nor_flash {
 	 */
 	struct k_pipe pipe;
 	uint64_t got;		/* image bytes that the caller has brought */
+
+	/*
+	 * The caller of nor_peek() or nor_poke() that waits for the job, or
+	 * NULL: the job is no peek, or its caller has stopped waiting. What
+	 * this points to is on that caller's stack, so it is only used
+	 * under lock.
+	 */
+	struct nor_peek *peek;
 };
 
 #define NOR_MUX_LABEL(node)							\
@@ -621,6 +645,106 @@ static int nor_probe(struct nor_flash *nor, const char **error)
 	return 0;
 }
 
+/*
+ * Put the next n bytes of nor_poke() into the sector at off, from skip
+ * on, and write the sector as an image's is written: see nor_sector().
+ * got is how many bytes the sectors before had.
+ */
+static int nor_poke_sector(struct nor_flash *nor, uint32_t off, size_t skip,
+			   size_t got, size_t n, const char **error)
+{
+	bool waits;
+	int ret;
+
+	k_mutex_lock(&nor->lock, K_FOREVER);
+	waits = nor->peek != NULL;
+	if (waits) {
+		memcpy(nor->buf + skip, nor->peek->poke + got, n);
+	}
+	k_mutex_unlock(&nor->lock);
+	if (!waits) {
+		/* The caller took its bytes along: write nothing more */
+		*error = "given up";
+		return -ECANCELED;
+	}
+
+	ret = nor_sector(nor, off, skip, n, error);
+	if (ret < 0) {
+		return ret;
+	}
+	if (ret > 0) {
+		nor->written++;
+	} else {
+		nor->unchanged++;
+	}
+
+	return 0;
+}
+
+/*
+ * Give the caller of nor_peek() the n bytes at buf, got bytes into its
+ * data. Under the lock: the caller may stop waiting at any time, and
+ * its data is then no longer there.
+ */
+static void nor_peek_give(struct nor_flash *nor, const uint8_t *buf, size_t got, size_t n)
+{
+	k_mutex_lock(&nor->lock, K_FOREVER);
+	if (nor->peek != NULL) {
+		memcpy(nor->peek->data + got, buf, n);
+	}
+	k_mutex_unlock(&nor->lock);
+}
+
+/*
+ * Read the job's bytes for nor_peek(), a sector's at a time: buf holds
+ * no more. For nor_poke() each of these sectors is written instead.
+ */
+static int nor_peek_job(struct nor_flash *nor, const char **error)
+{
+	uint64_t off = nor->job.off;
+	size_t len = nor->job.peek;
+	int ret;
+
+	/* Not off + len: that wraps for an offset close to 2^64 */
+	if (off >= nor->flash_size || len > nor->flash_size - off) {
+		*error = "beyond the end of the flash";
+		return -ERANGE;
+	}
+
+	if (nor->job.poke) {
+		LOG_INF("%s: writing %u bytes at 0x%llx", nor->name,
+			(unsigned int)len, off);
+	}
+
+	for (size_t got = 0; got < len;) {
+		uint32_t sector = ROUND_DOWN((uint32_t)off + got, NOR_SECTOR);
+		size_t skip = (uint32_t)off + got - sector;
+		size_t n = MIN(NOR_SECTOR - skip, len - got);
+
+		if (nor->job.poke) {
+			ret = nor_poke_sector(nor, sector, skip, got, n, error);
+			if (ret < 0) {
+				return ret;
+			}
+		} else {
+			ret = nor_flash_read(nor, sector + skip, nor->buf, n, error);
+			if (ret < 0) {
+				return ret;
+			}
+			/* As for a probe: no later step would see an abort */
+			if (nor_tick(nor)) {
+				*error = "aborted";
+				return -ECANCELED;
+			}
+			nor_peek_give(nor, nor->buf, got, n);
+		}
+		got += n;
+	}
+
+	/* The flash still answers: see nor_read_id() */
+	return nor_read_id(nor, error);
+}
+
 #ifdef CONFIG_APP_BOARD_TEST
 /*
  * Keep the mux at the MCU for a while and leave the flash alone, so
@@ -672,6 +796,7 @@ static void nor_thread_fn(void *a, void *b, void *c)
 		if (ret == 0) {
 			ret = nor->job.hold > 0 ? nor_hold(nor, &error) :
 			      nor->job.size > 0 ? nor_write(nor, &error) :
+			      nor->job.peek > 0 ? nor_peek_job(nor, &error) :
 			      nor_probe(nor, &error);
 		}
 		/* Give the flash back before the host may be powered on */
@@ -697,6 +822,13 @@ static void nor_thread_fn(void *a, void *b, void *c)
 		k_mutex_lock(&nor->lock, K_FOREVER);
 		nor->error = error;
 		nor->result = ret;
+		if (nor->peek != NULL) {
+			/* The caller of nor_peek() or nor_poke() still waits: wake it */
+			nor->peek->error = error;
+			nor->peek->ret = ret;
+			k_sem_give(&nor->peek->done);
+			nor->peek = NULL;
+		}
 		atomic_set(&nor->state, NOR_IDLE);
 		k_pipe_close(&nor->pipe);
 		k_mutex_unlock(&nor->lock);
@@ -709,9 +841,10 @@ static void nor_thread_fn(void *a, void *b, void *c)
  * 0, -EALREADY if a job is running, -EBUSY if a host power operation is
  * in progress or another borrower has locked out host power, -EPERM if
  * the host is not off, -ENODEV if nor_flash_init() failed.
+ * With peek set, the job is what peek asks for, not a probe.
  */
 static int nor_start(struct nor_flash *nor, uint64_t size, uint64_t offset,
-		     unsigned int hold)
+		     unsigned int hold, struct nor_peek *peek)
 {
 	int ret = 0;
 
@@ -739,6 +872,10 @@ static int nor_start(struct nor_flash *nor, uint64_t size, uint64_t offset,
 	nor->job.size = size;
 	nor->job.offset = offset;
 	nor->job.hold = hold;
+	nor->job.peek = peek != NULL ? peek->len : 0;
+	nor->job.off = peek != NULL ? peek->off : 0;
+	nor->job.poke = peek != NULL && peek->poke != NULL;
+	nor->peek = peek;
 
 	nor->got = 0;
 	if (size > 0) {
@@ -770,7 +907,7 @@ int nor_write_begin(uint64_t size, uint64_t first, uint64_t offset)
 		return -EINVAL;
 	}
 	if (first == 0) {
-		return nor_start(nor, size, offset, 0);
+		return nor_start(nor, size, offset, 0, NULL);
 	}
 
 	/* More of the write that is under way, if these are its next bytes */
@@ -817,6 +954,7 @@ void nor_get_status(struct nor_status *st)
 	memcpy(st->id, nor->id, sizeof(st->id));
 	st->have_id = nor->have_id;
 	st->hold = nor->job.hold > 0;
+	st->peek = nor->job.peek > 0;
 	k_mutex_unlock(&nor->lock);
 }
 
@@ -881,16 +1019,66 @@ static const char *nor_start_error(int err)
 }
 
 /*
+ * Start the peek or the poke and sleep until its job is over. If that
+ * takes too long, take the caller's block away from the job, which then
+ * has nowhere to put what it reads and no more bytes to write.
+ */
+static int nor_peek_run(struct nor_flash *nor, struct nor_peek *peek, const char **error)
+{
+	int ret;
+
+	if (peek->len == 0) {
+		*error = "no bytes asked for";
+		return -EINVAL;
+	}
+
+	k_sem_init(&peek->done, 0, 1);
+	ret = nor_start(nor, 0, 0, 0, peek);
+	if (ret < 0) {
+		*error = nor_start_error(ret);
+		return ret;
+	}
+
+	if (k_sem_take(&peek->done, K_SECONDS(NOR_PEEK_S)) != 0) {
+		k_mutex_lock(&nor->lock, K_FOREVER);
+		/* Unless the job has ended meanwhile, with its result in the block */
+		if (nor->peek == peek) {
+			nor->peek = NULL;
+			peek->ret = -ETIMEDOUT;
+			peek->error = "still running, see nor status";
+		}
+		k_mutex_unlock(&nor->lock);
+	}
+
+	*error = peek->error;
+
+	return peek->ret;
+}
+
+int nor_peek(uint64_t offset, uint8_t *data, size_t len, const char **error)
+{
+	struct nor_peek peek = { .off = offset, .len = len, .data = data };
+
+	return nor_peek_run(&nor_flashes[0], &peek, error);
+}
+
+int nor_poke(uint64_t offset, const uint8_t *data, size_t len, const char **error)
+{
+	struct nor_peek peek = { .off = offset, .len = len, .poke = data };
+
+	return nor_peek_run(&nor_flashes[0], &peek, error);
+}
+
+/*
  * Poll until the job that the shell started is over, or until a hold
- * has started. Returns false if the status is by then that of a write,
- * or of the other kind of job: one can start in the moment after a job
- * has ended.
+ * has started. Returns false if the status is another job's by then: one
+ * can start in the moment after a job has ended.
  */
 static bool nor_wait(struct nor_status *st, bool hold)
 {
 	for (int i = 0; i < 300; i++) {
 		nor_get_status(st);
-		if (st->size != 0 || st->hold != hold) {
+		if (st->size != 0 || st->hold != hold || st->peek) {
 			return false;
 		}
 		if (st->state == NOR_IDLE || (hold && st->state == NOR_HOLDING)) {
@@ -948,7 +1136,8 @@ static int cmd_nor_status(const struct shell *sh, size_t argc, char **argv)
 	} else if (st.result > 0 && st.state == NOR_IDLE) {
 		shell_print(sh, "last job: none");
 	} else if (st.size == 0) {
-		shell_print(sh, "last job: %s %s", st.hold ? "hold" : "probe",
+		shell_print(sh, "last job: %s %s",
+			    st.hold ? "hold" : st.peek ? "hexdump" : "probe",
 			    st.result == 0 ? "ok" : "running");
 	} else if (st.result == 0) {
 		shell_print(sh, "last job: ok, %llu bytes, crc32 %08x, at 0x%llx, "
@@ -975,7 +1164,7 @@ static int cmd_nor_probe(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	rc = nor_start(&nor_flashes[0], 0, 0, 0);
+	rc = nor_start(&nor_flashes[0], 0, 0, 0, NULL);
 	if (rc < 0) {
 		shell_error(sh, "nor probe failed: %s (err=%d)",
 			    nor_start_error(rc), rc);
@@ -1027,7 +1216,7 @@ static int cmd_nor_hold(const struct shell *sh, size_t argc, char **argv)
 		return -EINVAL;
 	}
 
-	rc = nor_start(&nor_flashes[0], 0, 0, seconds);
+	rc = nor_start(&nor_flashes[0], 0, 0, seconds, NULL);
 	if (rc < 0) {
 		shell_error(sh, "nor hold failed: %s (err=%d)",
 			    nor_start_error(rc), rc);

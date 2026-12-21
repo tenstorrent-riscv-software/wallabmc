@@ -836,6 +836,43 @@ config APP_NOR_STACK_SIZE
 
 endif
 
+config APP_HEXDUMP
+	bool "Shell command that shows and changes bytes of the SD card and the boot flash"
+	depends on (APP_SD || APP_NOR) && SHELL
+	default y
+	help
+	  The hexdump shell command shows up to 256 bytes of the card in
+	  the wallabmc,sd-slot devicetree node in hex, from any byte offset,
+	  while the host is off: hexdump sd <offset> [<bytes>]. hexdump
+	  write sd <offset> <count> <hex digits> writes up to 128 bytes
+	  there. docs/sd-card.md describes both.
+
+	  hexdump nor and hexdump write nor do the same with the flash in
+	  the wallabmc,nor node, the host's boot flash, see docs/nor.md.
+	  The command has a device only where the writer of that device is
+	  built.
+
+	  The command needs no login of its own: whoever can type in the
+	  BMC shell can use it, and the serial console asks for none.
+
+	  A line of hexdump write can be longer than the shell's default,
+	  so this option makes the shell's line buffer and the receive ring
+	  of the UART shell 320 characters: 128 bytes of RAM more for each
+	  shell, 64 more for a shell over the web UI or telnet, and 256 for
+	  the ring.
+
+# A line of "hexdump write" holds the command, an offset, a count and up
+# to 128 bytes as 256 digits. The UART shell drops what its receive ring
+# cannot hold while the shell thread is busy, so the ring holds a whole
+# line as well.
+config SHELL_CMD_BUFF_SIZE
+	int
+	default 320 if APP_HEXDUMP
+
+config SHELL_BACKEND_SERIAL_RX_RING_BUFFER_SIZE
+	int
+	default 320 if APP_HEXDUMP
+
 # use `kernel thread stack` shell command
 config APP_STACK_DEBUG
 	bool
