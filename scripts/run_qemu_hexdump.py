@@ -616,6 +616,7 @@ class Test:
                 ("0 2 112", "half a byte", "byte 2 of 2 is not two hex digits: '2'"),
                 ("0 2 1 122", "a pair that is split", "byte 1 of 2 is not two hex digits"),
                 ("0 2 0x1122", "0x before the digits", "is not two hex digits: '0x1122'"),
+                ("0 2 11-2", "a sign in a pair", "byte 2 of 2 is not two hex digits: '-2'"),
                 ("0 129 " + "5a" * 129, "129 bytes", "count 0 to 128"),
                 ("1f 1 ff", "hex without 0x in its offset", "decimal with no leading 0"),
                 ("0100 1 00", "a leading 0 in its offset", "decimal with no leading 0"),

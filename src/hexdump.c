@@ -15,6 +15,7 @@
 #include <zephyr/sys/util.h>
 #include <ctype.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "main.h"
@@ -156,13 +157,14 @@ static int hexdump_write(const struct shell *sh, size_t argc, char **argv,
 				    (unsigned int)n, CONFIG_SHELL_CMD_BUFF_SIZE - 1);
 			return -EINVAL;
 		}
-		/* Two at a time: of an odd run hex2bin() takes the first digit for a byte */
-		if (hex2bin(hex, 2, &data[n], 1) != 1) {
+		/* Two hex digits, checked here: strtoul() takes a sign or a lone digit too */
+		if (!isxdigit((unsigned char)hex[0]) || !isxdigit((unsigned char)hex[1])) {
 			shell_error(sh, "hexdump write %s: byte %u of %u is not two hex "
 				    "digits: '%.8s'", argv[0], (unsigned int)n + 1,
 				    (unsigned int)len, hex);
 			return -EINVAL;
 		}
+		data[n] = strtoul((char[]){ hex[0], hex[1], '\0' }, NULL, 16);
 		hex += 2;
 		n++;
 	}
