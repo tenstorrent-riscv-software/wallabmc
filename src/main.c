@@ -23,6 +23,7 @@ LOG_MODULE_REGISTER(wallabmc, LOG_LEVEL_INF);
 #include "power.h"
 #include "rtc.h"
 #include "host_ctrl_i2c.h"
+#include "host_eeprom.h"
 #include "sensors.h"
 #include "muxes.h"
 #include "jtag.h"
@@ -522,6 +523,12 @@ int main(void)
 	LOG_DBG("Host control I2C init");
 	if (host_ctrl_i2c_init() < 0) {
 		LOG_ERR("Host control I2C init failed");
+		fail_status = true;
+	}
+
+	LOG_DBG("Host EEPROM init");
+	if (host_eeprom_init() < 0) {
+		LOG_ERR("Host EEPROM init failed");
 		fail_status = true;
 	}
 

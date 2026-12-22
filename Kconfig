@@ -367,6 +367,16 @@ config APP_HOST_CTRL_I2C
 	select I2C_TARGET
 	select APP_BLOCKING_WORKQUEUE
 
+config APP_HOST_EEPROM
+	bool "Provide emulated EEPROM target to host I2C"
+	default y
+	depends on DT_HAS_ZEPHYR_I2C_TARGET_EEPROM_ENABLED
+	# EEPROM not selected, that is for driving real EEPROM device
+	select I2C
+	select I2C_TARGET
+	select I2C_EEPROM_TARGET
+	select CRC # for ONIE TLV format
+
 config REDFISH
 	bool "Redfish server"
 	default y

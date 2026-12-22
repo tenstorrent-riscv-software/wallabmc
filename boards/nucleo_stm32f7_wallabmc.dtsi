@@ -58,6 +58,13 @@
         reg = <0x20>;
         host-alert-gpios = <&gpiod 15 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>;
     };
+    host_eeprom: eeprom@10 {
+        compatible = "zephyr,i2c-target-eeprom";
+        reg = <0x10>;
+        size = <256>;
+        address-width = <8>;
+        status = "okay";
+    };
 };
 
 &spi4 {
