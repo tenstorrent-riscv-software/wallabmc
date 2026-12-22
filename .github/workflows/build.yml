@@ -32,30 +32,46 @@ jobs:
 
     strategy:
       matrix:
+        # sysbuild says whether the board is built with sysbuild, ie. with
+        # MCUboot. Set it for every board, unset is treated as false.
         include:
           - board: nucleo_f767zi
             name: nucleo_f767zi
+            sysbuild: true
           - board: nucleo_f767zi/stm32f767xx/atlantis
             name: nucleo_f767zi_atlantis
+            sysbuild: true
           - board: nucleo_f756zg
             name: nucleo_f756zg
+            sysbuild: true
           - board: hifive_premier_p550_mcu
             name: hifive_premier_p550_mcu
+            sysbuild: true
           - board: atlantis_slt_mcu
             name: atlantis_slt_mcu
+            sysbuild: true
           - board: atlantis_evb_mcu
             name: atlantis_evb_mcu
+            sysbuild: true
           # The board validation builds, the test variants: docs/board-test.md
           - board: atlantis_slt_mcu/stm32f746xx/test
             name: atlantis_slt_mcu_test
+            sysbuild: true
           - board: atlantis_evb_mcu/stm32f746xx/test
             name: atlantis_evb_mcu_test
+            sysbuild: true
           - board: nucleo_f767zi/stm32f767xx/atlantis/test
             name: nucleo_f767zi_atlantis_test
+            sysbuild: true
+          # qemu_cortex_m3 can't be built with sysbuild, see CMakeLists.txt.
           - board: qemu_cortex_m3
             name: qemu_cortex_m3
+            sysbuild: false
+          # xiao_esp32c6 can be, but is built to use Espressif Simple Boot
+          # rather than MCUboot.
           - board: xiao_esp32c6/esp32c6/hpcore
             name: xiao_esp32c6
+            sysbuild: false
 
     env:
       CMAKE_PREFIX_PATH: /opt/toolchains
@@ -109,7 +125,7 @@ jobs:
         run: west blobs fetch hal_espressif
 
       - name: Build WallaBMC (sysbuild boards)
-        if: ${{ matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
+        if: ${{ matrix.sysbuild }}
         working-directory: workspace
         shell: bash
         run: |
@@ -134,12 +150,10 @@ jobs:
           mv build/wallabmc/zephyr/zephyr.signed.bin build/wallabmc.signed.bin
 
       - name: Build WallaBMC (no-sysbuild boards)
-        if: ${{ matrix.name == 'qemu_cortex_m3' || matrix.name == 'xiao_esp32c6' }}
+        if: ${{ !matrix.sysbuild }}
         working-directory: workspace
         shell: bash
         run: |
-          # qemu_cortex_m3 and xiao_esp32c6 are listed in NO_SYSBUILD_BOARDS;
-          # xiao uses Espressif Simple Boot rather than MCUboot.
           west build -p always -b "$BOARD" ../wallabmc 2>&1 | tee build.log
           for report in rom_report ram_report; do
             west build -t $report > $report.log 2>&1 || {
@@ -159,7 +173,7 @@ jobs:
           path: workspace/size-${{ matrix.name }}.json
 
       - name: Upload Sysbuild Firmware
-        if: ${{ matrix.name != 'qemu_cortex_m3' && matrix.name != 'xiao_esp32c6' }}
+        if: ${{ matrix.sysbuild }}
         uses: actions/upload-artifact@v7
         with:
           name: wallabmc-firmware-${{ matrix.name }}
@@ -174,7 +188,7 @@ jobs:
             workspace/build/wallabmc.signed.bin
 
       - name: Upload No-Sysbuild Firmware
-        if: ${{ matrix.name == 'qemu_cortex_m3' || matrix.name == 'xiao_esp32c6' }}
+        if: ${{ !matrix.sysbuild }}
         uses: actions/upload-artifact@v7
         with:
           name: wallabmc-firmware-${{ matrix.name }}
