@@ -8,6 +8,7 @@ LOG_MODULE_REGISTER(wallabmc_host_ctrl_i2c, LOG_LEVEL_INF);
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/gpio.h>
 
 #include "host_ctrl_i2c.h"
 #include "power.h"
@@ -32,6 +33,10 @@ static const struct device *host_i2c = DEVICE_DT_GET(HOST_I2C_NODE);
 
 /* host-ctrl-i2c device */
 static const struct i2c_dt_spec host_ctrl_i2c = I2C_DT_SPEC_GET(HOST_CTRL_I2C_NODE);
+
+/* host-alert-gpios from the host-ctrl-i2c device, if it exists */
+static const struct gpio_dt_spec host_alert_gpio = GPIO_DT_SPEC_GET_OR(HOST_CTRL_I2C_NODE, host_alert_gpios, { 0 });
+static bool use_host_alert_gpio;
 
 static uint8_t host_ctrl_fn_select = 0;
 
@@ -64,6 +69,16 @@ static void host_notify_update(uint8_t set_bits, uint8_t clear_bits)
 	key = k_spin_lock(&host_notify_lock);
 	host_notify |= set_bits;
 	host_notify &= ~clear_bits;
+
+	/*
+	 * This is called directly from I2C ISR which could deadlock
+	 * if the GPIO is driven by I2C. STM32 onboard GPIOs are fine,
+	 * but some systems might not be. A workqueue to set the GPIO
+	 * would be needed.
+	 */
+	if (use_host_alert_gpio)
+		gpio_pin_set_dt(&host_alert_gpio, host_notify != 0);
+
 	k_spin_unlock(&host_notify_lock, key);
 }
 
@@ -251,6 +266,18 @@ int host_ctrl_i2c_init(void)
 	if (!i2c_is_ready_dt(&host_ctrl_i2c)) {
 		LOG_ERR("I2C host-ctrl-i2c target not ready");
 		return -ENODEV;
+	}
+
+	if (host_alert_gpio.port != NULL) {
+		if (!gpio_is_ready_dt(&host_alert_gpio)) {
+			LOG_ERR("Host alert GPIO not ready, not using");
+		} else {
+			ret = gpio_pin_configure_dt(&host_alert_gpio, GPIO_OUTPUT_INACTIVE);
+			if (ret < 0)
+				return ret;
+			LOG_INF("Host control I2C using GPIO alert");
+			use_host_alert_gpio = true;
+		}
 	}
 
 	target_cfg.address = host_ctrl_i2c.addr;

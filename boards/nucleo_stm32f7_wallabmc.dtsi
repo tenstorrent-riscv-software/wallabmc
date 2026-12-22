@@ -56,6 +56,7 @@
     host_ctrl_i2c: host-ctrl-i2c@20 {
         compatible = "wallabmc,host-ctrl-i2c";
         reg = <0x20>;
+        host-alert-gpios = <&gpiod 15 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>;
     };
 };
 

@@ -4,13 +4,17 @@
 description: |
   This describes the target host control I2C device, used
   to provide a control and status channel to the BMC for
-  the host processor.
+  the host processor. An optional host-alert-gpios may be
+  used to signal the host that a pending notification is
+  available. A device which does not have such a GPIO may
+  be periodically polled for notifications.
 
   Example:
 
     host_ctrl_i2c: host-ctrl-i2c@20 {
         compatible = "wallabmc,host-ctrl-i2c";
         reg = <0x20>;
+        host-alert-gpios = <&gpiod 15 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN | GPIO_PULL_UP)>;
     };
 
 compatible: "wallabmc,host-ctrl-i2c"
@@ -21,3 +25,7 @@ properties:
   reg:
     required: true
     description: I2C target address.
+
+  host-alert-gpios:
+    type: phandle-array
+    description: GPIO to be used to signal host of pending notification.
