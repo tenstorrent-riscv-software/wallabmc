@@ -203,9 +203,9 @@ static const struct gpio_dt_spec power_good_gpio = { 0 };
  */
 static K_MUTEX_DEFINE(host_power_mutex);
 
-static int host_power_lock(void)
+static int host_power_lock(bool wait)
 {
-	int ret = k_mutex_lock(&host_power_mutex, K_NO_WAIT);
+	int ret = k_mutex_lock(&host_power_mutex, wait ? K_FOREVER : K_NO_WAIT);
 
 	if (ret < 0)
 		LOG_WRN("Host power operation already in progress");
@@ -831,11 +831,11 @@ static int power_press(void)
 }
 #endif /* CONFIG_APP_HOST_POWER_PULSE */
 
-int power_force_off(void)
+int power_force_off(bool wait)
 {
 	int ret;
 
-	ret = host_power_lock();
+	ret = host_power_lock(wait);
 	if (ret < 0)
 		return ret;
 
@@ -846,11 +846,11 @@ int power_force_off(void)
 	return ret;
 }
 
-int power_cycle(void)
+int power_cycle(bool wait)
 {
 	int ret;
 
-	ret = host_power_lock();
+	ret = host_power_lock(wait);
 	if (ret < 0)
 		return ret;
 
@@ -885,11 +885,11 @@ out:
 	return ret;
 }
 
-int power_set_state(bool on)
+int power_set_state(bool on, bool wait)
 {
 	int ret;
 
-	ret = host_power_lock();
+	ret = host_power_lock(wait);
 	if (ret < 0)
 		return ret;
 
@@ -929,7 +929,7 @@ int host_power_lockout(bool lockout)
 		return -ENOTSUP;
 
 	/* A power on in progress still reads as off, so check under the lock */
-	ret = host_power_lock();
+	ret = host_power_lock(false);
 	if (ret < 0)
 		return ret;
 
@@ -1098,14 +1098,14 @@ int power_init(void)
 	return 0;
 }
 
-int power_auto_poweron(void)
+int power_auto_poweron(bool wait)
 {
 	int ret, state;
 
 	if (!config_host_auto_poweron())
 		return 0;
 
-	ret = host_power_lock();
+	ret = host_power_lock(wait);
 	if (ret < 0)
 		return ret;
 
@@ -1156,7 +1156,7 @@ static int cmd_power_on(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	rc = power_set_state(true);
+	rc = power_set_state(true, false);
 	if (rc)
 		shell_error(sh, "power on failed (err=%d)", rc);
 
@@ -1175,7 +1175,7 @@ static int cmd_power_off(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	rc = power_set_state(false);
+	rc = power_set_state(false, false);
 	if (rc)
 		shell_error(sh, "power off failed (err=%d)", rc);
 
@@ -1194,7 +1194,7 @@ static int cmd_power_force_off(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	rc = power_force_off();
+	rc = power_force_off(false);
 	if (rc)
 		shell_error(sh, "power force-off failed (err=%d)", rc);
 
@@ -1373,7 +1373,7 @@ int reset_init(void)
  * If there is no reset GPIO, return -ENOTSUP so the caller can fall back
  * to power_cycle() to implement roughly equivalent behaviour.
  */
-int power_reset(void)
+int power_reset(bool wait)
 {
 	int ret, state;
 
@@ -1389,7 +1389,7 @@ int power_reset(void)
 		}
 	}
 
-	ret = host_power_lock();
+	ret = host_power_lock(wait);
 	if (ret < 0)
 		return ret;
 
@@ -1457,7 +1457,7 @@ static int cmd_reset(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	rc = power_reset();
+	rc = power_reset(false);
 	if (rc)
 		shell_error(sh, "reset failed (err=%d)", rc);
 

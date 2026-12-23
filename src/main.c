@@ -531,7 +531,7 @@ int main(void)
 	if (fail_status)
 		LOG_WRN("Boot failures encountered, not powering on host");
 	else
-		power_auto_poweron();
+		power_auto_poweron(true);
 
 	/*
 	 * Interfaces to outside world are brought up after auto poweron, so
