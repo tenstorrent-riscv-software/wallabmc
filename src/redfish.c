@@ -2123,13 +2123,13 @@ static int system_reset_post_handler(struct http_resource_user_data *user_data)
 	LOG_INF("System Reset Action: %s", payload.reset_type);
 
 	if (strcmp(payload.reset_type, "On") == 0) {
-		ret = power_set_state(true);
+		ret = power_set_state(true, false);
 	} else if (strcmp(payload.reset_type, "ForceOff") == 0) {
-		ret = power_force_off();
+		ret = power_force_off(false);
 	} else if (strcmp(payload.reset_type, "PowerCycle") == 0) {
-		ret = power_cycle();
+		ret = power_cycle(false);
 	} else if (strcmp(payload.reset_type, "ForceRestart") == 0) {
-		ret = power_reset();
+		ret = power_reset(false);
 		if (ret == -ENOTSUP) {
 			/*
 			 * ForceRestart can be implemented as PowerCycle. Redfish
@@ -2137,7 +2137,7 @@ static int system_reset_post_handler(struct http_resource_user_data *user_data)
 			 * implemented.
 			 */
 			LOG_INF("ForceRestart: no reset support, falling back to PowerCycle");
-			ret = power_cycle();
+			ret = power_cycle(false);
 		}
 	} else {
 		LOG_ERR("ComputerSystem.Reset: Bad reset type");

@@ -10,15 +10,17 @@
 
 int power_init(void);
 int reset_init(void);
-int power_auto_poweron(void);
 
 /*
  * Host power operations. Each holds the host power lock for its whole
  * duration on the caller's thread (on a momentary-button board a press
- * is 200 ms, a force-off 6 s, a power cycle up to ~8 s) and returns
- * -EBUSY without touching the host when another operation is in
- * progress: tell the operator to retry rather than queue. Other
- * failures return -1 or a negative errno. power_reset() returns
+ * is 200 ms, a force-off 6 s, a power cycle up to ~8 s).
+ *
+ * When another operation is in progress, a call with @wait true blocks
+ * until it finishes; with @wait false it returns -EBUSY at once without
+ * touching the host, and the caller should tell the operator to retry.
+ *
+ * Other failures return -1 or a negative errno. power_reset() returns
  * -ENOTSUP when the board has power GPIOs but no reset line so callers
  * can fall back to power_cycle().
  *
@@ -27,10 +29,11 @@ int power_auto_poweron(void);
  * A power off also returns -EBUSY while host rails are held, see
  * power_hold_rails().
  */
-int power_set_state(bool on);
-int power_cycle(void);
-int power_reset(void);
-int power_force_off(void);
+int power_auto_poweron(bool wait);
+int power_set_state(bool on, bool wait);
+int power_cycle(bool wait);
+int power_reset(bool wait);
+int power_force_off(bool wait);
 
 /*
  * What the BMC knows about host power: 1 on, 0 off, negative unknown
