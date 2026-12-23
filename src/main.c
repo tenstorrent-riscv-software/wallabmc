@@ -22,6 +22,8 @@ LOG_MODULE_REGISTER(wallabmc, LOG_LEVEL_INF);
 #include "https_cert.h"
 #include "power.h"
 #include "rtc.h"
+#include "host_ctrl_i2c.h"
+#include "host_eeprom.h"
 #include "sensors.h"
 #include "muxes.h"
 #include "jtag.h"
@@ -517,6 +519,19 @@ int main(void)
 		fail_status = true;
 	}
 
+	/* Requires blocking workqueue and power subsystem to be up */
+	LOG_DBG("Host control I2C init");
+	if (host_ctrl_i2c_init() < 0) {
+		LOG_ERR("Host control I2C init failed");
+		fail_status = true;
+	}
+
+	LOG_DBG("Host EEPROM init");
+	if (host_eeprom_init() < 0) {
+		LOG_ERR("Host EEPROM init failed");
+		fail_status = true;
+	}
+
 	/*
 	 * Wait until BMC host interfaces such as power, reset, status are
 	 * initialised, host UART logger is running, etc., before host
@@ -531,7 +546,7 @@ int main(void)
 	if (fail_status)
 		LOG_WRN("Boot failures encountered, not powering on host");
 	else
-		power_auto_poweron();
+		power_auto_poweron(true);
 
 	/*
 	 * Interfaces to outside world are brought up after auto poweron, so

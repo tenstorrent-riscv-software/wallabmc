@@ -67,6 +67,14 @@ target_sources_ifdef(CONFIG_RTC app PRIVATE
 	src/rtc.c
 )
 
+target_sources_ifdef(CONFIG_APP_HOST_CTRL_I2C app PRIVATE
+	src/host_ctrl_i2c.c
+)
+
+target_sources_ifdef(CONFIG_APP_HOST_EEPROM app PRIVATE
+	src/host_eeprom.c
+)
+
 target_sources_ifdef(CONFIG_APP_SENSORS app PRIVATE
 	src/sensors.c
 )

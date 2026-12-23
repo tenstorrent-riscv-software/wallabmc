@@ -57,9 +57,28 @@
 		reset-gpio-1 = &host_sysreset;
 		status-led = &yellow_led;
 		die-temp = &coretemp;
+		host-i2c = &i2c0;
 	};
 };
 
 &coretemp {
-    status = "okay";
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+	clock-frequency = <100000>;
+	host_ctrl_i2c: host-ctrl-i2c@20 {
+		compatible = "wallabmc,host-ctrl-i2c";
+		reg = <0x20>;
+	};
+	host_eeprom: eeprom@10 {
+		compatible = "atmel,at24";
+		reg = <0x10>;
+		size = <256>;
+		pagesize = <32>;
+		address-width = <8>;
+		timeout = <10>;
+		status = "okay";
+	};
 };
