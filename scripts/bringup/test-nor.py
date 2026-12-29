@@ -112,6 +112,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import socket
 import ssl
@@ -162,6 +163,13 @@ NETERR = (OSError, http.client.HTTPException, ValueError)
 def tls_options():
     """The writer's options for the BMC's certificate, as this run has them."""
     return (["--insecure"] if X.insecure else []) + (["--cafile", X.cafile] if X.cafile else [])
+
+
+def tls_words():
+    """The same, as words of a command line to type"""
+    return "".join(f"{shlex.quote(w)} " for w in tls_options())
+
+
 # The flash of an Atlantis SLT, an MX25L12833F: its ID and its bytes
 SLT = ("c2 20 18", 16 * MIB)
 # The job errors of a sector that did not take its data. A pass over the
@@ -2635,7 +2643,7 @@ def explain(key, logged=(), again=None, start=False):
              console="the ST-LINK's serial port" if nucleo
                      else "channel C of the USB bridge behind the USB-C port J39, 115200 8N1",
              run="scripts/bringup/test-nor.py " + ("--nucleo " if nucleo else "") +
-                 ("--insecure " if X.insecure else "") + f"--tty {X.tty or 'DEV'} ")
+                 tls_words() + f"--tty {X.tty or 'DEV'} ")
     # Without their times, so that a line that repeats counts once; the
     # first is the nearest to the cause
     lines = list(dict.fromkeys(re.sub(r"^\[[\d:.,]+\] ", "", line) for line in logged))
@@ -3243,7 +3251,7 @@ def finish(done, left, began, stopped, ready=True):
     names = [item.partition(":")[0] for item in passed]
     valid = not (failed or cut) and all(test in names for test in SETS["board"])
     run = (f"scripts/bringup/test-nor.py {'--nucleo ' if X.nucleo else ''}"
-           f"{'--insecure ' if X.insecure else ''}--tty {X.tty} "
+           f"{tls_words()}--tty {X.tty} "
            f"{X.target}")
     if ready:
         if left:
