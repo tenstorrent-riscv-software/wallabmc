@@ -54,6 +54,9 @@ The FT4232H U42 on USB-C port J39 provides:
    * - C (CDBUS0/1)
      - MCU console
      - UART8 (PE1 TX, PE0 RX), 115200 8N1. Zephyr console and shell.
+       As drawn nothing pulls the receive line up on the board, and the
+       MCU's own pull-up is off; U42, which drives it, has no supply
+       with the cable out of J39 (see the bring-up checklist).
    * - D
      - unused
      -
@@ -149,7 +152,7 @@ Implemented in WallaBMC
      - ``pg_ph1``, rail ``vcore_0v8`` (step 2) power good; ``pg_ph2``
        unused
      - VCORE phases in regulation, high. PG_PH1 gates the step. PG_PH2
-       sits at the ~4.4 V LDO; PG_PH1 is clamped by
+       sits at the ~4.4 V LDO with J13 open; PG_PH1 is clamped by
        LED DS2 to about 2 V (see Known issues)
    * - PF10
      - MPM54304_GPIO
@@ -300,8 +303,8 @@ Not connected or spare
 
 PA0, PB5, PB9, PB10, PB15, PD4, PD7, PF5 and PG14 only reach test points
 M24-M32. The eFuse enable from U42 ADBUS4 is behind the
-unpopulated 0R link R814. PC13 is unconnected. PA15 and PB4 have 4.7K
-pull-ups only.
+unpopulated 0R link R814. PC13 and PB3 are unconnected. PA15 and PB4
+have 4.7K pull-ups only.
 
 Ethernet
 ========
@@ -411,7 +414,9 @@ The eFuse enable is reachable only from push-button B1 and the SoC-side
 FT4232 U73 (BDBUS7, R816 fitted) through MOSFET Q12, so **BDBUS7 high
 disables the eFuse**; the MCU-side path R814 is not populated. ATX PS_ON
 is a jumper on J31. So the MCU cannot power-cycle the board or itself:
-"power off" means dropping the SoC rails.
+"power off" means dropping the SoC rails. The fan header J64 is fed from
+P12V, and no line from it reaches the MCU: a fan has power whenever P12V
+is up, with the host off too, and its speed cannot be read or set.
 
 SoC rails controlled by the MCU
 -------------------------------
@@ -917,6 +922,10 @@ Jumpers and switches
    * - J67 / J68
      - PMIC I2C master
      - 1-2 STM32 I2C5, 2-3 SoC I2C4
+   * - J13
+     - PG_PH1 to PG_PH2
+     - Fitted joins the two TPS546E25 power goods, so PC6 reads what PC7
+       reads, LED DS2 loads both and the secondary can hold PG_PH1 low
    * - J57 / J58
      - QSPI mux IN1 / IN2 straps
      - 4.7K to 3V3 or GND; MCU outputs override
@@ -933,6 +942,10 @@ Jumpers and switches
        OFF = no source; WallaBMC drives every line once it runs, as its
        ``JTAG-RCPU``, ``JTAG-Ascalon`` and ``UART`` muxes, so the switches
        count only through MCUboot
+   * - J64
+     - Fan
+     - power only (1 NC, 2 P12V, 3 GND as drawn); has power whenever
+       P12V is up
    * - B1
      - 12 V eFuse disable
      - board power cycle
@@ -989,7 +1002,8 @@ measurement before the DTS can be settled.
   roughly 2 V (the LED part is unknown). That is between the
   STM32's design-guaranteed VIH of 1.8 V and its production-tested 2.3 V,
   so PC7 may read low or be noisy while VCORE is fine.
-  PG_PH2 has no LED and is unaffected. The sequencer lists ``pg_ph1`` as
+  PG_PH2 has no LED and, with J13 open, is unaffected. The sequencer
+  lists ``pg_ph1`` as
   ``power-good`` on step 2 so that a VCORE that never starts stops the
   power on; a bad reading therefore fails step 2 with ``VCORE_0V8_EN:
   PG_PH1 not good after 1000 ms`` and backs the rails out. VCORE is up
@@ -997,11 +1011,12 @@ measurement before the DTS can be settled.
   LED or remove DS2. Until then replace ``power-good`` on
   ``vcore_0v8`` with a ``settle-ms`` in
   ``boards/tenstorrent/common/atlantis_wallabmc.dtsi``, which
-  leaves VCORE ungated.
+  leaves VCORE ungated. With J13 fitted the secondary's power good can
+  fail the step as well: open J13 before either.
 - **PG_PH2 in the stacked pair**: the TPS546E25 datasheet does not say
   what the secondary device's PG pin does when two are stacked (over PMBus
   a secondary always reports power good), so ``pg_ph2`` is
-  not used. If PC6 is measured to follow VCORE, add
+  not used. If PC6 is measured to follow VCORE with J13 open, add
   it to ``power-good`` so both phases gate the step.
 - **SoC held in reset by the USB bridge**: U73 ADBUS4 drives
   the reset OR directly and is DTR#, high unless the host drives it low.
@@ -1011,8 +1026,9 @@ measurement before the DTS can be settled.
 - **BOOT0 recovery**: R591 0R
   straps BOOT0 low whether or not J69 is fitted, so the ST system
   bootloader needs R591 removed; SWD (FT4232 channel A or J61) remains
-  the recovery path. Ask hardware whether J69 should go or R591 should
-  become a pull-down about ten times R590, as on the EVB.
+  the recovery path. With R591 removed and no jumper, nothing on the
+  board holds BOOT0 low. Ask hardware whether J69 should go or R591
+  should become a pull-down about ten times R590.
 - **TJ_MAX polarity**: nothing documents the SoC's TJ_MAX pin.
   The sequencer assumes it is driven high while the junction is at its
   maximum temperature and low otherwise. ``TJ_MAX_3V3 asserted at reset
@@ -1038,6 +1054,11 @@ Bring-up checklist
    and the PCIe jumpers J51/J80/J81 (no default is printed; root-port mode,
    which the SYS_RSTN step below expects, is J51 open, J80 fitted, J81
    fitted).
+#. Before a fan goes on J64, find the header's ground pin with a meter,
+   by continuity with the board unpowered: as drawn it is pin 3 and pin
+   1 is not connected, where the usual three-pin fan plug has ground on
+   pin 1 and its tachometer on pin 3. Plug a fan in only once its ground
+   lead meets that pin.
 #. Fit a CR1220 in J62 if the RTC should keep time.
 #. Enable ``clk_lse`` and switch ``rtc`` to ``STM32_SRC_LSE RTC_SEL(1)``
    on a test build. If Y13 does not start, the STM32 clock driver spins
@@ -1046,6 +1067,15 @@ Bring-up checklist
    once it boots.
 #. Check the FT4232 channel A SWD path programs the MCU; J61 is the
    fallback.
+#. With the BMC running, the cable out of J39 and nothing else on J70,
+   look at the console's receive line at J70 pin 2 with a scope. U42
+   has no supply then, while the transmit pin, PE1, idles high into it
+   through 33R, and nothing pulls the line up, so it rests wherever
+   U42's pin leaves it: write that level down. If the line does not
+   rest, the shell takes the noise as typing: try ``bias-pull-up`` on
+   ``uart8_rx_pe0`` in ``atlantis_mcu.dtsi`` and measure again, since
+   the MCU's pull-up, about 40K, may not lift the line to a high level,
+   2.3 V or more, against that pin.
 #. Run ``power on`` and watch the console: ``System Power State changed
    to: ON`` means all eleven steps passed; ``Power on failed at <ENABLE>,
    powering off`` names the first rail whose power good did not rise
@@ -1068,7 +1098,8 @@ Bring-up checklist
    off on its own with ``TJ_MAX_3V3 asserted`` in the log and the SoC
    was not hot, drop ``fault`` from ``power_sequencer`` in
    ``boards/atlantis_slt_mcu.overlay`` until the cause is found.
-#. Measure PG_PH1 at PC7 and PG_PH2 at PC6 with VCORE on. PG_PH1 is
+#. Measure PG_PH1 at PC7 and PG_PH2 at PC6 with VCORE on and J13 open
+   (fitted, it joins the two). PG_PH1 is
    required: if PC7 stays low, step 2 fails with ``VCORE_0V8_EN: PG_PH1
    not good after 1000 ms`` after holding VCORE up for 1 s, long enough
    to measure. Fix DS2, or replace ``power-good`` on ``vcore_0v8``
