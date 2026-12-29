@@ -493,6 +493,7 @@ TURNED_DOWN = {
     "a job is already running": "busy", "host is not off": "host-on",
     "host power operation in progress": "power-busy",
     "SD slot not initialised": "firmware",
+    "another job has the slot": "busy",
     "sd hold is not in this image": "testbuild",
 }
 
@@ -612,8 +613,18 @@ class Bmc:
         X.con.send(command)
         end = time.monotonic() + timeout
         while True:
-            hit = X.con.wait(rf"{done}|sd {name} failed: |sd {name} still |"
-                             "specify a subcommand|command not found", 1, mark)
+            hit = X.con.wait(rf"{done}|sd {name} failed: |sd {name} still |sd {name} is over |"
+                             "must wait for boot|Subcommands:|specify a subcommand|command not found",
+                             1, mark)
+            if hit and "must wait for boot" in hit:
+                # Just after a reboot: the shell takes jobs once the BMC is up
+                if time.monotonic() > end:
+                    raise Fail(f"`{command}` on the console: the BMC was still booting after "
+                               f"{timeout} s", "firmware")
+                time.sleep(1)
+                mark = X.con.mark()
+                X.con.send(command)
+                continue
             if hit:
                 break
             # The shell waits for a probe for up to 30 s. A job that stands
@@ -627,9 +638,12 @@ class Bmc:
             if time.monotonic() > end:
                 raise Fail(f"`{command}` on the console: the BMC's shell said nothing in "
                            f"{timeout} s", "tty")
-        # A command this image does not have: hold is the test build's
-        if "specify a subcommand" in hit or "command not found" in hit:
+        # A command this image does not have: hold is the test build's. The
+        # shell prints the help of sd for a subcommand it does not know
+        if any(w in hit for w in ("Subcommands:", "specify a subcommand", "command not found")):
             return f"sd {name} is not in this image"
+        if f"sd {name} is over " in hit:
+            return "another job has the slot"
         m = re.search(rf"sd {name} failed: (.*) \(err=-?\d+\)", hit)
         if m and (m.group(1) in TURNED_DOWN or m.group(1).startswith("1 to ")):
             return m.group(1)

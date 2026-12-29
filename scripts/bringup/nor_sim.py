@@ -36,6 +36,8 @@ A FAULT is a name, some with =VALUE:
     power-busy     a host power operation is in progress, whenever asked
     busy           another client holds the flash, for a measurement
     no-service     this firmware has no boot flash writer: no /nor
+    production     the production image: no nor hold, which is the test
+                   build's, and the shell prints the help of nor for it
     https-only     this firmware serves HTTPS, and answers here only with
                    a redirect to it
     auto-on        auto power-on is enabled: the host is on after a reset
@@ -1064,6 +1066,12 @@ def command(board, words):
     if cmd == "gpio devices":
         return ["Device           Other names", "gpio@40020000    gpioa"]
     sub = words[1] if len(words) > 1 else ""
+    if words[:2] == ["nor", "hold"] and "production" in board.f and "no-service" not in board.f:
+        # Zephyr's shell, for a subcommand that nor does not have
+        return ["nor - Boot flash commands", "Subcommands:",
+                "  status  : Show the flash and the last job.",
+                "  probe   : Take the flash and read its ID.",
+                "  abort   : Stop the running job."]
     if words[:1] != ["nor"] or "no-service" in board.f or \
             sub not in ("status", "probe", "hold", "abort") or \
             len(words) > (3 if sub == "hold" else 2):

@@ -36,6 +36,8 @@ A FAULT is a name, some with =VALUE:
     power-busy     a host power operation is in progress, whenever asked
     busy           another client holds the slot, for a measurement
     no-service     this firmware has no card writer: no /sd
+    production     the production image: no sd hold, which is the test
+                   build's, and the shell prints the help of sd for it
     https-only     this firmware serves HTTPS, and answers here only with
                    a redirect to it
     auto-on        auto power-on is enabled: the host is on after a reset
@@ -979,6 +981,13 @@ def shell(board, master):
                     board.out(f"last job: ok, {st['size']} bytes, crc32 {st['crc32']}")
                 else:
                     board.out(f"last job: running, {st['done']} of {st['size']} bytes")
+            elif words[:2] == ["sd", "hold"] and "production" in board.f:
+                # Zephyr's shell, for a subcommand that sd does not have
+                board.out("sd - SD card commands")
+                board.out("Subcommands:")
+                board.out("  status  : Show the slot and the last job.")
+                board.out("  probe   : Initialise the card and read sector 0.")
+                board.out("  abort   : Stop the running job.")
             elif cmd == "sd probe" or words[:2] == ["sd", "hold"]:
                 probe = cmd == "sd probe"
                 what = "sd probe" if probe else "sd hold"

@@ -616,7 +616,7 @@ class Bmc:
         while True:
             hit = X.con.wait(rf"{done}|nor {name} failed: |nor {name} still |nor {name} is over "
                              "and another job has the flash|must wait for boot to finish|"
-                             "specify a subcommand|command not found", 1, mark)
+                             "Subcommands:|specify a subcommand|command not found", 1, mark)
             if hit and "must wait for boot to finish" in hit and time.monotonic() < end:
                 # The BMC has not finished its boot: the command is typed
                 # again until it has
@@ -638,8 +638,9 @@ class Bmc:
                 raise Fail(f"`{command}` on the console: the BMC's shell said nothing in "
                            f"{timeout} s", "tty")
         self.said = hit
-        # A command this image does not have: hold is the test build's
-        if "specify a subcommand" in hit or "command not found" in hit:
+        # A command this image does not have: hold is the test build's. The
+        # shell prints the help of nor for a subcommand it does not know
+        if any(w in hit for w in ("Subcommands:", "specify a subcommand", "command not found")):
             return f"nor {name} is not in this image"
         m = re.search(rf"nor {name} failed: (.*) \(err=-?\d+\)", hit)
         if m and (m.group(1) in TURNED_DOWN or m.group(1).startswith("1 to ")):
@@ -1444,8 +1445,8 @@ def t_shell(arg):
         raise Fail(f"nor status: {hit}, expected `{want}`", "firmware")
     X.bmc.stall = None      # a job of its own, started on the console
     hit, _ = con.run("nor hold 30", r"held for 30 s, nor abort|nor hold failed|nor hold still|"
-                     r"specify a subcommand|command not found", 40)
-    if hit and ("specify a subcommand" in hit or "command not found" in hit):
+                     r"Subcommands:|specify a subcommand|command not found", 40)
+    if hit and any(w in hit for w in ("Subcommands:", "specify a subcommand", "command not found")):
         return ("nor probe and nor status after a write on the shell; nor hold is the test "
                 "build's and not in this image")
     if not hit or "held for" not in hit:

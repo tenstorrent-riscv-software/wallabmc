@@ -1203,6 +1203,11 @@ def c_hold():
             raise Bad(f"the board was left as {st}", r.out)
     with Sim("no-flash") as sim:
         run(sim, "BMC", "hold:2").want(0, "hold:2=PASS", keys=[])
+    # The production image has no hold: the run says which build to
+    # flash, and the interlock, a hold too, is skipped there
+    with Sim("production") as sim:
+        run(sim, "BMC", "hold:2").want(1, "hold:2=FAIL", keys=["testbuild"])
+        run(sim, "BMC", "interlock").want(3, "interlock=SKIP")
     # A mux that the BMC's firmware does not get: the hold fails with the
     # job's own error, and so does the look of a run that wants the flash
     with Sim("mux-held") as sim:

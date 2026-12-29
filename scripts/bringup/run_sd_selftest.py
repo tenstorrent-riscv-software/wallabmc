@@ -571,6 +571,9 @@ def c_interlock():
         run(sim, "BMC", "interlock").want(
             1, "interlock=FAIL", keys=["interlock"],
             words=["Redfish ForceOff while a job held the slot: HTTP 204, expected 503"])
+    # The production image has no hold: the interlock is the test build's
+    with Sim("production") as sim:
+        run(sim, "BMC", "interlock").want(3, "interlock=SKIP")
 
 
 def c_swapped():
@@ -735,6 +738,9 @@ def c_hold():
     with Sim(nucleo=True) as sim:
         run(sim, "--nucleo", "BMC", "hold:2").want(
             0, "hold:2=PASS", words=["this image has no card detect"])
+    # The production image has no hold: the run says which build to flash
+    with Sim("production") as sim:
+        run(sim, "BMC", "hold:2").want(1, "hold:2=FAIL", keys=["testbuild"])
     # Ctrl-C does not leave the slot powered for the rest of the hold
     with Sim() as sim:
         r = run(sim, "BMC", "hold:60", interrupt="RUN  hold").want(130, "hold:60=STOP")
