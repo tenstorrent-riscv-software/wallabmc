@@ -25,6 +25,7 @@ LOG_MODULE_REGISTER(wallabmc_power);
 #include "main.h"
 #include "muxes.h"
 #include "power.h"
+#include "host_ctrl_i2c.h"
 
 #define GPIO_POWER_1 DT_ALIAS(power_gpio_1)
 #define GPIO_POWER_2 DT_ALIAS(power_gpio_2)
@@ -1322,10 +1323,55 @@ static int cmd_power_state(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+#ifdef CONFIG_APP_HOST_CTRL_I2C
+static int power_shell_request(const struct shell *sh, int (*request)(void),
+			       const char *what)
+{
+	int rc;
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	rc = request();
+	if (rc == -EHOSTDOWN)
+		shell_error(sh, "host is off");
+	else if (rc == -ENODEV)
+		shell_error(sh, "host control is not available");
+	else if (rc)
+		shell_error(sh, "%s request failed (err=%d)", what, rc);
+	else
+		shell_print(sh, "host asked to %s", what);
+
+	return rc;
+}
+
+static int cmd_power_shutdown(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	return power_shell_request(sh, host_ctrl_request_shutdown, "shut down");
+}
+
+static int cmd_power_reboot(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	return power_shell_request(sh, host_ctrl_request_reboot, "reboot");
+}
+#endif /* CONFIG_APP_HOST_CTRL_I2C */
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_power_cmds,
 	SHELL_CMD(on,        NULL, "Power on (short press).",  cmd_power_on),
 	SHELL_CMD(off,       NULL, "Power off (short press).", cmd_power_off),
 	SHELL_CMD(force-off, NULL, "Force off (long press).",  cmd_power_force_off),
+#ifdef CONFIG_APP_HOST_CTRL_I2C
+	SHELL_CMD(shutdown,  NULL, "Ask the host to shut down gracefully.", cmd_power_shutdown),
+	SHELL_CMD(reboot,    NULL, "Ask the host to reboot gracefully.",    cmd_power_reboot),
+#endif
 	SHELL_CMD(state,     NULL, "Show host power state.",   cmd_power_state),
 #ifdef CONFIG_APP_BOARD_TEST
 	SHELL_CMD_ARG(hold,  NULL, "<rail>: the rails up to it, the host in reset.", cmd_power_hold, 2, 0),

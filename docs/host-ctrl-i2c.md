@@ -134,3 +134,10 @@ i2ctransfer -y 1 w4@0x20 0x77 0x07 0x05 0x02 r5
 Zephyr's `i2c read` shell command writes at most 4 bytes before reading,
 so from a Zephyr board only STATUS fits, eg.
 `i2c read <i2c-device> 20 77070502 5`.
+
+## On the BMC
+
+`power shutdown` and `power reboot` in the BMC shell set the NOTIFY bits.
+A request is refused while the host is known to be off, since the host's
+HELLO when it next boots would discard it unseen. The BMC doesn't wait for
+the host, or force it off if it ignores the request.

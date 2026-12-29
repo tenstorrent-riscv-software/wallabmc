@@ -181,9 +181,30 @@ static int do_power_op(uint8_t val)
 	return 0;
 }
 
+static bool host_ctrl_registered;
+
+/*
+ * A request is only useful if the host can see it now. One made while the
+ * host is off would be discarded unseen by its HELLO when it next boots,
+ * so refuse it and the requester is told. An unknown power state is let
+ * through, since a board without a power-good input can't tell.
+ */
+static int host_ctrl_request_check(void)
+{
+	if (!host_ctrl_registered)
+		return -ENODEV;
+	if (host_power_state() == 0)
+		return -EHOSTDOWN;
+	return 0;
+}
+
 /* Request graceful shutdown */
 int host_ctrl_request_shutdown(void)
 {
+	int ret = host_ctrl_request_check();
+
+	if (ret < 0)
+		return ret;
 	host_notify_get_update(NOTIFY_SHUTDOWN, 0);
 	return 0;
 }
@@ -191,6 +212,10 @@ int host_ctrl_request_shutdown(void)
 /* Request graceful reboot */
 int host_ctrl_request_reboot(void)
 {
+	int ret = host_ctrl_request_check();
+
+	if (ret < 0)
+		return ret;
 	host_notify_get_update(NOTIFY_REBOOT, 0);
 	return 0;
 }
@@ -484,6 +509,7 @@ int host_ctrl_i2c_init(void)
 		LOG_ERR("Failed to register host control i2c target %d", ret);
 		return ret;
 	}
+	host_ctrl_registered = true;
 	LOG_INF("Host control I2C target registered");
 
 	return 0;
