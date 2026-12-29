@@ -18,21 +18,25 @@ test types them on the BMC's serial console, which every run is given with
 THE BOOT FLASH IS OVERWRITTEN with test data, and nothing puts back what
 it held. Host power on is refused while a job runs.
 
-The steps for a board, in order. TTY is the BMC's serial console:
+The steps for a board, in order. TTY is the BMC's serial console; -k
+takes the BMC's certificate unchecked, or its plain HTTP on the test
+build, which step 1 needs:
 
-    test-nor.py --tty TTY BMC hold  1: the mux turned to the BMC for a
+    test-nor.py -k --tty TTY BMC hold
+                                    1: the mux turned to the BMC for a
                                     minute, for a meter; needs no flash
-    test-nor.py --tty TTY BMC probe 2: a first look and three more probes
+    test-nor.py -k --tty TTY BMC probe
+                                    2: a first look and three more probes
                                     of the flash; nothing is written
-    test-nor.py --tty TTY BMC       3: validate the board: a first look
+    test-nor.py -k --tty TTY BMC    3: validate the board: a first look
                                     that writes nothing, a question, then
                                     the tests of the set board; the flash
                                     is left blank
-    test-nor.py --tty TTY BMC unique
+    test-nor.py -k --tty TTY BMC unique
                                     4: data of its own in every page;
                                     then, after the board's power was off
                                     and on,
-    test-nor.py --tty TTY BMC reread
+    test-nor.py -k --tty TTY BMC reread
                                     must find it there: the flash keeps
                                     its data without power. Nothing reads
                                     a soldered flash outside its board,

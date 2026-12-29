@@ -1169,8 +1169,9 @@ Bring-up checklist
    may be at 3.3 V while it has no supply: after the first probe or
    write that card detect lets through, the MCU's pull-ups are on CMD,
    CLK and D0 to D3.
-#. With the host off, run ``scripts/bringup/test-sd.py --tty <tty>
-   <bmc> hold``, with the BMC's console for ``<tty>``:
+#. With the host off and the board validation build on the BMC, run
+   ``scripts/bringup/test-sd.py -k --tty <tty> <bmc> hold``, with the
+   BMC's console for ``<tty>``:
    the BMC brings up steps 1 to 3 with SYS_RSTN asserted, turns the mux
    and leaves the card alone for a minute, or with ``hold:300`` for
    five. Measure meanwhile: 3.3 V at S2, PE8 low, PG3 and PG4 high, PG5
@@ -1182,12 +1183,12 @@ Bring-up checklist
    ``GPIO_ACTIVE_HIGH``. Before and after: PE8, PG3 and PG4 low, and
    DVDD_3V3 at 0 V.
 #. With a card of 64 MiB or more in slot S2 that may be overwritten,
-   run ``scripts/bringup/test-sd.py --tty <tty> <bmc> probe``: the BMC
+   run ``scripts/bringup/test-sd.py -k --tty <tty> <bmc> probe``: the BMC
    also initialises the card and reads one sector, four times, and the
    run says what to look at when that fails. Nothing is written.
    Afterwards, with the host off, measure DVDD_3V3 again: it must be
    at 0 V. If it is not, the MCU's pull-ups feed the rail through U20.
-#. Run ``scripts/bringup/test-sd.py --tty <tty> <bmc>``: it overwrites
+#. Run ``scripts/bringup/test-sd.py -k --tty <tty> <bmc>``: it overwrites
    the card, with data patterns and a 64 MiB image at the slot's 24
    MHz, and has the card taken out and put back. Then read the card in
    a card reader on a computer with ``scripts/bringup/test-sd.py
@@ -1210,20 +1211,20 @@ Bring-up checklist
    from the first probe or write on the QUADSPI drives PF7 low and PF6
    high. Have the SoC's boot images at hand: the validation erases the
    flash, and nothing reads it first.
-#. With the host off, reset the BMC and run
-   ``scripts/bringup/test-nor.py --tty <tty> <bmc> hold``, with the
-   BMC's console for ``<tty>``: the BMC turns the mux and leaves the
-   flash alone for a minute, or with ``hold:300`` for five. Measure
-   meanwhile: PE5 low, PE6 and PE7 high, and the chip select high at
-   PB6 and at U19, where R212 and R139, one at each, hold it with the
-   MCU's pull-up before the first probe. Before and after: PE5, PE6
-   and PE7 low.
-#. Reset the BMC again and run ``scripts/bringup/test-nor.py --tty
+#. With the host off and the board validation build on the BMC, reset
+   the BMC and run ``scripts/bringup/test-nor.py -k --tty <tty> <bmc>
+   hold``, with the BMC's console for ``<tty>``: the BMC turns the mux
+   and leaves the flash alone for a minute, or with ``hold:300`` for
+   five. Measure meanwhile: PE5 low, PE6 and PE7 high, and the chip
+   select high at PB6 and at U19, where R212 and R139, one at each,
+   hold it with the MCU's pull-up before the first probe. Before and
+   after: PE5, PE6 and PE7 low.
+#. Reset the BMC again and run ``scripts/bringup/test-nor.py -k --tty
    <tty> <bmc> probe``: the BMC also starts its flash driver and reads
    the ID of U19, four times, and the run says what to look at when
    that fails. The first probe after a boot is the one to watch: do
    this three times. Nothing is written.
-#. Run ``scripts/bringup/test-nor.py --tty <tty> <bmc>``: it overwrites
+#. Run ``scripts/bringup/test-nor.py -k --tty <tty> <bmc>``: it overwrites
    the whole flash, with zeroes, with data that differs in every page
    and with ``ff``, and leaves it blank. Then run it with ``unique``
    behind the address, take the board's power away with B1 and give it

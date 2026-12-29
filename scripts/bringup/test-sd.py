@@ -18,13 +18,17 @@ is given with --tty.
 EVERYTHING ON THE CARD IS OVERWRITTEN with test data, and nothing puts
 back what it held. Host power on is refused while a job runs.
 
-The steps for a board, in order. TTY is the BMC's serial console:
+The steps for a board, in order. TTY is the BMC's serial console; -k
+takes the BMC's certificate unchecked, or its plain HTTP on the test
+build, which step 1 needs:
 
-    test-sd.py --tty TTY BMC hold   1: the slot powered and at the BMC for
+    test-sd.py -k --tty TTY BMC hold
+                                    1: the slot powered and at the BMC for
                                     a minute, for a meter; needs no card
-    test-sd.py --tty TTY BMC probe  2: a first look and three more probes
+    test-sd.py -k --tty TTY BMC probe
+                                    2: a first look and three more probes
                                     of the card; nothing is written
-    test-sd.py --tty TTY BMC        3: validate the board: a first look
+    test-sd.py -k --tty TTY BMC     3: validate the board: a first look
                                     that writes nothing, a question, then
                                     the tests of the set board; the card
                                     is left with a test image
