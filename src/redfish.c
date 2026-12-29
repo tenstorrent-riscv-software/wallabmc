@@ -1,6 +1,7 @@
 /*
  * Minimal Zephyr Redfish Implementation
- * Implements: ComputerSystem.Reset (On/ForceOff/PowerCycle/ForceRestart)
+ * Implements: ComputerSystem.Reset (On/ForceOff/PowerCycle/ForceRestart,
+ * and GracefulShutdown/GracefulRestart with host control over I2C)
  *
  * redfishtool Systems -r 192.168.2.55 -vvv -I system
  * redfishtool Systems -r 192.168.2.55 -vvv reset On
@@ -36,6 +37,7 @@
 #include "config.h"
 #include "http.h"
 #include "power.h"
+#include "host_ctrl_i2c.h"
 #include "time.h"
 #include "sensors.h"
 #include "vpd.h"
@@ -209,14 +211,14 @@ static const struct json_obj_descr link_descr[] = {
 /* ResetType array */
 struct redfish_reset_action {
 	const char *target;
-	const char *reset_type_values[4];
+	const char *reset_type_values[6];
 	size_t reset_type_values_len;
 };
 static const struct json_obj_descr reset_action_descr[] = {
 	JSON_OBJ_DESCR_PRIM(struct redfish_reset_action, target, JSON_TOK_STRING),
 	JSON_OBJ_DESCR_ARRAY_NAMED(struct redfish_reset_action,
 				   "ResetType@Redfish.AllowableValues",
-				   reset_type_values, 4, reset_type_values_len,
+				   reset_type_values, 6, reset_type_values_len,
 				   JSON_TOK_STRING),
 };
 
@@ -2084,9 +2086,12 @@ static int system_get_handler(struct http_resource_user_data *user_data)
 					"On",
 					"ForceOff",
 					"PowerCycle",
-					"ForceRestart"
+					"ForceRestart",
+					"GracefulShutdown",
+					"GracefulRestart",
 				},
-				.reset_type_values_len = 4
+				/* The graceful types only when the host can be asked */
+				.reset_type_values_len = host_ctrl_available() ? 6 : 4
 			}
 		}
 	};
@@ -2139,9 +2144,22 @@ static int system_reset_post_handler(struct http_resource_user_data *user_data)
 			LOG_INF("ForceRestart: no reset support, falling back to PowerCycle");
 			ret = power_cycle(false);
 		}
+	} else if (host_ctrl_available() &&
+		   strcmp(payload.reset_type, "GracefulShutdown") == 0) {
+		ret = host_ctrl_request_shutdown();
+	} else if (host_ctrl_available() &&
+		   strcmp(payload.reset_type, "GracefulRestart") == 0) {
+		ret = host_ctrl_request_reboot();
 	} else {
 		LOG_ERR("ComputerSystem.Reset: Bad reset type");
 		return HTTP_400_BAD_REQUEST;
+	}
+
+	if (ret == -EHOSTDOWN) {
+		/* A graceful request needs a running host to act on it */
+		LOG_WRN("ComputerSystem.Reset: type %s rejected, host is off",
+			payload.reset_type);
+		return HTTP_409_CONFLICT;
 	}
 
 	if (ret == -EBUSY) {

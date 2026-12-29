@@ -137,7 +137,10 @@ so from a Zephyr board only STATUS fits, eg.
 
 ## On the BMC
 
-`power shutdown` and `power reboot` in the BMC shell set the NOTIFY bits.
-A request is refused while the host is known to be off, since the host's
-HELLO when it next boots would discard it unseen. The BMC doesn't wait for
-the host, or force it off if it ignores the request.
+`power shutdown` and `power reboot` in the BMC shell set the NOTIFY bits,
+as do Redfish's `GracefulShutdown` and `GracefulRestart` reset types. A
+request is refused while the host is known to be off (Redfish answers 409
+Conflict), since the host's HELLO when it next boots would discard it
+unseen. Redfish lists the two types only when the host control target is
+registered. The BMC doesn't wait for the host, or force it off if it
+ignores the request.

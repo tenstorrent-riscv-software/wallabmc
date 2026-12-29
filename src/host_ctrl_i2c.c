@@ -183,6 +183,11 @@ static int do_power_op(uint8_t val)
 
 static bool host_ctrl_registered;
 
+bool host_ctrl_available(void)
+{
+	return host_ctrl_registered;
+}
+
 /*
  * A request is only useful if the host can see it now. One made while the
  * host is off would be discarded unseen by its HELLO when it next boots,
