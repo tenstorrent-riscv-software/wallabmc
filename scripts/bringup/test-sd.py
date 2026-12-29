@@ -1138,7 +1138,16 @@ def t_interlock(arg):
     off as long as the job holds the slot's rail. The job is a hold:
     nothing is written."""
     mark = X.con.mark()
-    why = X.bmc.hold(60)
+    try:
+        why = X.bmc.hold(60)
+    except BaseException:
+        # Typed, and not yet answered: Ctrl-C, or a shell that said nothing.
+        # The hold may be running, so it is not left up for a minute
+        try:
+            X.bmc.abort()
+        except NETERR + (Fail,):  # a console that was lost too: the stop stays the stop
+            pass
+        raise
     if why == "sd hold is not in this image":
         raise Skip("sd hold is a command of the board validation build, and this image has no "
                    "such command: the interlock is checked with the board's test variant "

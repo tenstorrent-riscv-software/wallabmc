@@ -1106,7 +1106,16 @@ def t_interlock(arg):
     off it takes, and the job goes on: a flash job holds no rail of the
     host. The job is a hold: nothing is written."""
     mark = X.con.mark()
-    why = X.bmc.hold(60)
+    try:
+        why = X.bmc.hold(60)
+    except BaseException:
+        # Typed, and not yet answered: Ctrl-C, or a shell that said nothing.
+        # The hold may be running, so the mux is not left at the BMC
+        try:
+            X.bmc.abort()
+        except NETERR + (Fail,):
+            pass
+        raise
     if why == "nor hold is not in this image":
         raise Skip("nor hold is a command of the board validation build, and this image has no "
                    "such command: the interlock is checked with the board's test variant "
@@ -1450,15 +1459,27 @@ def t_shell(arg):
     if not hit or want not in hit:
         raise Fail(f"nor status: {hit}, expected `{want}`", "firmware")
     X.bmc.stall = None      # a job of its own, started on the console
-    hit, _ = con.run("nor hold 30", r"held for 30 s, nor abort|nor hold failed|nor hold still|"
-                     r"Subcommands:|specify a subcommand|command not found", 40)
-    if hit and any(w in hit for w in ("Subcommands:", "specify a subcommand", "command not found")):
-        return ("nor probe and nor status after a write on the shell; nor hold is the test "
-                "build's and not in this image")
-    if not hit or "held for" not in hit:
-        raise Fail(f"nor hold: {hit}", "firmware")
-    con.send("nor abort")
-    expect_failed(X.bmc.wait_state(("idle",), 15), "aborted")
+    try:
+        hit, _ = con.run("nor hold 30", r"held for 30 s, nor abort|nor hold failed|nor hold still|"
+                         r"Subcommands:|specify a subcommand|command not found", 40)
+        if hit and any(w in hit for w in ("Subcommands:", "specify a subcommand",
+                                          "command not found")):
+            return ("nor probe and nor status after a write on the shell; nor hold is the test "
+                    "build's and not in this image")
+        if not hit or "held for" not in hit:
+            raise Fail(f"nor hold: {hit}", "firmware")
+        con.send("nor abort")
+        expect_failed(X.bmc.wait_state(("idle",), 15), "aborted")
+    except KeyboardInterrupt:
+        # Ctrl-C before the abort was seen to end the hold: the mux is not
+        # left at the BMC for the rest of its 30 s. The hold or the abort
+        # may be half typed: Ctrl-C drops that line, then the abort, which
+        # does nothing when no hold is left
+        try:
+            con.send("\x03nor abort")
+        except NETERR + (Fail,):  # a console that was lost too: the stop stays the stop
+            pass
+        raise
     return "nor probe, nor status after a write, nor hold and nor abort on the shell"
 
 
