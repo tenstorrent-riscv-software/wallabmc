@@ -51,7 +51,8 @@ MCU overview
   enabled: the RTC runs from LSI until the crystal is verified)
 - **RTC backup**: VBAT is the raw CR1220 coin cell in J62, shared
   with the SoC-side S35390A RTC. Without a cell the MCU RTC loses time on
-  every power cycle.
+  every power cycle, and with one as well until it runs from the LSE
+  (see the bring-up checklist).
 - **BOOT0**: 2-pin jumper J69. R590 10K pulls BOOT0 to D3V3_SB; the jumper
   grounds it through R591 1K (about 0.3 V). **Fit the jumper** to boot from
   flash; without it the MCU sits in the ST system bootloader.
@@ -981,12 +982,21 @@ Bring-up checklist
 #. Read the PHY ID at MDIO addresses 0 and 1 and fix ``reg`` on
    ``eth_phy`` if needed; measure U25 pin 1 to learn BASIC vs ENHANCED mode.
 #. Confirm J44 sections 6/7/8, J47/J49 and the R930-R933 fit.
-#. Fit a CR1220 in J62 if the RTC should keep time.
 #. Enable ``clk_lse`` and switch ``rtc`` to ``STM32_SRC_LSE RTC_SEL(1)``
    on a test build. If Y13 does not start, the STM32 clock driver spins
    waiting for it and neither MCUboot nor the app prints anything; raise
    ``driving-capability`` on ``clk_lse`` in that case. Make it the default
-   once it boots.
+   once it boots. The RTC's clock is chosen once for as long as the
+   backup domain has power: a board that has run from the LSI takes Y13
+   for the RTC only after it has been without standby power and without
+   a cell, so a cell that is in J62 comes out for that.
+   ``devmem 0x40023870`` in the BMC's shell reads RCC_BDCR: its third
+   hexadecimal digit from the right is ``1`` once the RTC runs from Y13
+   and ``2`` on the LSI.
+#. Fit a CR1220 in J62 if the RTC should keep time, and only now: a
+   cell keeps the RTC running only once its clock is Y13. On the LSI the
+   RTC is not guaranteed to run while D3V3_SB is off, and a cell fitted
+   earlier keeps it on the LSI.
 #. Check the FT4232 channel A SWD path programs the MCU; J61 is the
    fallback.
 #. Scope SYS_RSTN_3V3 (PG5): it is high from BMC boot and stays high

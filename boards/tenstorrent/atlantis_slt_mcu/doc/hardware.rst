@@ -24,7 +24,9 @@ MCU overview
   12 V is present VBAT sits at P3V3 minus a diode drop and the cell is
   not loaded; the cell carries the backup domain only with the board
   unpowered, and VBAT never floats. Without a cell the MCU RTC loses time
-  on every power cycle. The ADC VBAT channel reads P_VBATL, not the cell.
+  on every power cycle, and with one as well until it runs from the LSE
+  (see the bring-up checklist). The ADC VBAT channel reads P_VBATL, not
+  the cell.
 - **BOOT0**: strapped low by R591 (0R), so the MCU always boots from flash
   (MCUboot). The J69 jumper only adds R590 4.7K to P3V3 and does nothing
   while R591 is fitted; the ST system bootloader needs R591 removed and
@@ -1059,12 +1061,20 @@ Bring-up checklist
    1 is not connected, where the usual three-pin fan plug has ground on
    pin 1 and its tachometer on pin 3. Plug a fan in only once its ground
    lead meets that pin.
-#. Fit a CR1220 in J62 if the RTC should keep time.
 #. Enable ``clk_lse`` and switch ``rtc`` to ``STM32_SRC_LSE RTC_SEL(1)``
    on a test build. If Y13 does not start, the STM32 clock driver spins
    waiting for it and neither MCUboot nor the app prints anything; raise
    ``driving-capability`` on ``clk_lse`` in that case. Make it the default
-   once it boots.
+   once it boots. The RTC's clock is chosen once for as long as the
+   backup domain has power: a board that has run from the LSI takes Y13
+   for the RTC only after it has been without 12 V and without a cell,
+   so a cell that is in J62 comes out for that. ``devmem 0x40023870``
+   in the BMC's shell reads RCC_BDCR: its third hexadecimal digit from
+   the right is ``1`` once the RTC runs from Y13 and ``2`` on the LSI.
+#. Fit a CR1220 in J62 if the RTC should keep time, and only now: a
+   cell keeps the RTC running only once its clock is Y13. On the LSI the
+   RTC is not guaranteed to run while P3V3 is off, and a cell fitted
+   earlier keeps it on the LSI.
 #. Check the FT4232 channel A SWD path programs the MCU; J61 is the
    fallback.
 #. With the BMC running, the cable out of J39 and nothing else on J70,
