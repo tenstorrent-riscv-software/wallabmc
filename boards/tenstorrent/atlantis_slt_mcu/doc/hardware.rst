@@ -7,7 +7,9 @@ Atlantis SLT BMC Hardware Reference
 
 This document maps the STM32F746ZGT6 pins to board signals on the
 Tenstorrent Atlantis SLT board and records what WallaBMC does with them.
-Board signal names are used throughout.
+Board signal names are used throughout. "The board's documentation"
+means the documentation written for the board itself, which is not in
+this repository.
 
 MCU overview
 ============
@@ -498,8 +500,9 @@ choice.
 
 The SoC also constrains the handshakes: OTP_PWRRDY, PWR1_GD and
 PWR2_GD must be driven low before DVDD_1V8 ramps and asserted only once
-VDD/VDDIO are good (200 ns setup for PWRRDY). No inter-rail delays, no
-other handshake or reset timing and no power-off order are specified.
+VDD/VDDIO are good (200 ns setup for PWRRDY). No inter-rail delays and
+no other handshake or reset timing are specified. For power off the
+board's documentation asks for the reverse order.
 The VCORE enable reaches the regulators through jumper J17, whose
 printed default is "2-5 short" since schematic rev 1.0: VCORE_0V8_EN
 (pin 2) to CNTL (pin 5). Revisions 0.996 to 0.999 renumbered the header
@@ -943,7 +946,7 @@ Jumpers and switches
        Both ON = FT4232, 1 OFF / 2 ON = MCU, 1 ON / 2 OFF = header, both
        OFF = no source; WallaBMC drives every line once it runs, as its
        ``JTAG-RCPU``, ``JTAG-Ascalon`` and ``UART`` muxes, so the switches
-       count only through MCUboot
+       count only through MCUboot (see Known issues)
    * - J64
      - Fan
      - power only (1 NC, 2 P12V, 3 GND as drawn); has power whenever
@@ -1025,12 +1028,29 @@ measurement before the DTS can be settled.
   A J71 cable to a host that has not asserted DTR, or any port close,
   asserts SoC reset. The fix is a pull-down and series resistor, an
   inverted sense, or an EEPROM/host configuration that keeps ADBUS4 low.
+- **Mux selects driven by the MCU**: the board's documentation has two
+  views of the six select lines. It lists the control of the JTAG and
+  UART muxes among the MCU's tasks. Its pin descriptions make the JTAG
+  selects (PA5/PA6, PA11/PA12) inputs: the MCU is to read where SW2 and
+  SW3 stand, never to drive the lines, and to drive its JTAG pins only
+  while the switch selects the MCU. Of the UART selects (PD14/PD15) it
+  says in one place that the MCU drives them, though not against SW4,
+  and in another that it only reads them. WallaBMC reads none of the
+  six lines and drives all of them whenever it runs, which puts 6.6 mA
+  into a switch section that is ON wherever a line is driven high.
+  Whether the firmware is to go on driving the selects is not settled.
+  Until it is, the settings given under "Host console UART mux" and
+  "JTAG" stand, SW4 all OFF and SW2 and SW3 all ON: with them a JTAG
+  select is driven high into a closed section only while its mux is on
+  ``BMC`` or ``Header``, and no UART select ever is.
 - **BOOT0 recovery**: R591 0R
   straps BOOT0 low whether or not J69 is fitted, so the ST system
   bootloader needs R591 removed; SWD (FT4232 channel A or J61) remains
-  the recovery path. With R591 removed and no jumper, nothing on the
-  board holds BOOT0 low. Ask hardware whether J69 should go or R591
-  should become a pull-down about ten times R590.
+  the recovery path. The board's documentation gives J69 as the way into
+  the system bootloader, which it cannot be while R591 is fitted. With
+  R591 removed and no jumper, nothing on the board holds BOOT0 low. Ask
+  hardware whether J69 should go or R591 should become a pull-down about
+  ten times R590.
 - **TJ_MAX polarity**: nothing documents the SoC's TJ_MAX pin.
   The sequencer assumes it is driven high while the junction is at its
   maximum temperature and low otherwise. ``TJ_MAX_3V3 asserted at reset
@@ -1085,7 +1105,8 @@ Bring-up checklist
    rest, the shell takes the noise as typing: try ``bias-pull-up`` on
    ``uart8_rx_pe0`` in ``atlantis_mcu.dtsi`` and measure again, since
    the MCU's pull-up, about 40K, may not lift the line to a high level,
-   2.3 V or more, against that pin.
+   2.3 V or more, against that pin. The board's documentation asks for
+   this pull-up.
 #. Run ``power on`` and watch the console: ``System Power State changed
    to: ON`` means all eleven steps passed; ``Power on failed at <ENABLE>,
    powering off`` names the first rail whose power good did not rise
