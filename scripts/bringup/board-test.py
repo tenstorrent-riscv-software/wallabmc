@@ -2153,8 +2153,62 @@ class Tester:
         pull-up holds it high and the sequencer acts on a rising edge alone, then driven high.
         Returns whether the host is off afterwards."""
         what = f"{c.fault.signal} trip"
-        if not await self.hands("power", what, f"Ground {c.trip}, then press Enter"):
+        if self.ask is None:  # --batch: SKIP, nobody there to have put a ground on
+            return await self.hands("power", what, f"Ground {c.trip}, then press Enter")
+        try:
+            # The prompt inside: the ground may be on when it is skipped or Ctrl-C ends it
+            if not await self.hands("power", what, f"Ground {c.trip}, then press Enter"):
+                return False
+            off = await self.power_driven(c, what)
+        finally:
+            # Not left on, however the trip ended: with the host off the 1.8 V would feed an unpowered
+            # shifter, and a ground holds the fault. The pins are read again next, and later checks
+            # power the shifter's rails
+            await self.power_trip_off(c, what)
+        if not off:
+            off = await self.power_released(c, what)
+        return off
+
+    async def power_trip_off(self, c, what):
+        """Have the trip's drive taken off, asked again until it is: the run does not go on with it
+        there. A Ctrl-C at the prompt, stdin closed, or a SIGINT from elsewhere, which cancels the
+        task, stops the run with a failure that says what may be left. Run from a finally: no return
+        from here, which would swallow an exception."""
+        text = f"Take the ground or the 1.8 V off {c.trip}, then press Enter"
+        while True:
+            try:
+                if await self.ask(text) == "y":
+                    break
+            except (KeyboardInterrupt, EOFError, asyncio.CancelledError):  # the last: a SIGINT from elsewhere
+                self.report("FAIL", "power", what, f"not confirmed taken off {c.trip}: a ground or 1.8 V left there "
+                            "feeds the shifter or holds the fault; take it off before the host or its rails are "
+                            "powered again")
+                raise
+            text = (f"The run does not go on with a ground or 1.8 V on {c.trip}: take it off, then press Enter, "
+                    "or Ctrl-C to stop the run")
+
+    async def power_released(self, c, what):
+        """The fault's far side let go with the host not tripped, as when the 1.8 V was skipped: the
+        shifter's pull-up then gives it its rising edge, which can trip it. Returns whether the host
+        is off, waited for, the log's tail too, when the trip was logged."""
+        await self.settle()
+        logs = [msg for t, module, msg in filter(None, map(log_entry, self.sh.take_logs())) if module == c.module]
+        trip = next((msg for msg in logs if msg.endswith("asserted, powering off")), None)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + POWER_TIMEOUT
+        while True:
+            state = await self.sh.value("power state")
+            if trip is None or state.endswith(": off") or loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.5)
+        if not state.endswith(": off"):
             return False
+        self.report("INFO", "power", what, f"the host went off once {c.trip} was let go, the pull-up's rising edge: "
+                    + (trip or "logged no trip"))
+        return True
+
+    async def power_driven(self, c, what):
+        """The fault grounded at its far side, then driven high: returns whether the host is off."""
         level = await self.sh.get(c.fault)
         if level:
             self.report("FAIL", "power", what, f"{c.fault.signal} reads 1 with its far side grounded: the drive "
