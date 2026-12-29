@@ -108,10 +108,12 @@ CONSOLE_PORT = 5001  # the first host console; the next ones follow, in Redfish'
 BAUDS = (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000, 3000000)  # offered for a console
 JTAG_PORT = 7777  # the first JTAG chain, likewise: the numbers of the BMC's own TCP ports
 
-# The host menu is the ComputerSystem.Reset types; the BMC menu is the
-# firmware update, which is fw-upload.py beside this script, and the reboot
+# The host menu is the ComputerSystem.Reset types the BMC offers; the BMC menu is
+# the firmware update, which is fw-upload.py beside this script, and the reboot
 POWER = {"On": "Host power on", "ForceOff": "Host power off", "PowerCycle": "Host power cycle",
-         "ForceRestart": "Host reset"}
+         "ForceRestart": "Host reset", "GracefulShutdown": "Host shut down (graceful)",
+         "GracefulRestart": "Host reboot (graceful)"}
+GRACEFUL = ("GracefulShutdown", "GracefulRestart")  # need host control, so listed once the BMC offers them
 BMC_ACTIONS = {"fw_update": "BMC firmware update", "bmc_reboot": "BMC reboot"}
 FW_UPLOAD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fw-upload.py")
 
@@ -1425,6 +1427,7 @@ class Wallabmctl(App):
         self.unrouted = set()  # the consoles whose UART the BMC has routed away from itself
         self.console_res = {}  # console name: its SerialInterface, where the baud rate is PATCHed
         self.bauds = {}  # console name: its UART's baud rate, as last read
+        self.power_keys = []  # the host menu's reset types, in POWER's order
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -1456,11 +1459,11 @@ class Wallabmctl(App):
         muxes.display = False  # until the BMC lists some
         self.query_one("#host").border_title = "Host control"
         self.query_one("#bmc").border_title = "BMC control"
-        for menu, actions in (("#host_actions", POWER), ("#bmc_actions", BMC_ACTIONS)):
-            menu = self.query_one(menu)
-            menu.add_column("Action", key="action")
-            for key, name in actions.items():
-                menu.add_row(name, key=key)
+        for menu in ("#host_actions", "#bmc_actions"):
+            self.query_one(menu).add_column("Action", key="action")
+        self.power_menu([key for key in POWER if key not in GRACEFUL])
+        for key, name in BMC_ACTIONS.items():
+            self.query_one("#bmc_actions").add_row(name, key=key)
         # The endpoints, the BMC shell among them, are added once the BMC lists them
         endpoints.focus()
         self.run_worker(self.poll())
@@ -1609,9 +1612,24 @@ class Wallabmctl(App):
         if system.get("SerialNumber"):
             text.append(f"    serial {system['SerialNumber']}")
         self.query_one("#host_state").update(text)
+        offered = system.get("Actions", {}).get("#ComputerSystem.Reset", {}).get(
+            "ResetType@Redfish.AllowableValues")
+        if isinstance(offered, list):
+            self.power_menu(offered)
         self.query_one("#bmc_state").update(
             Text.assemble(("BMC firmware: ", "bold"), str(manager.get("FirmwareVersion") or "unknown")))
         self.sub_title = f"host {power}"
+
+    def power_menu(self, offered):
+        """The host menu: the reset types in offered that wallabmctl knows, in POWER's order."""
+        keys = [key for key in POWER if key in offered]
+        if keys == self.power_keys:
+            return
+        menu = self.query_one("#host_actions")
+        menu.clear()
+        for key in keys:
+            menu.add_row(POWER[key], key=key)
+        self.power_keys = keys
 
     async def catalog(self, manager):
         """The BMC's endpoints from Redfish, over the keep-alive connection: for the shell, each host
@@ -1784,6 +1802,8 @@ class Wallabmctl(App):
         except Exception as e:
             if "HTTP 503" in str(e):
                 self.notify("Another power operation is in progress, try again shortly", severity="warning")
+            elif "HTTP 409" in str(e):
+                self.notify("The host is off", severity="warning")
             else:
                 self.notify(str(e), severity="error")
             return
