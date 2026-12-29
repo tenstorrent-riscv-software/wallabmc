@@ -370,6 +370,14 @@ says ``held-only`` is routed that way alone: it stays on its default
 route, its member says ``HeldOnly``, and the shell, a PATCH, wallabmctl
 and the web UI refuse to move it. See [the bindings](dts/bindings/).
 
+### Host control over I2C
+
+Boards with a ``wallabmc,host-ctrl-i2c`` node give the host processor a
+small control channel as an I2C target: the host can power itself off or
+cycle its power, and the BMC can ask the host to shut down or reboot
+gracefully, optionally raising an alert GPIO. See [Host control over
+I2C](docs/host-ctrl-i2c.md) for the protocol.
+
 ### Board validation
 
 ``scripts/bringup/board-test.py`` checks a board's MCU pins and buses through the
