@@ -720,6 +720,11 @@ async function refreshSystem(isPoll = false) {
 	setText('sys-uuid', sys.UUID);
 	updateReadGrid(SYS_FIELDS, sys);
 	setPowerBadge(sys.PowerState);
+	// Offer only the reset types this BMC lists, eg. the graceful ones need host control
+	const resetTypes = sys.Actions?.['#ComputerSystem.Reset']?.['ResetType@Redfish.AllowableValues'];
+	if (Array.isArray(resetTypes))
+		document.querySelectorAll('#power-actions [data-pwr]').forEach(b =>
+			b.classList.toggle('hidden', !resetTypes.includes(b.dataset.pwr)));
 
 	setText('bmc-uuid', bmc.UUID);
 	updateReadGrid(BMC_FIELDS, bmc);
@@ -760,6 +765,8 @@ bindAction('power-actions', 'click', async (e) => {
 	} catch (err) {
 		throw new Error(err.message.endsWith('503')
 			? 'Another power operation is in progress; try again shortly.'
+			: err.message.endsWith('409')
+			? 'The host is off.'
 			: `Failed: ${err.message}`);
 	} finally {
 		schedule('sys', refreshSystem, 3000);
