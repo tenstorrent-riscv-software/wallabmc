@@ -81,7 +81,7 @@ scripts/bringup/board-test.py --insecure http://192.168.1.5
 scripts/bringup/board-test.py --only i2c,mux --insecure http://192.168.1.5
 scripts/bringup/board-test.py --batch --insecure http://192.168.1.5
 scripts/bringup/board-test.py --tty /dev/ttyUSB2
-scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only uart --far-tty USB/Host=/dev/ttyUSB6 --far-tty USB/RCPU=/dev/ttyUSB5
+scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only uart --far-tty USB/Host=/dev/ttyUSB7 --far-tty USB/RCPU=/dev/ttyUSB6
 scripts/bringup/board-test.py --status slt-7.json --insecure http://192.168.1.5
 scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only sd,nor --insecure http://192.168.1.5
 scripts/bringup/board-test.py --batch --overwrite sd,nor --insecure http://192.168.1.5
@@ -119,7 +119,7 @@ address.
 The board is read from the BMC board target that `vpd show` prints, or
 given with `--board` when that is not one the script knows. `--far-tty`
 names a tty on the machine running the script at the far end of a console's mux route, as
-`USB/Host=/dev/ttyUSB6`: the SoC-side bridge on J71 makes four, its
+`USB/Host=/dev/ttyUSB7`: the SoC-side bridge on J71 makes four, its
 channels C and D, the third and fourth, carrying the RCPU and Host
 consoles, and a 3.3 V USB serial cable on J77 or J78 is the header
 route's.
@@ -129,7 +129,7 @@ separated list of them:
 
 | Group | What it does | Hands |
 | --- | --- | --- |
-| `read` | Reads each input and compares it with what an idle board shows: ID straps, power goods with the host off, the alert line, the button released. A line that depends on the host rails is reported, not judged. | The button, when asked |
+| `read` | Reads each input and compares it with what an idle board shows: ID straps, power goods with the host off, the alert line, the button released. With the rails held (see below), the lines that come from the SoC's side: TJ_MAX, which the shifter's pull-up holds high with no SoC, is judged; the others are reported. | The button, when asked |
 | `sensor` | Reads the MCU's die temperature with `sensors show` and expects a bench's range. | None |
 | `mux` | Routes each mux to every route it has and has the operator read its select lines with a meter where they reach the mux, the chip's select pins on the SLT, the active-low enables inverted, and the Arduino pins on a Nucleo, then puts the chosen route back; with nobody at the bench the lines are read back as the firmware sees them, which only says the MCU drives its own pins. The SLT's UART mux is not here: the `uart` checks drive it to each endpoint. A mux a subsystem holds is skipped, and the SD slot's, whose part runs on a host rail, is checked with the first three rails held (`power hold MPM54304_EN`, the host in reset), so the host stays off; see below. | A meter |
 | `switch` | Makes a DIP switch's select lines inputs and reads them while the operator sets the sections all ON, all OFF and one at a time, then drives them again and reapplies the route. | The switch |
@@ -141,7 +141,7 @@ separated list of them:
 | `jtag` | With a chain's output connected to TDO at their shifters' 1.8 V pins, one line at a time, has `jtag loop` drive a pattern as the bit-bang does and read it back, and reports the rate. Then, with TDI left on TDO and the chain's mux on `USB`, asks for TDI to be driven from the SoC-side bridge with pyftdi, as the table's comment shows, and whether TDO followed: the bridge's half of the mux. | A connection, moved four times, the bridge on J71 then driving through the last |
 | `uart` | With a host console's UART looped at its shifter's 1.8 V pins, TX connected to RX, has `console loop` send 4 KiB, as 16 patterns of 256 bytes, and read it back at each baud rate from 9600 or 115200 to 6 Mbaud: the devicetree's rate must work, the rest say where the path gives out, and a closing line says the highest rate it held. Then, with the same loop and the `UART` mux on `USB` and on `Header`, sends 4 KiB out of a tty on the machine running the script, the SoC-side bridge's channel or a serial cable on the header, and reads it back there at each rate up to 3 Mbaud: the halves of the mux a loopback through the BMC never crosses. Then, with the mux put on `BMC`, nothing must come back: the mux switches. Each tty is named with `--far-tty`; without it the operator opens the tty in a terminal, with local echo off, and says whether typed characters come back, on the route and then off it. Last, with the two consoles connected to each other, TX to the other's RX, sends from each and reads back on the other at each rate: a receiver against the other transmitter's clock, which a loopback never is, so a baud rate off on one UART shows. | A connection, with the bridge on J71 and a serial cable, then two connections |
 | `reset` | Has the operator press the MCU's reset button while it watches the uptime: the shell must go away, and come back, over the console or the network alike, with an uptime shorter than the wait. Runs after the rest, the shell being lost and found again, and only with auto power-on off in the BMC's configuration, since a BMC that boots with it on powers the host on. | The button |
-| `power` | Reads the host reset, the power goods and the handshakes with the host off, then runs `power on`: the sequencer's step log must name every rail in order, and is timed; the pins are read again, and the PMICs' status registers, the MPM54304's power good a buck and the TPS62868s' fault flags; the operator measures the handshakes at the SoC's balls and PG_PH1 at the MCU; the operator grounds TJ_MAX at its SoC side, where the shifter's pull-up holds it high with no SoC, and then drives it high, the rising edge of which must power the host off, or `power off` runs; the pins and PMICs are read once more, and the host is powered off at the end whichever stage fails. Needs 12 V, J17 at 2-5 and the socket empty, or a SoC meant to run. | The confirmation, the PMIC jumpers, a 1.8 V drive on TJ_MAX |
+| `power` | Reads the host reset, the power goods and the handshakes with the host off, then runs `power on`: the sequencer's step log must name every rail in order, and is timed; the pins are read again, and the PMICs' status registers, the MPM54304's power good a buck and the TPS62868s' fault flags; the operator measures the handshakes across their divider resistors beside the socket (R866, R867, R871 on the SLT) and PG_PH1 at the MCU; the operator grounds TJ_MAX at its SoC side, where the shifter's pull-up holds it high with no SoC, and then drives it high, the rising edge of which must power the host off, or `power off` runs; the pins and PMICs are read once more, and the host is powered off at the end whichever stage fails. Needs 12 V, J17 at 2-5 and the socket empty, or a SoC meant to run. | The confirmation, the PMIC jumpers, a 1.8 V drive on TJ_MAX |
 | `sd` | Through the BMC's card writer, with a card in slot S2. Probes the card three times with `sd probe` in the shell: each time the BMC brings the slot's rails up with the host in reset, reads card detect, turns the mux, initialises the card and reads its first sector. Has the card taken out and put back: with it out the job must stop at card detect, with it back the card must initialise again. Writes a megabyte of each of six data patterns and then 64 MiB that name themselves, each sent to the BMC's address with `scripts/sd-write.py` and read back by the BMC; `scripts/bringup/test-sd.py --check-card` compares that card in another reader. **Everything on the card is overwritten**: the check asks for the word `yes` first. | A card that may be overwritten, taken out and put back; `yes` |
 | `nor` | Through the BMC's boot flash writer. Probes the flash three times with `nor probe`: the mux turns to the BMC, and the flash must answer as the board's part each time. Then four passes over every sector with `scripts/nor-write.py`, each read back by the BMC: `00`; data that differs in every page; the same data again, when nothing must have to be written; and `ff`, which leaves the flash blank. The check ends at the first sector that does not read back. **The whole boot flash is overwritten**, and nothing saves it first: the check asks for the word `yes`. | `yes` |
 
@@ -155,8 +155,10 @@ off meanwhile, and power on and off are refused, as for any borrower;
 before the first hold the script exits unless `power state` says off, so
 `power off` first, and a run begins by releasing rails a run that did
 not finish left held, which the host reads as off through. The checks
-run in that order in the table, the PMIC bus read before the hold, with
-its bucks off.
+run in the order of the board's list: those that need no rails first,
+group by group as in the table, the PMIC bus read with its bucks off,
+then those that need the rails held, then `power`, `sd` and `nor`,
+then `reset`.
 
 The `sd` and `nor` groups go through the BMC's two writers. They are the
 board tests of [sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md) in
@@ -239,11 +241,11 @@ never-passed ones.
 
 The run's results stay in memory until its end, which gives the counts,
 asks whether to keep the run, `n` forgetting it, and for a note on it,
-Enter for none. Ctrl-C at any point stops the run after the check in
-hand, releases the rails, and makes the same offer for the results so
-far, which the file then marks as a run stopped short; a second Ctrl-C,
-at the offer or before it, quits with the file untouched. `--batch`
-keeps without asking. `--list` shows the runs and where each check
+Enter for none. Ctrl-C at any point stops the check in hand, whose
+results are dropped, puts back what it changed, releases the rails,
+and makes the same offer for the results so far, which the file then
+marks as a run stopped short; a second Ctrl-C, at the offer or before
+it, quits with the file untouched. `--batch` keeps without asking. `--list` shows the runs and where each check
 stands, with its last result and when, or the checks' headings when
 there is no file yet.
 
