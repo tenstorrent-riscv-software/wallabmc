@@ -1,5 +1,8 @@
 # Board validation
 
+For the Atlantis SLT, [board-test-slt.md](board-test-slt.md) is the short version:
+how to build and run its tests.
+
 Bringing up a board means finding out whether each of the MCU's pins and
 buses reaches what the schematic says, before any firmware feature is
 blamed. WallaBMC has a test build for that, the `test` variant of each
