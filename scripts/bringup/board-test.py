@@ -1350,10 +1350,18 @@ class Tester:
             # The sections first: an output driven high into a section that is still ON would source
             # current through its resistor. Not confirmed, the pins stay inputs and the route unset.
             # No return from here, which would swallow an exception on its way out, a lost link's too.
-            if self.ask is not None and await self.ask(f"Set {c.name} to {c.restore}, then press Enter: the {c.mux} "
-                                                       f"mux drives its lines again, on {chosen}") != "y":
-                self.report("FAIL", "switch", what, f"{c.name} not confirmed at {c.restore}: the lines are left as "
-                            f"inputs; set it so, then restart the BMC to have {c.mux} driven again")
+            left = (f"{c.name} not confirmed at {c.restore}: the lines are left as inputs; set it so, then "
+                    f"restart the BMC to have {c.mux} driven again")
+            try:
+                confirmed = self.ask is None or await self.ask(
+                    f"Set {c.name} to {c.restore}, then press Enter: the {c.mux} mux drives its lines again, "
+                    f"on {chosen}") == "y"
+            except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
+                # A second Ctrl-C, stdin closed, a SIGINT from elsewhere: quitting, with what is left said
+                self.report("FAIL", "switch", what, left)
+                raise
+            if not confirmed:
+                self.report("FAIL", "switch", what, left)
             else:
                 # Outputs again, with the polarity the mux driver configured, each tried, then the route drives them
                 for _, pin, low in c.sections:
@@ -3403,15 +3411,27 @@ class Interrupts:
     """SIGINT, Ctrl-C anywhere but at a prompt, taken on the event loop for the run: each one
     cancels the main task, which the run loop catches the first time, to stop and offer the
     results so far, and lets through after that, to quit with the file untouched. Ctrl-C at a
-    prompt is a KeyboardInterrupt from read_key or read_line, and goes the same ways."""
+    prompt is a KeyboardInterrupt from read_key or read_line, counted as it is pressed, and goes
+    the same ways."""
+
+    run = None  # the run's, in which a Ctrl-C at a prompt is counted
 
     def __init__(self, task):
         self.task = task
         self.count = 0
+        Interrupts.run = self
 
     def __call__(self):
         self.count += 1
         self.task.cancel()
+
+
+def prompt_ctrl_c():
+    """A Ctrl-C at a prompt, to raise: counted now, not where it is caught, as a second Ctrl-C at a
+    cleanup's prompt is raised in place of the first, which then never reaches the run loop."""
+    if Interrupts.run is not None:
+        Interrupts.run.count += 1
+    return KeyboardInterrupt()
 
 
 async def read_key(prompt):
@@ -3441,7 +3461,7 @@ async def read_key(prompt):
         loop.remove_reader(fd)
         termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
     if key == "\x03":
-        raise KeyboardInterrupt
+        raise prompt_ctrl_c()
     if key == "\x04":
         raise EOFError
     if key in ("\r", "\n"):
@@ -3482,7 +3502,7 @@ async def read_line(prompt):
                 continue
             for key in keys:
                 if key == "\x03":
-                    raise KeyboardInterrupt
+                    raise prompt_ctrl_c()
                 if key == "\x04":
                     raise EOFError
                 if key in ("\r", "\n"):
@@ -3814,9 +3834,10 @@ async def run_checks(link, args, selected, report, counts, far_ttys, campaign, i
             print(RULE, flush=True)
         except LinkLost as e:
             stopped = e
-        except (KeyboardInterrupt, asyncio.CancelledError) as e:
-            # The first Ctrl-C, at a prompt or not; a cancel from anywhere else is not one
-            if not isinstance(e, KeyboardInterrupt) and interrupts.count != 1:
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            # The first Ctrl-C, at a prompt or not, each counted as it came; a cancel from anywhere
+            # else is not one
+            if interrupts.count != 1:
                 raise
             asyncio.current_task().uncancel()
             stopped = "Ctrl-C"
