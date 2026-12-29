@@ -381,8 +381,8 @@ class UartCross:
     """Two host consoles connected to each other at the far end, each TX to the other's RX, and a
     pattern sent from each and read back on the other by "console loop" at each baud rate: a
     receiver against the other transmitter's clock, which a loopback never is, so a baud rate
-    off on one UART shows. Run after the loopbacks, and skipped when either failed, so that a
-    failure here is read against single paths known to be good."""
+    off on one UART shows. Run after the loopbacks, so that a failure here is read against the
+    single paths' own results."""
 
     a: str  # the consoles' node labels
     b: str
@@ -2083,7 +2083,7 @@ class Tester:
         logs = [(t, msg) for t, module, msg in filter(None, map(log_entry, self.sh.take_logs())) if module == c.module]
         if out or not any(msg == want for _, msg in logs):
             said = out + [msg for _, msg in logs if "fail" in msg or " good " in msg]
-            self.report("FAIL", "power", cmd, ": " + " / ".join(said) if said else f"did not log '{want}'")
+            self.report("FAIL", "power", cmd, " / ".join(said) if said else f"did not log '{want}'")
             return None
         self.report("PASS", "power", cmd, f"logged '{want}'")
         return logs
