@@ -708,7 +708,10 @@ Boot flash and SD muxes
   The mux is held-only: the shell and Redfish show it and refuse to move
   it, since a change under a running SoC takes its flash away. The boot
   flash writer holds it on ``BMC`` for a job, and nothing else moves it.
-  U19 is on P3V3 and has power whenever the board has.
+  U19 and U21 are on P3V3 and have power whenever the board has. The
+  chip select has 4.7K pull-ups to P3V3 on both sides of U21, R139 at
+  U19 and R212 at the MCU. The reset pin of U19, its IO3, has R738, 10K
+  to P3V3, and its write-protect pin, IO2, has no resistor.
 - **SD**: slot S1 is wired straight to SoC SDIO0 (the MCU sees only its
   card detect on PA8). Slot S2 is behind U20 with the same control scheme
   (PE8 EN, PG3/PG4 IN); WallaBMC hogs them low so S2 belongs to SoC SDIO1,
@@ -772,10 +775,10 @@ MCU, held for the length of a write, a probe or a hold, with U21 opened
 (EN high) while IN1 and IN2 change. ``boards/atlantis_slt_mcu.overlay``
 enables it, ``quadspi`` and ``mx25l12833f``.
 
-The writer takes the flash only while the host is off. U19 has power
-then, so a job brings up no rail. ``power state`` says off throughout
-and ``power on`` is refused until the job is over; ``power off`` is
-not refused. What supplies U21 is not documented here.
+The writer takes the flash only while the host is off. U19 and U21
+have power then, so a job brings up no rail. ``power state`` says off
+throughout and ``power on`` is refused until the job is over;
+``power off`` is not refused.
 
 The flash driver cannot reach the flash while U21 is at the SoC, as it
 is when the BMC boots. So the flash's node has
@@ -1198,21 +1201,23 @@ Bring-up checklist
 #. Boot flash U19: this item and the four after it. ``docs/nor-slt.md``
    has them as steps, with what the commands need, what they print and
    what to do when one fails; ``<bmc>`` is the BMC's address. Before
-   the first job of the boot flash writer, ask what supplies U21, a
-   TS3A27518E, while the host is off: the writer takes the flash only
-   then, a hold puts 3.3 V on IN1 and IN2, and the MCU's pull-up is on
-   the chip select from boot. Ask too whether the write-protect and
-   reset pins of U19 are tied straight to a rail: PF7 and PF6 reach
-   them through U21, and from the first probe or write on the QUADSPI
-   drives PF7 low and PF6 high. Have the SoC's boot images at hand: the
-   validation erases the flash, and nothing reads it first.
+   the first job of the boot flash writer, measure 3.3 V at pin 8 of
+   U21, a TS3A27518E, with the host off: its supply is P3V3, as that
+   of U19 is, and the writer takes the flash only then. With the board
+   unpowered and its USB cables out, check with an ohmmeter that the
+   write-protect and reset pins of U19 are not tied straight to a rail,
+   at pins 9 and 10 of U21: PF7 and PF6 reach them through U21, and
+   from the first probe or write on the QUADSPI drives PF7 low and PF6
+   high. Have the SoC's boot images at hand: the validation erases the
+   flash, and nothing reads it first.
 #. With the host off, reset the BMC and run
    ``scripts/bringup/test-nor.py --tty <tty> <bmc> hold``, with the
    BMC's console for ``<tty>``: the BMC turns the mux and leaves the
    flash alone for a minute, or with ``hold:300`` for five. Measure
    meanwhile: PE5 low, PE6 and PE7 high, and the chip select high at
-   PB6 and at U19, where nothing but the MCU's pull-up holds it before
-   the first probe. Before and after: PE5, PE6 and PE7 low.
+   PB6 and at U19, where R212 and R139, one at each, hold it with the
+   MCU's pull-up before the first probe. Before and after: PE5, PE6
+   and PE7 low.
 #. Reset the BMC again and run ``scripts/bringup/test-nor.py --tty
    <tty> <bmc> probe``: the BMC also starts its flash driver and reads
    the ID of U19, four times, and the run says what to look at when

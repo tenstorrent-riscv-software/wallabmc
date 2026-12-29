@@ -12,10 +12,11 @@ check next.
 
 - **It overwrites the whole boot flash, and leaves it blank.** Nothing
   saves the flash first, so what it held is lost.
-- **Ask before the first step.** A job with the flash powers no part
-  of the host. But this repository does not say what supplies the mux
-  while the host is off.
-  [Questions to ask first](#questions-to-ask-first) has what to ask.
+- **Measure and ask before the first step.** A job with the flash
+  powers no part of the host: the flash and its mux are on P3V3, as
+  the MCU is. This repository does not say how the SoC boots from the
+  flash. [Questions to ask first](#questions-to-ask-first) has what
+  to measure and what to ask.
 - **Nothing here has run on an Atlantis board.** The firmware and the
   test have run on another board, the stand-in, which has no mux and
   another flash part. The writer drove the mux lines itself then. It
@@ -101,19 +102,20 @@ check that fails up with this page:
 
 ### Questions to ask first
 
-These need other people, so ask them a day ahead. This repository
-does not say who can answer: they are questions for the people who
-know the SoC and the board.
+The first, and the second but for one point, need a meter and nobody
+else. That point and the third need other people, so ask them a day
+ahead. This repository does not say who can answer: they are questions
+for the people who know the SoC and the board.
 
 **1. Has the mux U21 its supply while the host is off?** Needed before
 step 1.
 
-U21 is a TS3A27518E. The flash, U19, is on P3V3, which is there
-whenever the board has 12 V. Nothing in this repository says what
-supplies U21. The mux of SD card slot S2, a part of the same type, is
-on a rail that is off while the host is off, and for a job with the
-card the BMC brings that rail up. A job with the flash brings up no
-rail.
+U21 is a TS3A27518E in a 24-pin TSSOP. The flash, U19, is on P3V3,
+which is there whenever the board has 12 V, and so is U21: with the
+host off, a meter shows 3.3 V on its supply pin, pin 8. The mux of SD
+card slot S2, a part of the same type, is on a rail that is off while
+the host is off, and for a job with the card the BMC brings that rail
+up. A job with the flash brings up no rail.
 
 The BMC takes the flash only while the host is off. Two things reach
 U21 from the MCU then, whether U21 has its supply or not:
@@ -127,8 +129,8 @@ What to do with the answer:
 
 | The answer | Then |
 | --- | --- |
-| U21 has its supply whenever the board has 12 V | Go on |
-| U21 is on a rail that is off while the host is off | Stop here. The BMC cannot reach the flash through a mux without supply, and no job of the writer brings a rail up. Look in the datasheet for what the pins of U21 may be at when the part has no supply: the pull-up of the first row is there on any board that runs this firmware |
+| With the host off, the meter shows 3.3 V at pin 8 of U21 | Go on |
+| It does not | Stop here. The BMC cannot reach the flash through a mux without supply, and no job of the writer brings a rail up. Look in the datasheet for what the pins of U21 may be at when the part has no supply: the pull-up of the first row is there on any board that runs this firmware |
 
 **2. Are the flash's write-protect and reset pins tied straight to a
 rail?** Needed before step 2.
@@ -144,13 +146,20 @@ low and PF6 high from the first probe on, between jobs too
 (2026-12-11). So a job has the flash's write-protect pin low and its
 reset pin high.
 
-A pin with a resistor to its rail is fine. If the write-protect pin is
-tied straight to 3.3 V, or the reset pin straight to ground, the MCU
-drives against that rail. A hold does not start the flash driver, so
-step 1 can be done before the answer. Step 2 cannot: if a pin is tied
-straight to such a rail, stop after step 1.
+On this board neither pin is tied straight to a rail: the reset pin
+has R738, 10K to P3V3, and the write-protect pin has no resistor. An
+ohmmeter shows it with the board unpowered and its USB cables out: at
+U21 the write-protect pin's line is pin 9 and the reset pin's is pin
+10, and pin 9 must not read as a short to 3.3 V nor pin 10 as one to
+ground. Take 3.3 V and ground at the header J70, pins 3 and 4, and not
+at pin 8 of U21: a probe that touches two pins there reads as a short.
+A pin with a resistor to its rail is fine. If the write-protect pin
+were tied straight to 3.3 V, or the reset pin straight to ground, the
+MCU would drive against that rail from the first probe on: a hold does
+not start the flash driver, and step 2 does. If the ohmmeter shows
+such a short, stop after step 1.
 
-Ask too whether the flash can be written with its write-protect pin
+Ask whether the flash can be written with its write-protect pin
 low. On many SPI flashes that pin guards the status register, which
 the BMC never writes, and not the data: the datasheet of U19 says what
 it does there.
@@ -226,7 +235,7 @@ prints.
 | The board's power cycled, if the host has run since the board got its power | Nothing shows it. The flash keeps its supply while the host is off, and the BMC does not reset it: the SoC's firmware may have left it in a mode in which it does not answer the BMC | Cycle the power as [step 4](#step-4-power-cycle-and-reread) does |
 | The SoC's boot images, and the answers to question 3 | Step 3 erases what the flash holds | Without them the board has nothing to boot from after step 3 |
 | A computer with Python 3.8 or later and a checkout of this repository | It must reach the BMC's HTTPS port, 443. Give the address with nothing in front of it: with `http://` the test asks port 80, where this firmware only redirects to HTTPS. With `ping` installed, the passes over the whole flash also report ping times. The commands on this page are for Linux | |
-| A meter and a scope, and a way to find the MCU's pins of steps 1 to 3 on the board | The meter for step 1. The scope for step 3, and in step 2 for a flash that does not answer | |
+| A meter and a scope, and a way to find the MCU's pins of steps 1 to 3 on the board | The meter for questions 1 and 2 and for step 1. The scope for step 3, and in step 2 for a flash that does not answer | |
 | Somebody at the board | For step 4: the board's power is taken away with a button on the board | |
 
 ## Step 1: hold the flash and measure
@@ -304,7 +313,7 @@ only. It does not say where they are on the board.
 | --- | --- | --- |
 | PE5 (QSPI_MUX_EN) | low | low. On a scope it is high for the moment in which PE6 and PE7 change |
 | PE6 and PE7 (IN1 and IN2 of the mux) | high | low |
-| The flash's chip select, at PB6 of the MCU and at the flash | high at both, 3.3 V on a meter. Only the MCU's pull-up holds the line: nothing drives it before the first probe, and this repository does not say whether the board has a pull-up of its own | high at PB6. The level at the flash is not in this repository: the mux has the flash at the SoC |
+| The flash's chip select, at PB6 of the MCU and at the flash | high at both, 3.3 V on a meter. Pull-ups hold the line, the MCU's own and the board's R212 and R139, 4.7K to P3V3 on either side of the mux: nothing drives it before the first probe | high at PB6. At the flash R139 pulls the line up; what the SoC's side of the mux does to it is not in this repository |
 | Port E as the MCU reads it: type `devmem 0x40021010` in the BMC's shell. Bits 7, 6 and 5 of the value are IN2, IN1 and EN | 110: the second hexadecimal digit from the right is `c` or `d` | 000: that digit is `0` or `1` |
 | The mux as the BMC has it: type `mux BootFlash` in the BMC's shell. The `SoC` behind the name is where the mux rests, not where it is | The line ends `of SoC BMC Off, on BMC for boot-flash, not routed by hand` | The line ends `of SoC BMC Off, not routed by hand` |
 
@@ -322,7 +331,7 @@ If a reading is not as expected:
 | PE6 and PE7 are at different levels | The mux has part of the flash's signals at the SoC and part at the MCU. Press Ctrl-C to end the hold, and do not go on |
 | PE6 or PE7 is still high after the result line | The BMC still has the flash: type `nor status` in its shell, and `mux BootFlash`, which names who holds the mux. A BMC that stopped on a fatal error keeps the mux until it is reset with the button B3 |
 | `devmem` reads as expected and the meter does not | The fault is between the MCU's pin and the point that you measure |
-| The chip select is low, or between the rails, while the flash is held | The MCU's pull-up does not hold the line high against the board. Write the level down: step 2 shows whether the first probe after a boot suffers from it |
+| The chip select is low, or between the rails, while the flash is held | The pull-ups do not hold the line high against the board. Write the level down: step 2 shows whether the first probe after a boot suffers from it |
 
 Things to know:
 
@@ -372,7 +381,7 @@ Do this step three times, each time from the reset on.
 | --- | --- |
 | The lines above, all three times | The mux gives the flash to the BMC, and the flash answers as the SLT's part every time, the first time after a boot too. Go on |
 | The same, but the `ok` line ends in `the job before it had not reached the flash`, or in neither of the two | A job has run since the BMC booted. Where the line ends in `the job before it had not reached the flash`, that job was a hold, or one that failed before it knew the flash, and this probe may still have been the one that started the flash driver. Where it ends in neither, a job had reached the flash, and the driver had started before this run. Either way this run was not the first job after the boot: reset the BMC, and run the line again |
-| `FAIL look` with the explanation `cold`: the line under it starts `What it means (cold)`. Then `PASS probe`, and `=== FAIL: look failed` | The first probe found no flash, and one two seconds later did, and before them the BMC's status showed no job that had reached the flash: the first probe may have been the one that starts the flash driver. In that job the mux turns before the flash driver starts, and until the driver has started only the MCU's pull-up holds the flash's chip select. The run goes on, because the driver has started now, and the look counts as failed: the result is `=== FAIL` whatever the tests do. Run the line again. This is a finding about the board, not a reason to stop: write down whether it happens after every reset, and go on |
+| `FAIL look` with the explanation `cold`: the line under it starts `What it means (cold)`. Then `PASS probe`, and `=== FAIL: look failed` | The first probe found no flash, and one two seconds later did, and before them the BMC's status showed no job that had reached the flash: the first probe may have been the one that starts the flash driver. In that job the mux turns before the flash driver starts, and until the driver has started only pull-ups hold the flash's chip select, the board's R212 and R139 and the MCU's own. The run goes on, because the driver has started now, and the look counts as failed: the result is `=== FAIL` whatever the tests do. Run the line again. This is a finding about the board, not a reason to stop: write down whether it happens after every reset, and go on |
 | `FAIL look` with the explanation `no-flash` | No flash answered either probe. A mux that did not turn and a flash that is not there look the same from the BMC. The explanation says how to read the ID that came. Then: the table of step 1, question 1, and a power cycle of the board if the host has run |
 | `FAIL look` with the explanation `part` or `unsupported` | A flash answers, but not one that the test or the BMC takes for the SLT's. Nothing was written. Compare the ID in the `FAIL` line with the marking of U19. An ID that changes from run to run is not another part: it points at the signals |
 
@@ -673,9 +682,8 @@ FAIL look                2.3 s  the BMC says: no flash (the ID read: none)
          turned to the BMC for a minute, the flash left alone, and writes nothing, with a flash or
          without. Measure then at U21: PE5 (QSPI_MUX_EN) low, PE6 and PE7 (IN1, IN2) high. The
          jumpers J57 and J58 strap IN1 and IN2, and the MCU's outputs must override them.
-       - Has U21 its supply while the host is off? The flash is on a rail that is there whenever the
-         board has 12 V. What supplies its mux is not in this tree, and the mux of the SD slot, a
-         part of the same type, is on a rail that is off with the host.
+       - With no job running, 3.3 V at the supply pin of U21, pin 8: the mux is on P3V3, as the
+         flash is, a rail that is there whenever the board has 12 V.
        - After the host has run, cycle the board's power and probe again: the flash keeps its supply
          while the host is off, and the BMC does not reset it.
        - Power off, continuity of the chip select (PB6), the clock (PB2), the data to the flash

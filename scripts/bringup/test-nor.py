@@ -2295,10 +2295,8 @@ ADVICE = {
              HOLD + ", with a flash or without. Measure then at U21: PE5 (QSPI_MUX_EN) low, "
              "PE6 and PE7 (IN1, IN2) high. The jumpers J57 and J58 strap IN1 and IN2, and "
              "the MCU's outputs must override them.",
-             "Has U21 its supply while the host is off? The flash is on a rail that is "
-             "there whenever the board has 12 V. What supplies its mux is not in this tree, "
-             "and the mux of the SD slot, a part of the same type, is on a rail that is off "
-             "with the host.",
+             "With no job running, 3.3 V at the supply pin of U21, pin 8: the mux is on "
+             "P3V3, as the flash is, a rail that is there whenever the board has 12 V.",
              "After the host has run, cycle the board's power and probe again: the flash "
              "keeps its supply while the host is off, and the BMC does not reset it.",
              "Power off, continuity of the chip select (PB6), the clock (PB2), the data to "
@@ -2323,8 +2321,9 @@ ADVICE = {
               "failed before it knew the flash. So the first probe may have been the job "
               "that starts the BMC's flash driver, as the first probe or write after a boot "
               "does. In that job the mux is turned to the MCU before the driver drives the "
-              "flash's pins: until then nothing but the MCU's own pull-up holds the flash's "
-              "chip select, PB6, and a chip select that is not held high would explain a "
+              "flash's pins: until then only pull-ups hold the flash's chip select, the "
+              "board's R212 and R139 and the MCU's own at PB6, and a chip select that is not "
+              "held high would explain a "
               "probe that fails (inferred). In the first look this does not stop the run: "
               "the flash driver has started, the tests run, and the look counts as failed.",
         nucleo_means="No flash answered the first probe, and one answered the next, two "
@@ -2341,9 +2340,8 @@ ADVICE = {
              "probe after every reset fail so? It is a finding about the board to write "
              "down, not a reason to stop.",
              HOLD + ": after a reset of the BMC, measure the chip select at the flash "
-             "meanwhile. It must read high with nothing but the MCU's pull-up on it. "
-             "Whether the board has a pull-up of its own on the flash's side of the mux is "
-             "not in this tree."],
+             "meanwhile. It must read high: the board's R139 at the flash and R212 at the "
+             "MCU's pin hold it, with the MCU's own pull-up."],
         nucleo=["docs/nor-nucleo.md, section 2, rule 2: the pull-up of 10 kΩ from the "
                 "module's CS to 3V3.",
                 "Run this again: the flash driver has started now."],
