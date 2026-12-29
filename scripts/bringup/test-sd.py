@@ -2118,7 +2118,7 @@ ADVICE = {
               "says the slot is empty. The BMC goes no further: the mux is not turned and no "
               "card is tried.",
         slt=["Is a card in slot S2, and pushed home? S1 is the other slot: it is wired "
-             "straight to the SoC, and the BMC sees only its card detect.",
+             "straight to the SoC, and the BMC does not read even its card detect.",
              "The level is an assumption of the firmware: PA9 low means a card "
              "(`sdio1_det` in boards/tenstorrent/common/atlantis_mcu.dtsi, GPIO_ACTIVE_LOW). "
              "Take the card out and run `{run}{target} probe`: if the BMC then says `card "
