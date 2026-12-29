@@ -1026,7 +1026,7 @@ class Shell:
         """The mux's chosen route and its holder, from the mux shell listing; None when the build
         has no such mux, or no muxes at all."""
         line = await self.value(f"mux {name}")
-        m = re.match(rf"{re.escape(name)}\s+(\S+)\s+of (.*?)(?:, on \S+ for (?P<owner>.*?)|, lines on \S+)?"
+        m = re.match(rf"{re.escape(name)}\s+(\S+)\s+of (.*?)(?:, on (?:no route|\S+) for (?P<owner>.*?)|, lines on (?:no route|\S+))?"
                      r"(?P<held>, not routed by hand)?$", line)
         if not m:
             if line.startswith("No mux ") or "command not found" in line:
