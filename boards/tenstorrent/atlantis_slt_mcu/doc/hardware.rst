@@ -595,8 +595,13 @@ be added while ``tj_max`` is a fault.
 PMIC I2C
 --------
 
-The regulators share one I2C/PMBus bus (board net I2C4): TPS546E25 at
-0x0D (PMBus), TPS628681 at 0x49, TPS628682 at 0x41, MPM54304 at 0x68.
+The regulators share one I2C/PMBus bus (board net I2C4): the TPS546E25
+VCORE stack at 0x0D (PMBus), TPS628681 at 0x49, TPS628682 at 0x41,
+MPM54304 at 0x68. 0x0D is the stack's common address, set by U22's
+PMB_ADDR strap: J23 1-2 puts R246 22.1K to AGND on it, the datasheet's
+two-phase primary value (Table 6-4); 2-3 puts R245 174K to VCC_PH1 on
+it instead. The secondary U2, strapped by R172 0R, also answers at its
+own 0x1D (Table 6-6).
 Headers J67 (SCL) and J68 (SDA) select the master: 1-2 puts the MCU's I2C5
 (STM32 ``i2c4``, PD12/PD13) on the bus, 2-3 the SoC's I2C4. The pull-ups
 R179/R180 to the TPS546E25 4.4 V LDO are not fitted (the MPM54304 pins are

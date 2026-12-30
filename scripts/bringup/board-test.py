@@ -688,6 +688,25 @@ def tps62868_status(byte, on=None):
     return not flags, "flags: " + ", ".join(flags) if flags else "no fault flags"
 
 
+def tps546_status(byte, on=None):
+    """STATUS_BYTE 0x78 of a TPS546E25, PMBus: OFF (0x40) while it is not regulating, judged
+    against the host being on when on is given; the fault bits, which latch until CLEAR_FAULTS,
+    fail it. NONE OF THE ABOVE (0x01) says STATUS_WORD's high byte has more, power good among
+    it, so it is reported and not judged."""
+    flags = [what for what, bit in (("VOUT overvoltage", 0x20), ("IOUT overcurrent", 0x10), ("VIN undervoltage", 0x08),
+                                    ("temperature", 0x04), ("communication fault", 0x02)) if byte & bit]
+    off = bool(byte & 0x40)
+    said = ["off" if off else "regulating"] + flags + [what for what, bit in (("busy", 0x80), ("more in STATUS_WORD", 0x01))
+                                                         if byte & bit]
+    return not flags and (on is None or off != on), f"STATUS_BYTE 0x{byte:02x}: " + ", ".join(said)
+
+
+def tps546_secondary(byte, on=None):
+    """A stacked secondary's STATUS_BYTE: its faults judged, not OFF, which the datasheet does not
+    say a secondary keeps."""
+    return tps546_status(byte)
+
+
 class Wrong(str):
     """What a probe check says when the register is readable but not as it should be."""
 
@@ -3822,15 +3841,20 @@ ATLANTIS_SLT = [
     I2cBus("i2c1", "I2C2 to the SoC through U67", {}),
     # The PMICs run from 12 V and P3V3, so they answer with the host off. The MPM54304's registers
     # reset only on its input UVLO; whether the TPS62868s answer with their enables low is not known.
-    I2cBus("i2c4", "I2C5, the PMIC bus", {0x68: "MPM54304 U53"}, [
+    # The VCORE pair answers at 0x0D, the stack's common address, U22's 22.1K strap through J23 1-2,
+    # and U2, the secondary, at 0x1D, its own address from R172's 0R (sheet 41; the TPS546E25
+    # datasheet's Table 6-4 pairs these for two phases, Tables 6-5 and 6-6 give the addresses)
+    I2cBus("i2c4", "I2C5, the PMIC bus", {0x68: "MPM54304 U53", 0x0d: "TPS546E25 U22, the VCORE stack (J23 1-2)",
+                                          0x1d: "TPS546E25 U2, the VCORE secondary"}, [
         ("MPM54304 vendor ID", 0x68, "13", 1, mpm54304_vendor),
         ("MPM54304 MTP code", 0x68, "0f", 1, mpm54304_mtp),
         ("MPM54304 status", 0x68, "12", 1, judged(mpm54304_status)),
         ("TPS628681 status", 0x49, "05", 1, judged(tps62868_status)),
         ("TPS628682 status", 0x41, "05", 1, judged(tps62868_status)),
-        ("TPS546E25 STATUS_BYTE", 0x0d, "78", 1, readable),  # PMBus; 0x0d is hardware.rst's reading of the ADDR pins
+        ("TPS546E25 U22 status", 0x0d, "78", 1, judged(tps546_status)),
+        ("TPS546E25 U2 status", 0x1d, "78", 1, judged(tps546_secondary)),
     ], need="J67 and J68 are jumpered 1-2, the MCU on the PMIC bus",
-        maybe={0x49: "TPS628681 U51", 0x41: "TPS628682 U52", 0x0d: "TPS546E25 U22, the VCORE primary"},
+        maybe={0x49: "TPS628681 U51", 0x41: "TPS628682 U52"},
         speeds=I2C_SPEEDS, speed=1),  # the PMICs take 3.4 MHz, the bus runs at 100 kHz
     # From here the rails are held to step 3, the host in reset: DVDD_1V8 for the shifters to the SoC
     # side, DVDD_3V3 for the SD slot. The PMIC bus above is read before, with its bucks off.
@@ -3934,7 +3958,9 @@ ATLANTIS_SLT = [
           pmic=Pmic("i2c4", "J67 and J68 are jumpered 1-2, the MCU on the PMIC bus", [
               ("MPM54304", 0x68, "12", mpm54304_status, True),
               ("TPS628681", 0x49, "05", tps62868_status, False),
-              ("TPS628682", 0x41, "05", tps62868_status, False)]),
+              ("TPS628682", 0x41, "05", tps62868_status, False),
+              ("TPS546E25 U22", 0x0d, "78", tps546_status, False),
+              ("TPS546E25 U2", 0x1d, "78", tps546_secondary, False)]),
           # The handshakes the MCU drives, at the ground legs of their dividers: the links into the shifters
           # are unfitted (R868, R869, R872 NONE), so PWR1_GD and PWR2_GD go through R864/R866 and R865/R867,
           # 200 R a leg, and OTP_PWRRDY through R870/R871, 470 R (sheets 46, 47), the MCU's 3.3 V halved;
