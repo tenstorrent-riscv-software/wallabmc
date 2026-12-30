@@ -109,7 +109,8 @@ PROMPT = "uart:~$ "     # of the BMC's shell
 # The errors a job of this board can end in, as src/nor.c spells them
 ERRORS = ("flash mux held", "flash mux not routed", "no flash", "unsupported flash",
           "read failed", "erase failed", "write failed", "unstable read", "verify mismatch",
-          "image beyond the flash", "aborted", "upload stalled", "upload ended early")
+          "image beyond the flash", "aborted", "upload stalled", "upload ended early",
+          "no hold in this build")
 # Zephyr's numbers for the errors that src/nor.c returns: those that the
 # shell prints behind a job that failed, by the job's error, and those of a
 # job that was not taken and of an upload that was given up, by name. A job
@@ -117,7 +118,7 @@ ERRORS = ("flash mux held", "flash mux not routed", "no flash", "unsupported fla
 ERRNO = {"flash mux held": 16, "flash mux not routed": 19,
          "no flash": 19, "unsupported flash": 134, "image beyond the flash": 27,
          "verify mismatch": 138, "aborted": 140, "upload stalled": 116,
-         "upload ended early": 104,
+         "upload ended early": 104, "no hold in this build": 134,
          "EPERM": 1, "EIO": 5, "EBUSY": 16, "EINVAL": 22, "ETIMEDOUT": 116, "EALREADY": 120}
 # What nor_start_error() in src/nor.c says of a job that is not taken
 NOT_TAKEN = {"EALREADY": "a job is already running", "EPERM": "host is not off",

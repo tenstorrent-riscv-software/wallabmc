@@ -1010,6 +1010,8 @@ def c_client():
         alone = os.path.join(tmp, "bringup", "test-nor.py")
         os.mkdir(os.path.dirname(alone))
         os.symlink(TEST, alone)
+        # The module the test imports is beside it; nor-write.py is not
+        os.symlink(os.path.join(ROOT, "scripts", "bmc_upload.py"), os.path.join(tmp, "bmc_upload.py"))
         with Sim() as sim:
             run(sim, "BMC", "client", test=alone).want(
                 1, "client=FAIL", keys=["client"],
@@ -1350,8 +1352,11 @@ def c_tables():
         if f'"{error}"' not in nor_c:
             raise Bad(f"the simulated board can report {error!r}, which src/nor.c cannot")
     # Every text of a statement that sets the job's error: one that chooses
-    # between two has both
-    for error in [text for stmt in re.findall(r'\berror = ([^;]+);', nor_c)
+    # between two has both. The jobs of hexdump have errors of their own,
+    # and the test starts none of them: their functions are left out
+    jobs = re.sub(r"^(?:static )?\w+ nor_(?:peek|poke)\w*\([^;{]*\)\n\{.*?^\}", "", nor_c,
+                  flags=re.M | re.S)
+    for error in [text for stmt in re.findall(r'\berror = ([^;]+);', jobs)
                   for text in re.findall(r'"([^"]+)"', stmt)]:
         if f'"{error}"' not in known:
             raise Bad(f"src/nor.c can report {error!r}, which the test does not know")
@@ -1369,9 +1374,10 @@ def c_tables():
         if f'"{why}"' not in sim and why != "boot flash writer not initialised":
             raise Bad(f"the shell of src/nor.c can say {why!r}, which the simulated board "
                       "cannot")
-    # And the words that the test takes for the shell's are in src/nor.c
+    # And the words that the test takes for the shell's are in src/nor.c,
+    # but for its own, of a command that the image does not have
     for why in re.findall(r'"([^"]+)": "[\w-]+"', turned_down):
-        if why not in nor_c:
+        if why not in nor_c and not why.endswith(" is not in this image"):
             raise Bad(f"the test knows the shell's words {why!r}, which src/nor.c does not have")
 
 
@@ -1405,6 +1411,11 @@ CASES = [
 ]
 
 
+# The explanations that no simulated board leads to: its web server speaks
+# no TLS, and its shell always has nor hold
+NO_CASE = ("certificate", "testbuild")
+
+
 def uncovered():
     """What the cases of a whole run have left out between them: a test
     of test-nor.py that none ran to a verdict of its own, a fault of
@@ -1425,7 +1436,7 @@ def uncovered():
              for name in dict.fromkeys(faults) if name not in USED] +
             [f"no case reached the explanation {name}"
              for name in names(TEST, "--explain", r"What it means \(([\w-]+)\)")
-             if name not in REACHED])
+             if name not in REACHED and name not in NO_CASE])
 
 
 def main():

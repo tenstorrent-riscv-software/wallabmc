@@ -506,7 +506,7 @@ ERRORS = {
     "unsupported sector size": "card", "read failed": "read", "write failed": "write",
     "verify mismatch": "verify", "image larger than card": "card-small",
     "aborted": "aborted", "upload stalled": "upload", "upload ended early": "upload",
-    "slot power not released": "release",
+    "slot power not released": "release", "no hold in this build": "testbuild",
 }
 
 
@@ -1926,7 +1926,7 @@ ADVICE = {
              "password then goes to whatever answers at {host}.",
              "A BMC with a certificate from your own CA takes --cafile with that CA's certificate, "
              "and its name, not its address, so that the certificate's name can be checked."],
-        see="docs/https-certificates.md"),
+        see="docs/https-certificates.md, Trusting the certificate"),
     "login": dict(
         means="The BMC answers and does not take the password (HTTP 401). The endpoints of "
               "the card writer need the login of the user admin, as Redfish does.",
@@ -2353,7 +2353,7 @@ ADVICE = {
               "and this image has no such command.",
         slt=["Build the BMC as the board's test variant, atlantis_slt_mcu/stm32f746xx/test, "
              "and flash that for the hold. The other steps run on either build."],
-        see="docs/board-test.md"),
+        see="docs/board-test.md, The test build"),
     "no-image": dict(
         means="The card does not start with the header of an image that names itself, which "
               "the tests `client` and `big` write, however the data lines are swapped. Another "
