@@ -110,8 +110,8 @@ class CheckError(Exception):
 
 
 class LinkLost(CheckError):
-    """The shell did not come back after the BMC was reset or unpowered, or did not show a line of
-    typed() dropped: the run cannot go on."""
+    """The shell did not come back after the BMC was reset or unpowered, or was not this BMC's when it
+    did, or did not show a line of typed() dropped: the run cannot go on."""
 
 
 # ---------------------------------------------------------------------------
@@ -691,6 +691,7 @@ class Shell:
 
     def __init__(self, link):
         self.link = link
+        self.uuid = ""  # the BMC's own, once vpd show has given it: reopen() takes no other BMC's shell
 
     async def __aenter__(self):
         try:
@@ -718,7 +719,9 @@ class Shell:
     async def reopen(self, timeout):
         """Open the link again after the BMC was reset or lost power: close what is left of it,
         then try until the shell answers, or until timeout seconds have passed, when a LinkLost
-        says what the last try said."""
+        says what the last try said. A LinkLost at once when the shell that answers gives another
+        UUID than vpd show gave at the start: a tty's name is given out again, to another adapter
+        as much as to the one that went."""
         try:
             await self.link.close()
         except Exception:
@@ -728,7 +731,10 @@ class Shell:
         while True:
             try:
                 await self.open()
-                return
+                vpd = await self.run("vpd show") if self.uuid else []  # no prompt back is no shell yet,
+                if self.uuid and not any(re.match(r"BMC UUID: \S", line) for line in vpd):  # nor an answer with no UUID
+                    raise CheckError(f"'vpd show' gave no UUID: {' / '.join(vpd) or 'nothing'}")
+                break
             except Exception as e:  # the link's own errors as much as a CheckError
                 last = e
                 try:
@@ -738,6 +744,9 @@ class Shell:
             if loop.time() >= deadline:
                 raise LinkLost(f"no shell back within {timeout:g} s: {last}")
             await asyncio.sleep(1)
+        if self.uuid and f"BMC UUID: {self.uuid}" not in vpd:
+            raise LinkLost(f"the shell that came back is not that of the BMC with UUID {self.uuid}: "
+                           f"vpd show there says {' / '.join(vpd) or 'nothing'}")
 
     async def run(self, cmd, timeout=CMD_TIMEOUT):
         """Send cmd and return its output lines: without the echo, the prompt, the log lines that
@@ -2931,7 +2940,7 @@ async def main():
         print(f"{link.name}: {e}", file=sys.stderr)
         if isinstance(e, LinkLost):
             print(f"{link.name}: the rails may be held and the host on: type `power release` and "
-                  "`power off` in the BMC's shell", file=sys.stderr)
+                  "`power off` in the shell of the BMC under test, and of no other", file=sys.stderr)
         rc = 2
     except EOFError:
         print("stdin closed at a prompt: --batch runs with nobody at the bench", file=sys.stderr)
@@ -3042,6 +3051,7 @@ async def run_checks(link, args, selected, report, counts, far_ttys, campaign, i
         uuid = next((line.partition(": ")[2] for line in vpd if line.startswith("BMC UUID: ")), "")
         if uuid == Campaign.FALLBACK_UUID:  # a build without HWINFO: not this board's
             uuid = ""
+        sh.uuid = uuid
         known = next((b for t, b in TARGETS.items() if target.startswith(t)), None)
         if target.startswith("atlantis_evb") or known == "nucleo":
             print(f"{link.name}: {target!r} has no board-test checks: use the Atlantis SLT's, or the Nucleo's "
