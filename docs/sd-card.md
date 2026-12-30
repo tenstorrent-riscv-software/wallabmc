@@ -41,6 +41,7 @@ The BMC shell has the commands that need no image:
 | `sd status` | Shows progress and the last result |
 | `sd probe` | Checks that a card answers, without writing to it |
 | `sd hold [seconds]` | In the board validation build only ([board-test.md](board-test.md)): powers the slot and leaves the card alone, so that the board can be measured. It holds the slot for 60 s, or for the number of seconds given (600 at most) |
+| `sd fill BYTES PATTERN [SEED]` | In the board validation build only: a write whose image the BMC makes itself, so that no image is sent. `PATTERN` is two hex digits for that byte throughout, `walking` for 11 22 44 88 over and over, or `random` or `named` with a decimal `SEED`; `named` is `random` with a header in its first sector that `scripts/bringup/test-sd.py --check-card` reads. It returns once the job writes; `sd status` follows it, with the CRC-32 at the end, as for an image. `test_data()` in `scripts/bringup/test-sd.py` makes the same bytes |
 | `sd abort` | Stops a job |
 | `hexdump sd OFFSET [BYTES]` | Shows bytes of the card in hex: see [The hexdump command](#the-hexdump-command) |
 | `hexdump write sd OFFSET COUNT DIGITS` | Writes up to 128 bytes to the card: see [The hexdump command](#the-hexdump-command) |

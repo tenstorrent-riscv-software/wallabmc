@@ -886,9 +886,12 @@ config APP_BOARD_TEST
 	bool "Shell commands for the board validation build"
 	depends on SHELL
 	help
-	  The commands of src/board_test.c, and the sd hold and nor hold
+	  The commands of src/board_test.c, the sd hold and nor hold
 	  jobs of the writers, which keep a slot or a flash at the BMC so
-	  that the board can be measured. The test board variants set it,
+	  that the board can be measured, and their sd fill and nor fill
+	  jobs, which write test data that the BMC makes itself, so that
+	  the card and the flash can be tested from the shell alone, with
+	  no image sent over the network. The test board variants set it,
 	  and the qemu_cortex_m3 build that CI runs; not for a production
 	  image.
 

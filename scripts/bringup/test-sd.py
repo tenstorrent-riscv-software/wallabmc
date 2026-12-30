@@ -365,6 +365,75 @@ def image(n, seed=1, mbr=False):
     return bytes(data)
 
 
+# The test data that the BMC makes itself, for sd fill and nor fill: the
+# same bytes as test_data_make() in src/test_data.c. Random data comes a
+# 4 KiB page at a time: 1024 little-endian words, the states of an
+# xorshift32 generator that starts from the seed, each XORed with the
+# page's number times an odd constant. A named image has a header of its
+# own in its first sector, as signed() has
+FILL_MAGIC = b"WallaBMC fill image 1\n"
+FILL_PAGE = 4096
+FILL_LANES = int.from_bytes(b"\x01\0\0\0" * (FILL_PAGE // 4), "little")  # a word in every lane
+
+
+def fill_page(seed):
+    """The 1024 words of every page of seed's random data, as one number,
+    before the page's own constant"""
+    x = (seed * 0x2545F491 ^ 0xA5A5A5A5) & 0xFFFFFFFF or 1
+    words = []
+    for _ in range(FILL_PAGE // 4):
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFFFFFF
+        words.append(x)
+    return int.from_bytes(b"".join(w.to_bytes(4, "little") for w in words), "little")
+
+
+def fill_header(size, seed):
+    """The first sector of a named image of sd fill"""
+    return (FILL_MAGIC + b"size=%d seed=%d\n" % (size, seed)).ljust(SECTOR, b"\0")
+
+
+def test_data_parse(size, pattern, seed=None):
+    """What test_data_parse() in src/test_data.c says of a pattern and a
+    seed as the shell gives them: None where it takes them, else its words"""
+    if pattern not in ("walking", "random", "named") and not re.fullmatch(r"[0-9a-fA-F]{2}", pattern):
+        return "the pattern is two hex digits, walking, random or named"
+    if pattern in ("random", "named"):
+        if seed is None:
+            return "random and named take a seed"
+        if not re.fullmatch(r"\d+", seed) or int(seed) > 0xFFFFFFFF:
+            return "the seed is a number from 0 to 4294967295"
+    elif seed is not None:
+        return "only random and named take a seed"
+    if pattern == "named" and size < SECTOR:
+        return "named takes 512 bytes or more"
+    return None
+
+
+def test_data(pattern, size, seed=0, off=0, n=None):
+    """The n bytes at off, all of them to the end without n, of the image
+    of size bytes that sd fill or nor fill makes of pattern: two hex
+    digits, walking, random or named, the last two with seed"""
+    n = size - off if n is None else n
+    if pattern == "walking":
+        turn = off % 4
+        walk = b"\x11\x22\x44\x88"
+        return ((walk[turn:] + walk[:turn]) * (n // 4 + 1))[:n]
+    if pattern not in ("random", "named"):
+        return bytes([int(pattern, 16)]) * n
+    head = b""
+    if pattern == "named" and off < SECTOR:
+        head = fill_header(size, seed)[off:off + n]
+        off, n = off + len(head), n - len(head)
+    words = fill_page(seed)
+    first, last = off // FILL_PAGE, (off + n - 1) // FILL_PAGE
+    pages = b"".join((words ^ (p * 0x9E3779B1 & 0xFFFFFFFF) * FILL_LANES).to_bytes(FILL_PAGE, "little")
+                     for p in range(first, last + 1)) if n > 0 else b""
+    start = off - first * FILL_PAGE
+    return head + pages[start:start + n]
+
+
 def header(n, seed):
     """Sector 0 of an image that names itself: MAGIC, the size and the
     seed, and zeros behind them. No 55 AA: no computer is to take it for a

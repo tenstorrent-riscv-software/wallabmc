@@ -55,7 +55,9 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
   a meter, are this build's too: the first step of the bring-up
   procedures [sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md), and
   the `interlock` test of their validation step, which the other build
-  skips; their other steps run on either build.
+  skips; their other steps run on either build. So are `sd fill` and
+  `nor fill`, writes of test data that the BMC makes itself, which
+  the `sd` and `nor` groups use.
 - The Atlantis boards: the `i2c` shell, with the PMIC bus controller
   `i2c4` enabled, which on the EVB reaches its bus only after the
   R930-R933 rework its `doc/hardware.rst` describes. `BootFlash` and `SD` are not held-only here, so that
@@ -318,6 +320,8 @@ i2c write i2c2 49 02 60 00         # and back to 192 C; i2c read i2c2 49 01 2 cl
 nor hold 300                       # the flash's mux at the BMC for five minutes, for a meter: nor-slt.md's first step
 sd probe                           # slot S2's rails up with the host in reset, the card initialised, its first sector read
 nor probe                          # the flash's mux at the BMC, its ID and size read; sd status and nor status say more
+sd fill 1048576 5a                 # a megabyte of 5a written to the card and read back; sd status ends with its CRC-32
+nor fill 16777216 random 1         # the whole flash, data of its own in every page; nor status counts the sectors written
 jtag loop Ascalon tdi 1000         # TDI jumpered to TDO: bits, wrong ones, time
 console loop Host 3000000 256 Host 16   # TX jumpered to RX: 16 x 256 bytes sent and back at 3 Mbaud
 console loop Host 115200 64 RCPU   # Host TX connected to RCPU RX: read back on the RCPU console
