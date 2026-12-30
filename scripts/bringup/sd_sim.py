@@ -12,8 +12,9 @@ pseudo-terminal that is its console. scripts/bringup/run_sd_selftest.py
 runs the test against it. docs/sd-slt.md, "Try it without a board", says
 more. It also answers what scripts/bringup/board-test.py types around its
 sd checks: vpd show, gpio devices, gpio conf, gpio get, power hold and
-power release. scripts/bringup/run_board_selftest.py runs that script
-against it.
+power release, and the board validation build's sd fill, whose data
+test_data() of test-sd.py makes. scripts/bringup/run_board_selftest.py
+runs that script against it.
 
 It does not run the firmware, which is tested on QEMU by
 scripts/run_qemu_ci.py and scripts/run_qemu_sd.py. src/sd.c is the
@@ -36,8 +37,9 @@ A FAULT is a name, some with =VALUE:
     power-busy     a host power operation is in progress, whenever asked
     busy           another client holds the slot, for a measurement
     no-service     this firmware has no card writer: no /sd
-    production     the production image: no sd hold, which is the test
-                   build's, and the shell prints the help of sd for it
+    production     the production image: no sd hold and no sd fill, which
+                   are the test build's, and the shell prints the help of
+                   sd for them
     https-only     this firmware serves HTTPS, and answers here only with
                    a redirect to it
     auto-on        auto power-on is enabled: the host is on after a reset
@@ -89,6 +91,7 @@ import argparse
 import base64
 import contextlib
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -111,6 +114,11 @@ ERRORS = ("slot power failed", "no card", "card init failed", "read failed", "wr
 # Zephyr's numbers for the errors that the handler of POST /sd/write logs
 ERRNO = {"EPERM": 1, "EBUSY": 16, "EPIPE": 32, "ETIMEDOUT": 116, "EALREADY": 120}
 PROMPT = "uart:~$ "     # of the BMC's shell
+# test-sd.py beside this, for the data of sd fill
+_spec = importlib.util.spec_from_file_location(
+    "test_sd", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-sd.py"))
+KIT = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(KIT)
 
 
 def line_table(to):
@@ -251,6 +259,39 @@ class Feed:
             self.cond.notify_all()
 
 
+class Made:
+    """The image of sd fill, which the job makes itself where Feed would
+    bring it: sd_fill() in the board validation build. Nothing is sent,
+    so nothing waits for room and no upload stalls."""
+
+    def __init__(self, size, pattern, seed):
+        self.size = size
+        self.pattern = pattern
+        self.seed = seed
+        self.got = 0
+
+    def fill(self, n, aborted, over):
+        if over():
+            return None, "reset"
+        if aborted():
+            return None, "aborted"
+        data = KIT.test_data(self.pattern, self.size, self.seed, self.got, n)
+        self.got += n
+        return data, None
+
+    def push(self, data):
+        return "EPIPE"      # the pipe stays closed: no upload joins the job
+
+    def stop(self):
+        pass
+
+    def begin(self, size, offset):
+        return False
+
+    def close(self, reset=False):
+        pass
+
+
 class Stale(Exception):
     """A job's thread finds that the BMC has reset since: the board is no
     longer that job's, and the thread ends"""
@@ -381,8 +422,9 @@ class Board:
                 "crc32": "%08x" % self.crc, "card_detect": self.card_detect,
                 "boot_signature": self.boot_sig}
 
-    def start(self, size, probe, hold=0):
-        """sd_start(): None, or the errno of a job that is not taken"""
+    def start(self, size, probe, hold=0, fill=None):
+        """sd_start(): None, or the errno of a job that is not taken. fill:
+        sd fill's (pattern, seed), whose job makes its own image"""
         with self.lock:
             if self.state != "idle":
                 return "EALREADY"
@@ -403,7 +445,7 @@ class Board:
             self.alive = time.monotonic()
             self.stuck = False
             self.jobs += 1
-            self.feed = Feed(size)
+            self.feed = Made(size, *fill) if fill else Feed(size)
             self.thread(self.job, size, probe, hold, self.gen, self.feed)
         return None
 
@@ -590,7 +632,7 @@ class Board:
                 return self.end(gen, "write failed")
             if rate:
                 self.wait(gen, len(buf) / rate)
-            if "rxerr" in self.f and size >= MIB and got % MIB < CHUNK:
+            if "rxerr" in self.f and size >= MIB and got % MIB < CHUNK and isinstance(feed, Feed):
                 self.log("err", "eth_stm32_hal", "Failed to obtain RX buffer")
         # sd_verify(), the read-back that every write has. Sector 0 is
         # still zero on the card: the image's is summed in its place
@@ -981,7 +1023,7 @@ def shell(board, master):
                     board.out(f"last job: ok, {st['size']} bytes, crc32 {st['crc32']}")
                 else:
                     board.out(f"last job: running, {st['done']} of {st['size']} bytes")
-            elif words[:2] == ["sd", "hold"] and "production" in board.f:
+            elif words[:2] in (["sd", "hold"], ["sd", "fill"]) and "production" in board.f:
                 # Zephyr's shell, for a subcommand that sd does not have
                 board.out("sd - SD card commands")
                 board.out("Subcommands:")
@@ -1020,6 +1062,38 @@ def shell(board, master):
                               f"({board.card_size // MIB} MiB)")
                 else:
                     board.out(f"{st['slot']}: held for {seconds} s, sd abort ends it")
+            elif words[:2] == ["sd", "fill"]:
+                # cmd_sd_fill(): Zephyr's shell takes 2 or 3 arguments
+                if not 4 <= len(words) <= 5:
+                    board.out("fill: wrong parameter count")
+                    continue
+                size = int(words[2]) if words[2].isdigit() else 0
+                if not size:
+                    board.out("sd fill failed: the size is a number of bytes above 0 (err=-22)")
+                    continue
+                seed = words[4] if len(words) > 4 else None
+                bad = KIT.test_data_parse(size, words[3], seed)
+                if bad:
+                    board.out(f"sd fill failed: {bad} (err=-22)")
+                    continue
+                why = board.start(size, False, fill=(words[3], int(seed or 0)))
+                if why:
+                    board.out("sd fill failed: " + {
+                        "EALREADY": "a job is already running (err=-120)",
+                        "EPERM": "host is not off (err=-1)",
+                        "EBUSY": "host power operation in progress (err=-16)"}[why])
+                    continue
+                # 30 s for the job to write, or to end
+                until = time.monotonic() + 30
+                while board.state == "starting" and time.monotonic() < until:
+                    time.sleep(0.01)
+                if board.result == "failed":
+                    board.out(f"sd fill failed: {board.error} (err=-5)")
+                elif board.state == "starting":
+                    board.out("sd fill still starting, see sd status")
+                else:
+                    board.out(f"{st['slot']}: writing {size} bytes of test data, sd status follows it, "
+                              "sd abort ends it")
             elif cmd == "sd abort":
                 board.abort = True
             elif cmd == "bmc reboot":

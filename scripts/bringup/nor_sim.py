@@ -11,8 +11,10 @@ keeps in RAM or in a file, and the nor commands of the BMC's shell on a
 pseudo-terminal that is its console. scripts/bringup/run_nor_selftest.py
 runs the test against it. docs/nor-slt.md, "Try it without a board", says
 more. It also answers what scripts/bringup/board-test.py asks a board
-first, vpd show and gpio devices: scripts/bringup/run_board_selftest.py
-runs that script's nor group against it.
+first, vpd show and gpio devices, and the board validation build's nor
+fill, whose data test_data() of test-sd.py makes:
+scripts/bringup/run_board_selftest.py runs that script's nor group
+against it.
 
 It does not run the firmware, which is tested on QEMU by
 scripts/run_qemu_ci.py and scripts/run_qemu_nor.py. src/nor.c is the
@@ -36,8 +38,9 @@ A FAULT is a name, some with =VALUE:
     power-busy     a host power operation is in progress, whenever asked
     busy           another client holds the flash, for a measurement
     no-service     this firmware has no boot flash writer: no /nor
-    production     the production image: no nor hold, which is the test
-                   build's, and the shell prints the help of nor for it
+    production     the production image: no nor hold and no nor fill,
+                   which are the test build's, and the shell prints the
+                   help of nor for them
     https-only     this firmware serves HTTPS, and answers here only with
                    a redirect to it
     auto-on        auto power-on is enabled: the host is on after a reset
@@ -93,6 +96,7 @@ import argparse
 import base64
 import contextlib
 import http.server
+import importlib.util
 import json
 import mmap
 import os
@@ -111,6 +115,11 @@ PAGE = 256              # NOR_PAGE: what the flash programs at a time
 UPLOAD_S = 60           # NOR_UPLOAD_S
 ROOM_S = 5              # NOR_ROOM_MS
 PROMPT = "uart:~$ "     # of the BMC's shell
+# test-sd.py beside this, for the data of nor fill
+_spec = importlib.util.spec_from_file_location(
+    "test_sd", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-sd.py"))
+KIT = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(KIT)
 # The errors a job of this board can end in, as src/nor.c spells them
 ERRORS = ("flash mux held", "flash mux not routed", "no flash", "unsupported flash",
           "read failed", "erase failed", "write failed", "unstable read", "verify mismatch",
@@ -300,6 +309,39 @@ class Feed:
             self.cond.notify_all()
 
 
+class Made:
+    """The image of nor fill, which the job makes itself where Feed would
+    bring it: nor_fill() in the board validation build. Nothing is sent,
+    so nothing waits for room and no upload stalls."""
+
+    def __init__(self, size, pattern, seed):
+        self.size = size
+        self.pattern = pattern
+        self.seed = seed
+        self.got = 0
+
+    def fill(self, n, aborted, over):
+        if over():
+            return None, "reset"
+        if aborted():
+            return None, "aborted"
+        data = KIT.test_data(self.pattern, self.size, self.seed, self.got, n)
+        self.got += n
+        return data, None
+
+    def push(self, data):
+        return "EIO"        # the pipe stays closed: no upload joins the job
+
+    def stop(self):
+        pass
+
+    def begin(self, size, first, offset):
+        return False
+
+    def close(self, reset=False):
+        pass
+
+
 class Board:
     def __init__(self, a, faults):
         self.a = a
@@ -439,8 +481,9 @@ class Board:
                 "crc32": "%08x" % self.crc, "flash_id": self.flash_id,
                 "sectors_written": self.written, "sectors_unchanged": self.unchanged}
 
-    def start(self, size, offset, probe, hold=0):
-        """nor_start(): None, or the errno of a job that is not taken"""
+    def start(self, size, offset, probe, hold=0, fill=None):
+        """nor_start(): None, or the errno of a job that is not taken. fill:
+        nor fill's (pattern, seed), whose job makes its own image"""
         with self.lock:
             if self.state != "idle":
                 return "EALREADY"
@@ -464,7 +507,7 @@ class Board:
             self.alive = time.monotonic()
             self.stuck = False
             self.jobs += 1
-            self.feed = Feed(size, offset)
+            self.feed = Made(size, *fill) if fill else Feed(size, offset)
             self.thread(self.job, size, offset, probe, hold, self.gen, self.feed)
         return None
 
@@ -689,7 +732,7 @@ class Board:
                 if owed >= 0.01:
                     self.wait(gen, owed)
                     owed = 0.0
-            if "rxerr" in self.f and size >= MIB and got % MIB < n:
+            if "rxerr" in self.f and size >= MIB and got % MIB < n and isinstance(feed, Feed):
                 self.log("err", "eth_stm32_hal", "Failed to obtain RX buffer")
             off += self.flash.sector
             skip = 0
@@ -1066,17 +1109,43 @@ def command(board, words):
     if cmd == "gpio devices":
         return ["Device           Other names", "gpio@40020000    gpioa"]
     sub = words[1] if len(words) > 1 else ""
-    if words[:2] == ["nor", "hold"] and "production" in board.f and "no-service" not in board.f:
+    if words[:2] in (["nor", "hold"], ["nor", "fill"]) and "production" in board.f and "no-service" not in board.f:
         # Zephyr's shell, for a subcommand that nor does not have
         return ["nor - Boot flash commands", "Subcommands:",
                 "  status  : Show the flash and the last job.",
                 "  probe   : Take the flash and read its ID.",
                 "  abort   : Stop the running job."]
     if words[:1] != ["nor"] or "no-service" in board.f or \
-            sub not in ("status", "probe", "hold", "abort") or \
-            len(words) > (3 if sub == "hold" else 2):
+            sub not in ("status", "probe", "hold", "fill", "abort") or \
+            len(words) > {"hold": 3, "fill": 99}.get(sub, 2):
         return [words[0] + ": command not found"] if words else []
     st = board.status()
+    if sub == "fill":
+        # cmd_nor_fill(): Zephyr's shell takes 2 or 3 arguments
+        if not 4 <= len(words) <= 5:
+            return ["fill: wrong parameter count"]
+        size = int(words[2]) if words[2].isdigit() else 0
+        if not size:
+            return ["nor fill failed: the size is a number of bytes above 0 (err=-22)"]
+        seed = words[4] if len(words) > 4 else None
+        bad = KIT.test_data_parse(size, words[3], seed)
+        if bad:
+            return [f"nor fill failed: {bad} (err=-22)"]
+        why = board.start(size, 0, False, fill=(words[3], int(seed or 0)))
+        if why:
+            return [f"nor fill failed: {NOT_TAKEN[why]} (err=-{ERRNO[why]})"]
+        # 30 s for the job to write, or to end
+        until = time.monotonic() + 30
+        while board.state == "starting" and board.gen == gen and time.monotonic() < until:
+            time.sleep(0.01)
+        if board.gen != gen:
+            return None
+        st = board.status()
+        if st["result"] == "failed":
+            return [f"nor fill {failed(st)}, after {st['done']} of {st['size']} bytes"]
+        if st["state"] == "starting":
+            return ["nor fill still starting, see nor status"]
+        return [f"{st['flash']}: writing {size} bytes of test data, nor status follows it, nor abort ends it"]
     if sub == "status":
         out = [f"{st['flash']}: {st['state']}{' (stalled)' if st['stalled'] else ''}, host "
                f"{'off' if st['host_off'] else 'on'}"]
