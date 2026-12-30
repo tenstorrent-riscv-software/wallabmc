@@ -351,6 +351,31 @@ class I2cLoop:
 
 
 @dataclass
+class I2cLoopTarget:
+    """An I2C bus of the MCU joined at its far end to another of its buses, on which the BMC
+    answers as the test build's EEPROM target, so that the BMC is both the master and the target
+    of the link with nothing off the board. The operator makes the connection, the target is
+    registered, and the master's bus is scanned, which must find the target and nothing else; 16
+    bytes are written to it, in two writes of 8, within the 15 the i2c shell takes in one, and read
+    back, twice over with different bytes so that a stale answer shows, and the last 8 from their
+    offset; at the devicetree's speed alone. Then the target is unregistered and the operator
+    puts the board back. On the SLT the MCU's I2C5, i2c4, reaches U67's I2C4 channels with J67
+    and J68 each wired pin 1 to pin 3, the jumper off and the PMIC bus left out, and the wires
+    of I2cLoop join those to I2C2, the SoC link, where the BMC answers on i2c1: the link in the
+    direction the host-control protocol uses, the BMC the target, through both of the SoC's I2C
+    paths."""
+
+    bus: str  # the master's bus, devicetree node label
+    name: str
+    target_bus: str  # the target's
+    target: str  # the EEPROM target's node label, as i2c target register takes it
+    addr: int  # its address
+    setup: str  # the connection, said as a step
+    restore: str  # what puts the board back, said as a step
+    rails: str = ""
+
+
+@dataclass
 class I2cAlert:
     """A device's alert line, made to assert: a limit written over the bus so that the device must
     alert, the MCU's input read, then the limit put back and the alert cleared, and the input read
@@ -1913,6 +1938,54 @@ class Tester:
             await self.i2c(c.scan)
         finally:
             await self.put_back("i2c", bus, c.restore)
+
+    async def i2c_loop_target(self, c):
+        """The connection made and the target registered, the target scanned for, written and
+        read from the master's bus, then the target unregistered and the board put back."""
+        if not await self.hands("i2c", c.bus, f"{c.setup}, then press Enter"):
+            return
+        try:
+            if not await self.target_register(c.bus, c.target):
+                return
+            try:
+                await self.i2c_into_target(c)
+            finally:
+                await self.target_unregister(c.bus, c.target, c.addr, c.target_bus)
+        finally:
+            await self.put_back("i2c", c.bus, c.restore)
+
+    async def i2c_into_target(self, c):
+        """The scan for the target, and the writes to it and reads from it, from the master's bus."""
+        found = await self.i2c_scan(c.bus)
+        if found is None:
+            return
+        target = f"0x{c.addr:02x}, the BMC's target on {c.target_bus},"
+        names = ", ".join(f"0x{a:02x}" for a in sorted(found - {c.addr}))
+        if found == {c.addr}:
+            self.report("PASS", "i2c", c.bus, f"finds {target} and nothing else")
+        elif c.addr in found:
+            self.report("FAIL", "i2c", c.bus, f"finds {target} and {names} too")
+        else:
+            self.report("FAIL", "i2c", c.bus, f"does not find {target[:-1]}: "
+                        f"{names + ' answer' if names else 'nothing answers'}")
+            return
+        for seed in (0x5A, 0xA5):
+            data = bytes((seed ^ (i * 29)) & 0xFF for i in range(16))
+            try:
+                for offset in (0, 8):
+                    await self.sh.ok(f"i2c write {c.bus} {c.addr:02x} {offset:02x} "
+                                     + " ".join(f"{byte:02x}" for byte in data[offset:offset + 8]))
+                back = await self.sh.hexdump(f"i2c read {c.bus} {c.addr:02x} 00 {len(data):x}")
+                part = await self.sh.hexdump(f"i2c read {c.bus} {c.addr:02x} 08 {len(data) - 8:x}")
+            except CheckError as e:
+                self.report("FAIL", "i2c", c.bus, f"the BMC's target stops answering: {e}")
+                return
+            if back != data or part != data[8:]:
+                self.report("FAIL", "i2c", c.bus, f"wrote {readable(data)} at 0 to the BMC's target, read back "
+                            f"{readable(back)}, and {readable(part)} from 8")
+                return
+        self.report("PASS", "i2c", c.bus, f"16 bytes written to the BMC's target on {c.target_bus} and read back, "
+                    "twice over, and the last 8 from offset 8")
 
     async def i2c_far(self, c):
         """The BMC a target on the bus while a master at the far end scans it and writes and
@@ -3531,19 +3604,21 @@ class Tester:
 # The checks that are all the operator's doing: with no operator, --batch, they ask for nothing
 # One whose far end is a device named on the command line runs without them: Tester.unattended()
 HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, EepromWrite, JtagLoop, UartLoop, UartCross, Scope, Reset,
-              CardDetect, I2cLoop)
+              CardDetect, I2cLoop, I2cLoopTarget)
 
 KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
            I2cBus: "i2c", I2cAlert: "i2c", I2cFar: "i2c", Eeprom: "eeprom", EepromWrite: "eeprom", JtagLoop: "jtag",
            UartLoop: "uart",
            UartCross: "uart", UartPath: "uart", UartFar: "uart", Power: "power", Scope: "power", Reset: "reset",
-           CardProbe: "sd", CardDetect: "sd", CardWrite: "sd", FlashProbe: "nor", FlashWrite: "nor", I2cLoop: "i2c"}
+           CardProbe: "sd", CardDetect: "sd", CardWrite: "sd", FlashProbe: "nor", FlashWrite: "nor", I2cLoop: "i2c",
+           I2cLoopTarget: "i2c"}
 # The Tester method that runs a check, where it is not the group's name
 METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
           EepromWrite: "eeprom_write", Scope: "scope", UartCross: "uart_cross", UartPath: "uart_path",
           UartFar: "uart_far", CardProbe: "card_probe", CardDetect: "card_detect", CardWrite: "card_write",
-          FlashProbe: "flash_probe", FlashWrite: "flash_write", I2cLoop: "i2c_loop"}
+          FlashProbe: "flash_probe", FlashWrite: "flash_write", I2cLoop: "i2c_loop",
+          I2cLoopTarget: "i2c_loop_target"}
 
 
 def connect(link):
@@ -3586,6 +3661,8 @@ def title(check):
         return f"I2C bus {check.bus} ({check.name}) from its far end"
     if isinstance(check, I2cLoop):
         return f"I2C bus {check.scan.bus} ({check.scan.name}) looped"
+    if isinstance(check, I2cLoopTarget):
+        return f"I2C bus {check.bus} ({check.name}) looped to the BMC's target on {check.target_bus}"
     if isinstance(check, Eeprom):
         return f"EEPROM {check.dev} ({check.name}) read at both ends"
     if isinstance(check, EepromWrite):
@@ -3656,7 +3733,7 @@ def steps(check):
     elif isinstance(check, I2cBus):
         if check.need:
             out.append(f"Answer whether {check.need}")
-    elif isinstance(check, I2cLoop):
+    elif isinstance(check, (I2cLoop, I2cLoopTarget)):
         out.append(f"{check.setup} when asked")
         out.append(f"{check.restore} when asked")
     elif isinstance(check, I2cFar):
@@ -3774,6 +3851,8 @@ def describe(check):
         return f"{check.button} ({check.signal})"
     if isinstance(check, I2cLoop):
         return check.scan.bus
+    if isinstance(check, I2cLoopTarget):
+        return check.bus
     if hasattr(check, "pin"):
         return check.pin.name
     for attr in ("name", "mux", "bus", "chain", "console"):
@@ -3942,6 +4021,16 @@ ATLANTIS_SLT = [
             "Move J67 and J68 to 2-3, the SoC's I2C4 on the PMIC bus, and wire U67 pin 1 (I2C2_SCL_1V8) to U67 pin 4 "
             "(I2C4_SCL_1V8) and U67 pin 3 (I2C2_SDA_1V8) to U67 pin 5 (I2C4_SDA_1V8)",
             "Take the wires off U67 and put J67 and J68 back to 1-2, the MCU on the PMIC bus", rails=HOLD3),
+    # The same link the other way, the BMC its target, as the host-control protocol has it: the MCU's
+    # I2C5 reaches U67's I2C4 channels with J67 and J68 wired pin 1 to pin 3, the PMIC bus on pin 2
+    # left out, and the same two wires take it to I2C2 and back to the MCU's I2C1, where the BMC
+    # answers as the test build's EEPROM. Two TXS0108E channels in series on each line; at 100 kHz
+    I2cLoopTarget("i2c4", "I2C5, through U67 to I2C2 and the SoC link", "i2c1", "i2c1_target", 0x50,
+                  "Take the jumpers off J67 and J68 and wire pin 1 to pin 3 on each, the MCU's I2C5 to the SoC's "
+                  "I2C4, and wire U67 pin 1 (I2C2_SCL_1V8) to U67 pin 4 (I2C4_SCL_1V8) and U67 pin 3 (I2C2_SDA_1V8) "
+                  "to U67 pin 5 (I2C4_SDA_1V8)",
+                  "Take the wires off U67 and off J67 and J68, and put J67 and J68's jumpers back at 1-2, the MCU on "
+                  "the PMIC bus", rails=HOLD3),
     # U20 on SD slot S2, wired like the boot flash's, runs on DVDD_3V3: its select pins are not driven
     # high into it unpowered
     MuxLines("SD", [Pin("PG3", "SDIO_MUX_IN1"), Pin("PG4", "SDIO_MUX_IN2"), Pin("PE8", "SDIO_MUX_EN", low=True)],
