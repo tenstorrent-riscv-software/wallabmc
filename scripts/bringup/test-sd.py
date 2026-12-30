@@ -119,7 +119,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The probe for an address alone is bmc_upload's, in scripts/
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(HERE))
-from bmc_upload import probe_scheme  # noqa: E402
+try:
+    from bmc_upload import probe_scheme  # noqa: E402
+except ImportError:
+    # A copy of this script by itself: the address needs its scheme
+    def probe_scheme(host, insecure):
+        raise ValueError(f"{host}: scripts/bmc_upload.py is not beside this script to find "
+                         "the scheme, so give http:// or https:// in front of the address")
 SD_WRITE = os.path.join(os.path.dirname(HERE), "sd-write.py")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # On the console: the STM32 Ethernet driver out of receive buffers, and a
