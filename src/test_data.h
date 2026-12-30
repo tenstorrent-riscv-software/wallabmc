@@ -6,7 +6,8 @@
  * jobs of the board validation build: the same bytes for the same
  * pattern, seed and offset every time, so that a script can know what a
  * card or a flash holds without sending it. test_data() in
- * scripts/bringup/test-sd.py makes the same bytes.
+ * scripts/bringup/test-sd.py makes the same bytes, which
+ * scripts/bringup/run_test_data_selftest.py checks.
  */
 #ifndef __TEST_DATA_H__
 #define __TEST_DATA_H__
