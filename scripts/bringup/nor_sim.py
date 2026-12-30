@@ -99,6 +99,7 @@ import sys
 import threading
 import time
 import tty
+import uuid
 import zlib
 
 MIB = 1024 * 1024
@@ -303,6 +304,8 @@ class Board:
         self.lock = threading.Lock()
         self.console = None     # the pty's master end
         self.typing = threading.Lock()  # one writer to it at a time
+        self.busy = False       # the shell is running a command
+        self.uuid = str(uuid.uuid4())   # of this BMC: vpd show and Redfish give it
         self.t0 = time.monotonic()
         self.down = 0.0         # no HTTP answer until then: a BMC that resets
         # Uploads whose connection has closed and whose resource the web
@@ -394,20 +397,26 @@ class Board:
 
     # ---------------------------------------------------------- the console
 
-    def put(self, data):
+    def put(self, data, busy=None, prompt=False):
         """Bytes for the console, if there is one. What nobody reads is
-        dropped, as a serial port drops it."""
+        dropped, as a serial port drops it. busy says whether the shell
+        runs a command from this write on; prompt asks for the shell's
+        prompt behind the bytes unless it does."""
         if self.console is None:
             return
         with self.typing, contextlib.suppress(BlockingIOError):
-            os.write(self.console, data)
+            if busy is not None:
+                self.busy = busy
+            os.write(self.console, data + (PROMPT.encode() if prompt and not self.busy else b""))
 
     def log(self, level, module, text):
         """A line of the BMC's log, on the console: Zephyr prints one in
-        place of the shell's prompt, and the prompt again behind it"""
+        place of the shell's prompt, and the prompt again behind it. One
+        that comes while a command runs has no prompt behind it: that
+        follows what the command prints."""
         t = time.monotonic() - self.t0
         stamp = "[%02d:%02d:%02d.%03d,000]" % (t // 3600, t // 60 % 60, t % 60, t * 1000 % 1000)
-        self.put(f"{stamp} <{level}> {module}: {text}\r\n{PROMPT}".encode())
+        self.put(f"{stamp} <{level}> {module}: {text}\r\n".encode(), prompt=True)
 
     def out(self, text):
         self.put((text + "\r\n").encode())
@@ -849,7 +858,7 @@ def handler_for(board, auth):
                     "PowerRestorePolicy": "AlwaysOn" if "auto-on" in board.f
                     else "AlwaysOff",
                     "PowerState": "On" if board.host_on else "Off"})
-            return self.answer(200, {"FirmwareVersion": "sim"})
+            return self.answer(200, {"FirmwareVersion": "sim", "UUID": board.uuid})
 
         def begin(self, size):
             """nor_request_begin() in src/nor_http.c, for the first call of
@@ -1047,6 +1056,11 @@ def command(board, words):
                     ("nor", 2048, 832), ("http_server", 4096, 2760),
                     ("shell_uart", 3072, 1128), ("sysworkq", 2048, 408),
                     ("logging", 1024, 296), ("main", 3072, 1704)))]
+    if cmd == "vpd show":       # what scripts/bringup/board-test.py asks first
+        return [f"BMC UUID: {board.uuid}", "BMC version: sim", "BMC Zephyr version: sim",
+                "BMC board target: atlantis_slt_mcu/stm32f746xx/test"]
+    if cmd == "gpio devices":
+        return ["Device           Other names", "gpio@40020000    gpioa"]
     sub = words[1] if len(words) > 1 else ""
     if words[:1] != ["nor"] or "no-service" in board.f or \
             sub not in ("status", "probe", "hold", "abort") or \
@@ -1109,9 +1123,9 @@ def command(board, words):
 
 def shell(board, master):
     """The BMC's shell on its console, as Zephyr's on a serial port: what
-    is typed is echoed, Enter runs the line, and the prompt follows what
-    the command prints. They are the commands that
-    scripts/bringup/test-nor.py types."""
+    is typed is echoed, Enter runs the line, Ctrl-C drops it, and the
+    prompt follows what the command prints. They are the commands that
+    scripts/bringup/test-nor.py and board-test.py type."""
     line = b""
     while True:
         select.select([master], [], [])
@@ -1119,16 +1133,18 @@ def shell(board, master):
             keys = os.read(master, 1024)
         except BlockingIOError:
             continue
+        echo = b""      # a line that comes in one read is echoed in one step with its end
         for key in keys:
-            if key not in b"\r\n":
+            if key not in b"\r\n\x03":
                 line += bytes([key])
-                board.put(bytes([key]))
+                echo += bytes([key])
                 continue
-            board.put(b"\r\n")
-            said = command(board, line.decode(errors="replace").split())
-            line = b""
-            if said is not None:
-                board.put(("".join(text + "\r\n" for text in said) + PROMPT).encode())
+            board.put(echo + b"\r\n", busy=True)
+            said = command(board, line.decode(errors="replace").split()) if key != 3 else []
+            line = echo = b""
+            # After a reset inside the command, the new shell's prompt alone
+            board.put(("".join(text + "\r\n" for text in said or ()) + PROMPT).encode(), busy=False)
+        board.put(echo)
 
 
 def main():
