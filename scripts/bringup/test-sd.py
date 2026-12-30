@@ -2473,7 +2473,8 @@ ADVICE = {
         see="docs/board-test.md, The test build"),
     "no-image": dict(
         means="The card does not start with the header of an image that names itself, which "
-              "the tests `client` and `big` write, however the data lines are swapped. Another "
+              "the tests `client` and `big` write, and the write check of board-test.py, "
+              "however the data lines are swapped. Another "
               "test wrote the card last, the write did not end well (the card then has zeros "
               "in sector 0, or is as it was if the BMC had written nothing), something else "
               "has written the card since, or its first sector does not read as it was "
@@ -2487,7 +2488,7 @@ ADVICE = {
               "data lines are swapped between the BMC and the slot. A byte crosses the "
               "four data lines as two groups of four bits, bit 3 of a group on D3 and bit 0 "
               "on D0. The BMC reads back through the same swapped lines, so its own check "
-              "passes, and any other reader sees other data than the BMC was sent. The SoC "
+              "passes, and any other reader sees other data than the BMC wrote. The SoC "
               "does too where the lines are swapped between the MCU and U20; where it is between "
               "U20 and the slot, the SoC reads what the BMC wrote and misreads a card "
               "written anywhere else.",
@@ -2498,7 +2499,7 @@ ADVICE = {
         see="docs/sd-slt.md, Step 4: read the card in another reader"),
     "card-differs": dict(
         means="The card starts with the header of the test's image and does not hold all of "
-              "the image: bytes differ from what the BMC was sent, although the BMC's own "
+              "the image: bytes differ from what the BMC wrote, although the BMC's own "
               "read-back matched, block by block and line by line. So the difference is "
               "not the board's: this reader returns other bytes than the card holds, or the "
               "card has changed since, by itself or because something wrote to it.",
@@ -2563,7 +2564,8 @@ def table_for(perm):
 
 def check_card(path):
     """--check-card: compare a card, or a copy of one, with the image that
-    names itself in its first sector. Returns the exit status."""
+    names itself in its first sector: one that signed() made, or one that
+    the BMC's sd fill made as named. Returns the exit status."""
     X.name = X.host = X.target = "BMC"
     X.url, X.port = "https://BMC", 443
     X.status = Status()
@@ -2584,9 +2586,10 @@ def check_card(path):
         return 2
     with f:
         first = f.read(SECTOR)
-        back = None
+        back = magic = None
         for perm in itertools.permutations(range(4)):
-            if first.translate(table_for(perm)).startswith(MAGIC):
+            magic = next((m for m in (MAGIC, FILL_MAGIC) if first.translate(table_for(perm)).startswith(m)), None)
+            if magic:
                 back = perm
                 break
         if back is None:
@@ -2594,12 +2597,13 @@ def check_card(path):
                         f"16 bytes are {first[:16].hex(' ')}", "no-image")
         undo = table_for(back)
         head = first.translate(undo)
-        m = re.match(rb"size=(\d+) seed=(\d+)\n", head[len(MAGIC):])
-        if not m or head[len(MAGIC) + m.end():].strip(b"\0"):
+        m = re.match(rb"size=(\d+) seed=(\d+)\n", head[len(magic):])
+        if not m or head[len(magic) + m.end():].strip(b"\0"):
             return fail(f"{path} starts with the header of a test image and the rest of its "
                         "first sector is not as the test writes it", "card-differs")
         size, seed = int(m.group(1)), int(m.group(2))
-        want = header(size, seed)
+        filled = magic == FILL_MAGIC
+        want = fill_header(size, seed) if filled else header(size, seed)
         bad = 0             # bytes that differ
         where = None        # the offset of the first
         lines = [0] * 4     # bits that differ, by data line
@@ -2611,7 +2615,7 @@ def check_card(path):
             if len(got) < n:
                 short = True
                 break
-            exp = body(seed, off, n)
+            exp = test_data("random", size, seed, off, n) if filled else body(seed, off, n)
             if off == 0:
                 exp = want + exp[SECTOR:]
             if got != exp:
@@ -2641,8 +2645,8 @@ def check_card(path):
         moved = ", ".join(f"the BMC's D{i} reaches the card's D{back[i]}"
                           for i in range(4) if back[i] != i)
         return fail(f"{path} holds {what}, with data lines swapped: {moved}", "swapped")
-    tell("PASS card  ", f"{path} holds {what}, as the BMC was sent it: what the BMC wrote "
-         "reads the same in this reader", 11)
+    tell("PASS card  ", f"{path} holds {what}, as the BMC {'made' if filled else 'was sent'} it: what the "
+         "BMC wrote reads the same in this reader", 11)
     return 0
 
 
