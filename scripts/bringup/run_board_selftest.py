@@ -8,8 +8,7 @@ the script itself, without a board. It does not test the firmware:
 docs/sd-card.md, "Testing the card writer", and docs/nor.md, "Testing the
 flash writer", list what does. Each case starts a simulated board
 (scripts/bringup/sd_sim.py or nor_sim.py), healthy or with a fault, runs
-board-test.py against it, its console as --tty and its address beside it,
-and checks what the script did: its exit status, its result lines, what
+board-test.py against it, its console as --tty, and checks what the script did: its exit status, its result lines, what
 the status file keeps, and what the simulated board did and holds
 afterwards. Some cases have an operator at a terminal, who answers the
 script's questions and takes the card out and puts it back; in the others
@@ -144,10 +143,8 @@ class Result:
         return self
 
 
-def run(sim, *args, address=True, password="sim", answers=None, feed=None, interrupt=None, timeout=180):
-    """Run board-test.py on the simulated board's console, with the board's
-    address beside it unless address is False, or another board's where it
-    is one. answers: somebody at a terminal, as (words of a prompt, what is
+def run(sim, *args, answers=None, feed=None, interrupt=None, timeout=180):
+    """Run board-test.py on the simulated board's console. answers: somebody at a terminal, as (words of a prompt, what is
     typed at it), what is typed being a key, a word, a tuple of keys
     pressed one after the other with the answer last, or a function that
     acts on the board and returns one; a prompt that none fits is skipped.
@@ -159,18 +156,15 @@ def run(sim, *args, address=True, password="sim", answers=None, feed=None, inter
     Ctrl-C."""
     status = os.path.join(sim.dir, "status.json")
     argv = [sys.executable, "-B", TEST, "--tty", sim.tty, "--status", status]
-    if address:
-        argv += ["--insecure", "-p", password, sim.url if address is True else address.url]
     master = None
-    env = dict(os.environ, TMPDIR=sim.dir)  # an image file that a killed run leaves goes with the board's directory
     if answers is not None:
         master, slave = pty.openpty()
         p = subprocess.Popen(argv + list(args), stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             start_new_session=True, env=env)
+                             start_new_session=True)
         os.close(slave)
     else:
         p = subprocess.Popen(argv + list(args), stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         if feed:
             p.stdin.write(feed.encode())
             p.stdin.close()
@@ -249,13 +243,13 @@ def c_list():
 
 def c_tables():
     """what the script names and looks for is in the tree: the two tests'
-    explanations and data, the shell's lines of src/sd.c and src/nor.c,
-    the last lines of the two tools"""
+    explanations and test data, the shell's lines of src/sd.c and
+    src/nor.c"""
     bt = board_test()
     with open(TEST) as f:
         source = f.read()
-    for name, attrs in (("test-sd", "PATTERNS signed ERRORS TURNED_DOWN ADVICE"),
-                        ("test-nor", "unique ERRORS TURNED_DOWN REFUSALS ADVICE")):
+    for name, attrs in (("test-sd", "test_data ERRORS TURNED_DOWN ADVICE"),
+                        ("test-nor", "ERRORS TURNED_DOWN REFUSALS ADVICE")):
         kit = bt.kit(name)
         for attr in attrs.split():
             if not hasattr(kit, attr):
@@ -292,18 +286,26 @@ def c_tables():
             ("src/nor.c", "last job: none", re.compile("^last job: none$")),
             ("src/sd.c", "sd probe still running, see sd status", re.compile("still running")),
             ("src/nor.c", "nor probe still running, see nor status", re.compile("still running")),
-            ("scripts/sd-write.py", "ok, crc32 {crc:08x}", re.compile("^ok, crc32 ")),
-            ("scripts/nor-write.py", "ok, crc32 {crc:08x} ({st['sectors_written']} sectors written, ",
-             re.compile("^ok, crc32 .* sectors written, $")),
-            ("scripts/nor-write.py", "{st['sectors_unchanged']} unchanged)", re.compile("unchanged\\)$"))):
+            ("src/sd.c", "last job: ok, %llu bytes, crc32 %08x", re.compile("^last job: ok, .*crc32 1$")),
+            ("src/nor.c", "last job: ok, %llu bytes, crc32 %08x, at 0x%llx, ", re.compile("^last job: ok, .*crc32 1,")),
+            ("src/nor.c", "%u sectors written, %u unchanged", bt.SECTORS),
+            ("src/sd.c", "sd fill failed: %s (err=%d)", bt.FILL_FAILED),
+            ("src/nor.c", "nor fill failed: %s (err=%d)", bt.FILL_FAILED),
+            ("src/nor.c", "last job: failed: %s (err=%d), after %llu of %llu ", bt.FILL_FAILED),
+            ("src/sd.c", "%s: writing %llu bytes of test data", re.compile("bytes of test data")),
+            ("src/sd.c", "sd fill still starting, see sd status", re.compile("still starting")),
+            ("src/nor.c", "nor fill still starting, see nor status", re.compile("still starting"))):
         with open(os.path.join(ROOT, path)) as f:
             if form not in f.read():
                 raise Bad(f"{path} no longer has {form!r}, which board-test.py reads")
-        sample = re.sub(r"%(llu|u|d)", "1", form).replace("%s", "word")
+        sample = re.sub(r"%(llu|llx|08x|u|d)", "1", form).replace("%s", "word")
         if not regex.search(sample):
             raise Bad(f"board-test.py does not read {sample!r}, as {path} prints it")
-    if not bt.STATUS.match("S2: writing (stalled), host off") or not bt.SECTORS.search("ok, crc32 0 (1 sectors written, 2 unchanged)"):
-        raise Bad("board-test.py does not read a stalled job, or nor-write.py's counts")
+    if not bt.STATUS.match("S2: writing (stalled), host off") or not bt.SECTORS.search("ok, 1 bytes, crc32 0, at 0x0, 1 sectors written, 2 unchanged"):
+        raise Bad("board-test.py does not read a stalled job, or nor status's counts")
+    m = bt.FILL_FAILED.match("failed: write failed (err=-5), after 4096 of 8192 bytes")
+    if not m or m.groups() != ("write failed", "after 4096 of 8192 bytes"):
+        raise Bad("board-test.py does not read a failed job's words and how far it got")
 
 
 def c_power_steps():
@@ -531,15 +533,6 @@ def c_sd_nobody():
             raise Bad("a job ran with nobody having said that it may", r.out)
 
 
-def c_sd_tty_alone():
-    """the console with no address beside it: the probe runs, and the
-    write says what it needs"""
-    with Sim("sd") as sim:
-        r = run(sim, "--batch", "--all", "--only", "sd", "--overwrite", "sd", address=False)
-        r.want(0, "PASS: SD slot S2 answers 3 probes", "needs the BMC's address beside --tty", PASS=1, FAIL=0, SKIP=2)
-        if sim.state()["written"]:
-            raise Bad("the card was written", r.out)
-
 
 def c_sd_declined():
     """n at the question: that check and the rest of the group are skipped,
@@ -586,8 +579,8 @@ def c_sd_no_card():
                         "SKIP: SD slot S2 not run: this run's probe of the card failed: no card", FAIL=1, PASS=0)
     if state["written"]:
         raise Bad("the card was written", r.out)
-    sd_fault("no-card", "pattern zeros, 1 MiB: sd-write.py says: no card (scripts/bringup/test-sd.py --explain no-card)",
-             "INFO: SD slot S2 may hold part of an image", test="card written", FAIL=1, PASS=0)
+    sd_fault("no-card", "pattern zeros, 1 MiB: the BMC says: no card (scripts/bringup/test-sd.py --explain no-card)",
+             "INFO: SD slot S2 may hold part of the test data", test="card written", FAIL=1, PASS=0)
 
 
 def c_sd_rails():
@@ -604,13 +597,13 @@ def c_sd_rails():
 def c_sd_pattern():
     """a card that does not take one pattern: the others pass, a line
     names the explanation of data lines, and the image is not written"""
-    r, _ = sd_fault("pattern", "FAIL: SD slot S2 pattern 0f, 1 MiB: sd-write.py says: write failed "
+    r, _ = sd_fault("pattern", "FAIL: SD slot S2 pattern 0f, 1 MiB: the BMC says: write failed "
                     "(scripts/bringup/test-sd.py --explain write); the BMC logged: ",
                     "5 of 6 patterns were written and read back",
                     "(scripts/bringup/test-sd.py --explain pattern); the image is not written",
                     "INFO: SD slot S2 holds test data", test="card written", FAIL=1, PASS=5)
     if "image of 64 MiB" in "\n".join(r.lines):
-        raise Bad("the image was sent behind a pattern that failed", r.out)
+        raise Bad("the image was written behind a pattern that failed", r.out)
     # No pattern passes: nothing is said of single data lines
     sd_fault("write=5000", "INFO: SD slot S2 0 of 6 patterns were written and read back; the image is not written",
              test="card written", FAIL=6, PASS=0)
@@ -676,30 +669,6 @@ def c_sd_keys_ahead():
         raise Bad("the card was written on a word typed before it was asked for", r.out)
 
 
-def c_sd_two_boards():
-    """the console of one board and the address of another, of one that
-    does not say which it is, or of none: said before anything is sent,
-    and no card is written"""
-    with Sim("sd") as sim, Sim("sd") as other, Sim("sd", "https-only") as mute:
-        r = run(sim, "--batch", "--all", "--test", "card written", "--overwrite", "sd", address=other)
-        r.want(1, "are they one board's? Nothing was written", FAIL=1, PASS=0)
-        r = run(sim, "--batch", "--all", "--test", "card written", "--overwrite", "sd", address=mute)
-        r.want(1, "does not say which BMC it is (HTTP 308): nothing was written", FAIL=1, PASS=0)
-        if sim.state()["written"] or other.state()["written"]:
-            raise Bad("a card was written", r.out)
-        other.__exit__()
-        r = run(sim, "--batch", "--all", "--test", "card written", "--overwrite", "sd", address=other)
-        r.want(1, "does not answer: ", "nothing was written", FAIL=1, PASS=0)
-
-
-def c_sd_password():
-    """a password that the address does not take: said before the word is
-    asked for"""
-    with Sim("sd") as sim:
-        r = run(sim, "--all", "--test", "card written", password="wrong", answers=[(ANSWERS, "y")])
-        r.want(1, "refuses the password (HTTP 401): nothing was written", FAIL=1, PASS=0)
-        if "[type yes" in r.out:
-            raise Bad("the word was asked for before the address was tried", r.out)
 
 
 def c_sd_release():
@@ -849,14 +818,14 @@ def c_nor_part():
 def c_nor_verify():
     """a cell that does not program: the first pass fails there, the line
     sends the reader to test-nor.py's own pass, and no later pass runs"""
-    r, state = nor_fault("verify=0x184000", "FAIL: boot flash U19 00 in every sector: nor-write.py says: verify mismatch, "
+    r, state = nor_fault("verify=0x184000", "FAIL: boot flash U19 00 in every sector: the BMC says: verify mismatch, "
                          "after 1589248 of 16777216 bytes", "the test zero of scripts/bringup/test-nor.py goes on",
                          "the BMC logged: ", "INFO: boot flash U19 may hold test data, the passes behind this one "
                          "not run", test="U19 written", FAIL=1, PASS=0)
     if "verify mismatch at 0x184000" not in r.out:
         raise Bad("the BMC's log line with the address is not in the FAIL line", r.out)
     # Words that test-nor.py's tables do not know lead to the procedure's page
-    nor_fault("odd=100000", "00 in every sector: nor-write.py says: odd failure, after 98304 of 16777216 bytes",
+    nor_fault("odd=100000", "00 in every sector: the BMC says: odd failure, after 98304 of 16777216 bytes",
               "(docs/nor-slt.md, \"When a test fails\")", test="U19 written", FAIL=1, PASS=0)
 
 
@@ -873,7 +842,7 @@ def c_nor_stuck():
     group's other check"""
     with Sim("nor", "stall=2000000") as sim:
         r = run(sim, "--batch", "--all", "--only", "nor", "--overwrite", "nor")
-        r.want(1, "00 in every sector: nor-write.py says: the flash took no data for 5 s",
+        r.want(1, "00 in every sector: the BMC says: the job has not moved for 15 s: nor status says writing (stalled)",
                "FAIL: boot flash U19 its job not ended: a job is stuck in the BMC, writing (stalled): only a reset "
                "of the BMC ends it", FAIL=2, PASS=1)
         # The same board, the job still there: the first check finds it, and the group's other check is not run
@@ -936,11 +905,11 @@ CASES = [
     ("list", c_list), ("tables", c_tables), ("usage", c_usage), ("power-steps", c_power_steps),
     ("typed-log", c_typed_log), ("reopen", c_reopen),
     ("sd", c_sd), ("sd-operator", c_sd_operator), ("sd-nobody", c_sd_nobody),
-    ("sd-tty-alone", c_sd_tty_alone), ("sd-declined", c_sd_declined), ("sd-no-word", c_sd_no_word),
+    ("sd-declined", c_sd_declined), ("sd-no-word", c_sd_no_word),
     ("sd-no-card", c_sd_no_card), ("sd-rails", c_sd_rails), ("sd-pattern", c_sd_pattern),
     ("sd-detect", c_sd_detect), ("sd-hot-reset", c_sd_hot_reset), ("sd-stranger", c_sd_stranger),
-    ("sd-keys-ahead", c_sd_keys_ahead), ("sd-two-boards", c_sd_two_boards),
-    ("sd-password", c_sd_password), ("sd-release", c_sd_release), ("sd-left", c_sd_left),
+    ("sd-keys-ahead", c_sd_keys_ahead),
+    ("sd-release", c_sd_release), ("sd-left", c_sd_left),
     ("sd-no-data", c_sd_no_data), ("sd-interrupt", c_sd_interrupt), ("sd-probe-interrupt", c_sd_probe_interrupt),
     ("nor", c_nor), ("nor-operator", c_nor_operator), ("nor-probe", c_nor_probe), ("nor-part", c_nor_part),
     ("nor-verify", c_nor_verify), ("nor-forget", c_nor_forget), ("nor-stuck", c_nor_stuck),
