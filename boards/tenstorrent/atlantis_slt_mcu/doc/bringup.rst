@@ -72,9 +72,12 @@ Without a SoC
      rest high, try ``bias-pull-up`` on ``uart8_rx_pe0``. Until then keep
      J39 connected.
 
-#. RTC on the LSE: enable ``clk_lse`` and set ``rtc`` to ``STM32_SRC_LSE
-   RTC_SEL(1)`` in a test build. If Y13 does not start the boot hangs
-   silently: raise ``driving-capability``. ``devmem 0x40023870`` (RCC_BDCR):
+#. RTC on the LSE: first the ``clock`` group of ``board-test.py``, whose
+   ``clock lse`` starts Y13 with a timeout and measures it, the RTC left on
+   the LSI (``clock lse high`` tries the highest drive). Once it passes,
+   enable ``clk_lse`` and set ``rtc`` to ``STM32_SRC_LSE RTC_SEL(1)`` in a
+   test build. If Y13 does not start the boot hangs silently: raise
+   ``driving-capability``. ``devmem 0x40023870`` (RCC_BDCR):
    third hex digit from the right is ``1`` on the LSE, ``2`` on the LSI. The
    RTC source changes only after 12 V and the cell are both removed. Fit a
    CR1220 in J62 only once the RTC runs from Y13.

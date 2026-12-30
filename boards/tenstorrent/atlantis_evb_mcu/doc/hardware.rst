@@ -982,11 +982,15 @@ Bring-up checklist
 #. Read the PHY ID at MDIO addresses 0 and 1 and fix ``reg`` on
    ``eth_phy`` if needed; measure U25 pin 1 to learn BASIC vs ENHANCED mode.
 #. Confirm J44 sections 6/7/8, J47/J49 and the R930-R933 fit.
-#. Enable ``clk_lse`` and switch ``rtc`` to ``STM32_SRC_LSE RTC_SEL(1)``
-   on a test build. If Y13 does not start, the STM32 clock driver spins
-   waiting for it and neither MCUboot nor the app prints anything; raise
-   ``driving-capability`` on ``clk_lse`` in that case. Make it the default
-   once it boots. The RTC's clock is chosen once for as long as the
+#. Start Y13 with ``clock lse`` on a test build, which times its start
+   and measures it with the RTC left on LSI; ``clock lse high`` tries
+   the highest drive.
+#. Once it starts, enable ``clk_lse`` and switch ``rtc`` to
+   ``STM32_SRC_LSE RTC_SEL(1)`` on a test build. If Y13 does not start,
+   the STM32 clock driver spins waiting for it and neither MCUboot nor
+   the app prints anything; raise ``driving-capability`` on ``clk_lse``
+   in that case. Make it the default once it boots. The RTC's clock is
+   chosen once for as long as the
    backup domain has power: a board that has run from the LSI takes Y13
    for the RTC only after it has been without standby power and without
    a cell, so a cell that is in J62 comes out for that.

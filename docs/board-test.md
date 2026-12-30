@@ -163,6 +163,7 @@ separated list of them:
 | --- | --- | --- |
 | `read` | Reads each input and compares it with what an idle board shows: ID straps, power goods with the host off, the alert line, the button released. With the rails held (see below), the lines that come from the SoC's side: TJ_MAX, which the shifter's pull-up holds high with no SoC, is judged; the others are reported. | The button, when asked |
 | `sensor` | Reads the MCU's die temperature with `sensors show` and expects a bench's range. | None |
+| `clock` | Starts the LSE crystal with `clock lse`, which leaves the RTC's clock as it is, and reports how long it took, then measures it against the HSE crystal through TIM5's input capture, to within 100 ppm. A crystal that does not start is reported, where the firmware's clock driver would wait forever for it at boot: this is the check to pass before the RTC moves to LSE. | None |
 | `mux` | Routes each mux to every route it has and has the operator read its select lines with a meter where they reach the mux, the chip's select pins on the SLT, the active-low enables inverted, and the Arduino pins on a Nucleo, then puts the chosen route back; with nobody at the bench the lines are read back as the firmware sees them, which only says the MCU drives its own pins. The SLT's UART mux is not here: the `uart` checks drive it to each endpoint. A mux a subsystem holds is skipped, and the SD slot's, whose part runs on a host rail, is checked with the first three rails held (`power hold MPM54304_EN`, the host in reset), so the host stays off; see below. | A meter |
 | `switch` | Makes a DIP switch's select lines inputs and reads them while the operator sets the sections all ON, all OFF and one at a time, then drives them again and reapplies the route. | The switch |
 | `drive` | Drives an output high and low, asking each time whether the other end shows it: the spare pins at their test points, the SoC reset at the slot's PERST#, which it inverts, a Nucleo's LED. Asks whether the SLT's status LED DS4 blinks as the firmware drives it, and, with the reset released, for SYS_RSTN to be asserted from the SoC-side bridge's DTR# line, by the operator with pyftdi or by the script when `--ftdi U73A=URL` names the channel, and seen low at the socket. | A meter |
@@ -342,6 +343,7 @@ The same commands from the BMC shell, for a look at one thing:
 ```
 gpio devices                       # the ports and their labels
 sensors show                       # the MCU's die temperature
+clock lse                          # start LSE if it is off, time it, measure it against HSE
 kernel uptime                      # milliseconds since the BMC booted
 gpio conf gpiod 10 i               # PD10 an input, no pull
 gpio get gpiod 10

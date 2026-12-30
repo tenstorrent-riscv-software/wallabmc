@@ -17,7 +17,8 @@ console UART:
 
 The checks are in groups. Those the MCU can do by itself run unattended:
 the levels of its inputs, the select lines of each mux read back on every
-route, a scan of each I2C bus and a read of the devices on it. The rest
+route, a scan of each I2C bus and a read of the devices on it, and
+the LSE crystal started and measured. The rest
 need hands, or a word: a DIP switch section to flip while the MCU reads
 its line, a pin the MCU drives while a meter is on its test point, a
 jumper between two pins, a line driven from the USB bridge. Each of those
@@ -106,6 +107,11 @@ UART_LOOP_PASSES = 16  # and how many times over
 # The pattern the console commands send and expect, src/board_test.c's: byte i is 0x55 ^ (i * 29)
 UART_PATTERN = bytes((0x55 ^ (i * 29)) & 0xFF for i in range(UART_LOOP_BYTES)) * UART_LOOP_PASSES
 SENSOR = re.compile(r"^Sensor (\S+): (-?\d+\.\d+) °C$")  # what "sensors show" prints
+# What "clock lse" prints, src/board_test.c's
+LSE_RTC = re.compile(r"^RTC clock: (\S+)$")
+LSE_STARTED = re.compile(r"^LSE: (?:started in (\d+) ms|running already), drive (\S+)$")
+LSE_STUCK = re.compile(r"^LSE: not started within (\d+) ms, drive (\S+)$")
+LSE_MEASURED = re.compile(r"^LSE: (\d+\.\d+) Hz, ([+-]\d+\.\d) ppm, against HSE, TIM5 at (\d+) Hz$")
 UPTIME = re.compile(r"^Uptime: (\d+) ms$")  # what "kernel uptime" prints
 AUTO_POWERON = re.compile(r"^Host auto poweron: (\d+)$")  # a line of "config show"
 SAVED_POWERON = re.compile(r"^host_auto_poweron: (.*)$")  # its line of "config show -f"
@@ -151,8 +157,8 @@ def log_entry(line):
     return h * 3600 + mi * 60 + s + ms / 1000 + us / 1e6, m.group("module"), m.group("msg")
 
 
-KINDS = ("read", "sensor", "mux", "switch", "drive", "loop", "external", "i2c", "eeprom", "jtag", "uart", "power",
-         "sd", "nor", "reset")
+KINDS = ("read", "sensor", "clock", "mux", "switch", "drive", "loop", "external", "i2c", "eeprom", "jtag", "uart",
+         "power", "sd", "nor", "reset")
 SCOPE_CHANNELS = 4  # an oscilloscope's channels, unless --scope-channels says
 
 
@@ -214,6 +220,19 @@ class Sensor:
     what: str
     low: float
     high: float
+
+
+@dataclass
+class Lse:
+    """The LSE crystal started with the test build's clock lse, which leaves the RTC's clock as it
+    is, and its frequency measured against HSE, judged to within ppm: the two crystals'
+    tolerances together, wide enough that a pass says the oscillator works, not that it is
+    trimmed. The RTC can be moved to LSE once this passes."""
+
+    name: str  # the crystal
+    ppm: float
+    drive: str = "low"  # the drive level to start it at, the reset value
+    timeout: int = 5000  # ms for it to start; the STM32F7 datasheet's tSU(LSE) is 2 s typical
 
 
 @dataclass
@@ -1564,6 +1583,34 @@ class Tester:
             self.report("PASS", "sensor", c.name, f"reads {value:g} C, between {c.low:g} and {c.high:g}")
         else:
             self.report("FAIL", "sensor", c.name, f"reads {value:g} C, outside {c.low:g} to {c.high:g}")
+
+    async def lse(self, c):
+        """Start the crystal and measure it, each reported on its own, with the RTC's clock."""
+        cmd = f"clock lse {c.drive} {c.timeout}"
+        out = await self.sh.run(cmd, timeout=CMD_TIMEOUT + c.timeout / 1000)
+        rtc = next((m.group(1) for line in out for m in [LSE_RTC.match(line)] if m), None)
+        started = next((m for line in out for m in [LSE_STARTED.match(line)] if m), None)
+        stuck = next((m for line in out for m in [LSE_STUCK.match(line)] if m), None)
+        measured = next((m for line in out for m in [LSE_MEASURED.match(line)] if m), None)
+        if rtc is None or not (started or stuck):
+            raise CheckError(f"{cmd}: {' / '.join(out) or 'no answer'} (the test build has the clock command)")
+        on = f"; the RTC runs from {rtc}" + ("" if rtc == "LSE" else ", until the devicetree moves it to LSE")
+        if stuck:
+            self.report("FAIL", "clock", c.name, f"does not start within {stuck.group(1)} ms at drive {stuck.group(2)}: "
+                        f"the crystal, its load capacitors, or its traces; clock lse high tries the highest drive{on}")
+            return
+        if started.group(1) is None:
+            self.report("PASS", "clock", c.name, f"runs already, at drive {started.group(2)}{on}")
+        else:
+            self.report("PASS", "clock", c.name, f"starts in {started.group(1)} ms at drive {started.group(2)}{on}")
+        if measured is None:
+            self.report("FAIL", "clock", c.name, f"not measured: {' / '.join(out[-1:])}")
+            return
+        hz, ppm = measured.group(1), float(measured.group(2))
+        said = f"runs at {hz} Hz, {ppm_off(ppm)} against HSE. "
+        self.report("PASS" if abs(ppm) <= c.ppm else "FAIL", "clock", c.name, said + (
+            f"Within the {c.ppm:g} ppm limit" if abs(ppm) <= c.ppm else
+            f"Outside the {c.ppm:g} ppm limit: check the crystal or its load capacitors"))
 
     async def mux_lines(self, c):
         """Route the mux everywhere it goes, and have the select lines read at the mux, or read
@@ -3606,7 +3653,7 @@ class Tester:
 HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, EepromWrite, JtagLoop, UartLoop, UartCross, Scope, Reset,
               CardDetect, I2cLoop, I2cLoopTarget)
 
-KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
+KIND_OF = {Read: "read", Sensor: "sensor", Lse: "clock", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
            I2cBus: "i2c", I2cAlert: "i2c", I2cFar: "i2c", Eeprom: "eeprom", EepromWrite: "eeprom", JtagLoop: "jtag",
            UartLoop: "uart",
@@ -3614,11 +3661,21 @@ KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Dr
            CardProbe: "sd", CardDetect: "sd", CardWrite: "sd", FlashProbe: "nor", FlashWrite: "nor", I2cLoop: "i2c",
            I2cLoopTarget: "i2c"}
 # The Tester method that runs a check, where it is not the group's name
-METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
+METHOD = {Lse: "lse", MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
           EepromWrite: "eeprom_write", Scope: "scope", UartCross: "uart_cross", UartPath: "uart_path",
           UartFar: "uart_far", CardProbe: "card_probe", CardDetect: "card_detect", CardWrite: "card_write",
           FlashProbe: "flash_probe", FlashWrite: "flash_write", I2cLoop: "i2c_loop",
           I2cLoopTarget: "i2c_loop_target"}
+
+
+def ppm_num(ppm):
+    """A ppm figure as the clock checks give it: whole, or to a tenth below 10."""
+    return f"{ppm:.0f}" if ppm >= 10 else f"{ppm:.1f}"
+
+
+def ppm_off(ppm):
+    """An error in ppm in words: 0.3 ppm fast."""
+    return f"{ppm_num(abs(ppm))} ppm {'slow' if ppm < 0 else 'fast'}"
 
 
 def connect(link):
@@ -3639,6 +3696,8 @@ def title(check):
         return f"input {named(check.pin)}{pull}, " + ("reported" if check.expect is None else f"expected {check.expect}")
     if isinstance(check, Sensor):
         return f"sensor {check.name}"
+    if isinstance(check, Lse):
+        return f"LSE crystal {check.name} started and measured"
     if isinstance(check, MuxLines):
         return f"mux {check.mux} select lines"
     if isinstance(check, Switch):
@@ -3900,6 +3959,8 @@ ATLANTIS_SLT = [
     Read(Pin("PC13"), 1, "not connected, follows the pull-up", flags="u"),
     Read(Pin("PC13"), 0, "not connected, follows the pull-down", flags="d"),
     Sensor("die temperature", "the STM32's own sensor", 0, 80),
+    # Y13, 32.768 kHz, against Y12, the 8 MHz HSE crystal
+    Lse("Y13", 100),
     # The select lines, as the gpio-mux controllers and wallabmc,mux nodes in atlantis_wallabmc.dtsi,
     # read at the mux chips: the SN74CB3Q3253s' S0 is pin 14 and S1 pin 2, the same lines on each
     # chip of a chain, so the first chip of each; the TS3A27518Es' IN1 is pin 24, IN2 pin 14 and EN
@@ -4152,6 +4213,7 @@ NUCLEO = [
     Read(Pin("PC13", "user button B1"), 0, "high while pressed, pull-down on the board", hold="B1", held=1,
          looks="the blue USER button"),
     Sensor("die temperature", "the STM32's own sensor", 0, 80),
+    Lse("X2", 100),
     Drive(Pin("PB14", "LD3"), "the red LED", high="on", low="off", do="Watch the red LED"),
     Drive(Pin("PE11", "D5"), "CN10 D5"),
     Drive(Pin("PE9", "D6"), "CN10 D6"),
@@ -4185,7 +4247,7 @@ TARGETS = {"atlantis_slt_mcu": "atlantis_slt", "nucleo_f767zi/stm32f767xx/atlant
 
 
 # What a check group's result lines call the thing checked
-NOUN = {"read": "input", "sensor": "sensor", "mux": "mux", "switch": "switch", "drive": "GPIO", "loop": "GPIO", "external": "input",
+NOUN = {"read": "input", "sensor": "sensor", "clock": "crystal", "mux": "mux", "switch": "switch", "drive": "GPIO", "loop": "GPIO", "external": "input",
         "i2c": "I2C bus", "eeprom": "EEPROM", "jtag": "JTAG chain", "uart": "console",
         "power": "host", "reset": "reset", "sd": "SD slot", "nor": "boot flash"}
 # The power group's stages, as its lines say them
