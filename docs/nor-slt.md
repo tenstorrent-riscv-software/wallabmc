@@ -74,6 +74,29 @@ For reference, further down:
 - [Try it without a board](#try-it-without-a-board)
 - [What has run where](#what-has-run-where)
 
+### The same checks in board-test.py
+
+`scripts/bringup/board-test.py`, the board validation of
+[board-test.md](board-test.md), has steps 2 and 3 as its group `nor`:
+two checks, whose results it keeps in its status file with the rest
+of the board's.
+
+| Check of board-test.py | Of this page |
+| --- | --- |
+| `boot flash U19 probed` | Step 2, as three probes in one run: a probe from each of three resets of the BMC stays this page's |
+| `boot flash U19 written and read back, every sector` | The tests `zero`, `unique`, `reread` and `erase` of step 3; every pass goes with `scripts/nor-write.py` |
+
+They need the `test` variant, and the answers to the questions below
+before the first of them. The second check ends at the first sector
+that does not read back, where the tests of this page go on behind it
+and say what kind of fault it is. Step 1 with its readings, the scope
+of step 3, the tests `interlock` and `client`, and steps 4 and 5 are
+this page's alone. The
+status file adds up passes over several runs, where this page calls a
+board validated when every test of step 3 passed in one run. Follow a
+check that fails up with this page:
+[When a test fails](#when-a-test-fails).
+
 ## Before you start
 
 ### Questions to ask first
@@ -1080,6 +1103,7 @@ simulated board.
 | The MCU's side of the flash's signals: the mux lines during a job, as the writer itself drove them then, the chip select before and after the flash driver starts, and what the QUADSPI does with IO2 and IO3 | The stand-in, on 2026-12-11, read at the MCU through the shell |
 | Step 4, the flash's data across a loss of power | No board. On the stand-in a megabyte was found unchanged after a reset of the BMC, which is not a loss of power |
 | The mux, the SLT's flash part, the flash's write-protect and reset pins, a boot of the SoC from what the BMC wrote | No hardware |
+| The group `nor` of `board-test.py` as it is now: its two checks, with nobody at the bench and with a scripted operator that answers | The simulated board. And, on 2026-12-30, the firmware built as a Linux program with an emulated Atlantis SLT around it and a flash in RAM that answers as the SLT's part, over the program's console with its address beside it and over the shell's websocket, on a bed that is not in this repository |
 | Anything at all | No Atlantis board |
 
 An SLT has things that the stand-in does not have, and its first run

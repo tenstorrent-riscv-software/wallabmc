@@ -69,6 +69,27 @@ For reference, further down:
 - [Try it without a board](#try-it-without-a-board)
 - [What has run where](#what-has-run-where)
 
+### The same checks in board-test.py
+
+`scripts/bringup/board-test.py`, the board validation of
+[board-test.md](board-test.md), has steps 2 and 3 as its group `sd`:
+three checks, whose results it keeps in its status file with the rest
+of the board's.
+
+| Check of board-test.py | Of this page |
+| --- | --- |
+| `SD slot S2 card probed` | The probes of step 2. Its reading of DVDD_3V3 after them stays this page's |
+| `SD slot S2 card detect, the card out and in` | The test `detect` of step 3 |
+| `SD slot S2 card written and read back` | The tests `patterns` and `big` of step 3; every image goes with `scripts/sd-write.py`, as that of `client` |
+
+They need the `test` variant, and the answers to the questions below
+before the first of them. Step 1 with its readings, the test
+`interlock`, and steps 4 and 5 are this page's alone; the card that the
+last check leaves is the one that step 4 reads. The status file adds
+up passes over several runs, where this page calls a board validated
+when every test of step 3 passed in one run. Follow a check that fails
+up with this page: [When a test fails](#when-a-test-fails).
+
 ## Before you start
 
 ### Questions to ask first
@@ -924,6 +945,7 @@ simulated board.
 | The rails taken down on a fatal error | The firmware on QEMU, by hand, in an image that is not in this repository |
 | `detect`, and `--check-card` on a card that a board wrote | No board, only the simulated one. `detect` needs a hand on the card, and the runs on the stand-in had `--yes` |
 | Card detect read under power, the mux, the SLT's own traces to the card at 24 MHz | No hardware |
+| The group `sd` of `board-test.py` as it is now: its three checks with a scripted operator that answers, takes the card out and puts it back, and the probe and the write with nobody at the bench | The simulated board. And, on 2026-12-30, the firmware built as a Linux program with an emulated Atlantis SLT around it and a RAM disk as the card, over the program's console with its address beside it and over the shell's websocket, on a bed that is not in this repository |
 | Anything at all | No Atlantis board |
 
 An SLT has things that the stand-in does not have, and its first run

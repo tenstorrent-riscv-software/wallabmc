@@ -10,7 +10,10 @@ endpoints, on 127.0.0.1 only and over plain HTTP, over a card that it
 keeps in RAM or in a file, and the sd commands of the BMC's shell on a
 pseudo-terminal that is its console. scripts/bringup/run_sd_selftest.py
 runs the test against it. docs/sd-slt.md, "Try it without a board", says
-more.
+more. It also answers what scripts/bringup/board-test.py types around its
+sd checks: vpd show, gpio devices, gpio conf, gpio get, power hold and
+power release. scripts/bringup/run_board_selftest.py runs that script
+against it.
 
 It does not run the firmware, which is tested on QEMU by
 scripts/run_qemu_ci.py and scripts/run_qemu_sd.py. src/sd.c is the
@@ -63,6 +66,10 @@ A FAULT is a name, some with =VALUE:
                    answers nothing, then it knows of no job
     reset-probe    the BMC resets when a probe has brought the rails up
     hot-reset      the BMC resets when the card is put back into the slot
+    boot-mute=S    a BMC that resets says nothing on its console for S
+                   seconds, and what is typed then is lost
+    stranger       the console of a BMC that has reset is another BMC's:
+                   vpd show gives another UUID there, the address its own
     gone=N         after N bytes of a write the BMC is gone for good
     interlock      host power on is not refused while a job runs
     off-works      a power off is not refused while a job holds the rail
@@ -87,6 +94,7 @@ import sys
 import threading
 import time
 import tty
+import uuid
 import zlib
 
 MIB = 1024 * 1024
@@ -100,6 +108,7 @@ ERRORS = ("slot power failed", "no card", "card init failed", "read failed", "wr
           "verify mismatch")
 # Zephyr's numbers for the errors that the handler of POST /sd/write logs
 ERRNO = {"EPERM": 1, "EBUSY": 16, "EPIPE": 32, "ETIMEDOUT": 116, "EALREADY": 120}
+PROMPT = "uart:~$ "     # of the BMC's shell
 
 
 def line_table(to):
@@ -252,6 +261,11 @@ class Board:
         self.card = Card(a.card_size, a.card)
         self.lock = threading.Lock()
         self.console = None     # the pty's master end
+        self.typing = threading.Lock()  # one writer to it at a time
+        self.busy = False       # the shell is running a command
+        self.uuid = str(uuid.uuid4())   # of this BMC: vpd show and Redfish give it
+        self.console_uuid = self.uuid   # what vpd show gives: another's under the fault stranger
+        self.mute = 0.0         # nothing on the console until then: a BMC that boots
         self.t0 = time.monotonic()
         self.down = 0.0         # no HTTP answer until then: a BMC that resets
         self.power_ups = 0
@@ -324,22 +338,34 @@ class Board:
         self.host_on = False
         self.rails = False
         self.hold = False
+        self.held = False       # the shell holds host rails: power hold
         self.feed = Feed(0)
         self.uploading = False  # a request holds POST /sd/write
 
     # ---------------------------------------------------------- the console
 
-    def log(self, level, module, text):
-        """A line of the BMC's log, on the console if there is one"""
+    def put(self, data, busy=None, prompt=False):
+        """Bytes for the console, if there is one. busy says whether the shell runs a command from
+        this write on; prompt asks for the shell's prompt behind the bytes unless it does"""
         if self.console is None:
             return
+        with self.typing:
+            if busy is not None:
+                self.busy = busy
+            if time.monotonic() < self.mute:
+                return
+            os.write(self.console, data + (PROMPT.encode() if prompt and not self.busy else b""))
+
+    def log(self, level, module, text):
+        """A line of the BMC's log, on the console: Zephyr prints one in place of the shell's prompt,
+        and the prompt again behind it. One that comes while a command runs has no prompt behind
+        it: that follows what the command prints"""
         t = time.monotonic() - self.t0
         stamp = "[%02d:%02d:%02d.%03d,000]" % (t // 3600, t // 60 % 60, t % 60, t * 1000 % 1000)
-        os.write(self.console, f"{stamp} <{level}> {module}: {text}\r\n".encode())
+        self.put(f"{stamp} <{level}> {module}: {text}\r\n".encode(), prompt=True)
 
     def out(self, text):
-        if self.console is not None:
-            os.write(self.console, (text + "\r\n").encode())
+        self.put((text + "\r\n").encode())
 
     # --------------------------------------------------------------- status
 
@@ -358,7 +384,7 @@ class Board:
         with self.lock:
             if self.state != "idle":
                 return "EALREADY"
-            if "power-busy" in self.f:
+            if "power-busy" in self.f or self.held:
                 return "EBUSY"
             if self.host_on:
                 return "EPERM"
@@ -615,6 +641,9 @@ class Board:
         the job whose fault it is, which resets no board but its own."""
         with self.lock if gen is None else self.mine(gen):
             self.down = time.monotonic() + 3
+            self.mute = time.monotonic() + float(self.f.get("boot-mute", 0))
+            if "stranger" in self.f:
+                self.console_uuid = str(uuid.uuid4())
             self.feed.close(reset=True)
             self.boot()
             self.out("*** Booting MCUboot sim ***")
@@ -716,7 +745,7 @@ def handler_for(board, auth):
                     "PowerState": "On" if board.host_on else "Off",
                     "PowerRestorePolicy": "AlwaysOn" if "auto-on" in board.f
                     else "AlwaysOff"})
-            return self.answer(200, {"FirmwareVersion": "sim"})
+            return self.answer(200, {"FirmwareVersion": "sim", "UUID": board.uuid})
 
         def begin(self, size):
             """The first call of sd_write_handler() in src/sd_http.c for a
@@ -859,29 +888,97 @@ def handler_for(board, auth):
     return Handler
 
 
-def shell(board, master):
-    """The commands scripts/bringup/test-sd.py types, answered as the BMC's shell does"""
-    buf = b""
+def bench(board, words):
+    """The commands that scripts/bringup/board-test.py types before and between its checks, answered
+    as the board validation build answers them: the lines, or None for a command that is not one of
+    them. The shell's hold of the host rails and a job have one lockout between them: each is refused
+    while the other has it. The firmware refuses host power on and off during the hold as well, and
+    the hold itself under the fault power-busy; this board does neither."""
+    cmd = " ".join(words)
+    if cmd == "vpd show":
+        return [f"BMC UUID: {board.console_uuid}", "BMC version: sim", "BMC Zephyr version: sim",
+                "BMC board target: atlantis_slt_mcu/stm32f746xx/test"]
+    if cmd == "gpio devices":
+        return ["Device           Other names", "gpio@40020000    gpioa"]
+    if words[:2] == ["gpio", "conf"]:
+        return []
+    if words[:2] == ["gpio", "get"]:
+        return ["0"]
+    if words[:2] == ["power", "hold"] and len(words) == 3:
+        with board.lock:
+            if board.held:
+                return ["rails are held: power release first"]
+            if board.state != "idle" or board.host_on:
+                return ["host power could not be locked out (err=-%d)" % (16 if board.state != "idle" else 1)]
+            board.held = True
+        board.log("inf", "wallabmc_power", f"Host rails held up to {words[2]}, host in reset")
+        return []
+    if cmd == "power release":
+        with board.lock:
+            if not board.held:
+                return ["no rails are held by the shell"]
+            board.held = False
+        board.log("inf", "wallabmc_power", "Host rails released")
+        return []
+    return None
+
+
+def typed(board, master):
+    """The lines typed on the console, as Zephyr's shell on a serial port takes them: what is typed is
+    echoed, Enter, a carriage return or a line feed, ends a line, Ctrl-C drops it, and the prompt
+    follows what the line's command prints. A line that comes in one read is echoed in one step with
+    its end, so that no log line stands inside the echo, and none before the answer has the prompt
+    behind it."""
+    line = b""
     while True:
-        buf += os.read(master, 1024)
-        while b"\r" in buf:
-            raw, buf = buf.split(b"\r", 1)
+        echo = b""
+        keys = os.read(master, 1024)
+        if time.monotonic() < board.mute:
+            line = b""
+            continue
+        for key in keys:
+            if key not in b"\r\n\x03":
+                line += bytes([key])
+                echo += bytes([key])
+                continue
+            board.put(echo + b"\r\n", busy=True)
+            if key != 3:
+                yield line
+            line = echo = b""
+            board.put(PROMPT.encode(), busy=False)
+        board.put(echo)
+
+
+def shell(board, master):
+    """The commands scripts/bringup/test-sd.py and board-test.py type, answered as the BMC's shell
+    does"""
+    while True:
+        for raw in typed(board, master):
             words = raw.decode(errors="replace").split()
             cmd = " ".join(words)
             host = "on" if board.host_on else "off"
             st = board.status()
+            said = bench(board, words)
             if cmd == "power state":
                 board.out("Host power state: " + host)
             elif cmd == "sd status":
-                board.out(f"{st['slot']}: {st['state']}, host {host}")
-                if st["result"] == "ok" and st["size"]:
-                    board.out(f"last job: ok, {st['size']} bytes, crc32 {st['crc32']}")
-                elif st["result"] == "ok":
-                    board.out(f"last job: {'hold' if board.hold else 'probe'} ok")
-                elif st["result"] == "failed":
+                # As cmd_sd_status() in src/sd.c prints it, but for the number of a job's error
+                board.out(f"{st['slot']}: {st['state']}{' (stalled)' if st['stalled'] else ''}, host {host}")
+                if st["card_detect"]:
+                    board.out(f"card detect {int(st['card_detect'] == 'present')}, as the job read it")
+                if st["card_size"]:
+                    board.out(f"card: {st['card_size'] // SECTOR} sectors ({st['card_size'] // MIB} MiB)")
+                if st["result"] == "failed":
                     board.out(f"last job: failed: {st['error']} (err=-5)")
-                else:
+                elif st["result"] == "none" and st["state"] == "idle":
                     board.out("last job: none")
+                elif not st["size"]:
+                    board.out(f"last job: {'hold' if board.hold else 'probe'} "
+                              f"{'ok' if st['result'] == 'ok' else 'running'}")
+                elif st["result"] == "ok":
+                    board.out(f"last job: ok, {st['size']} bytes, crc32 {st['crc32']}")
+                else:
+                    board.out(f"last job: running, {st['done']} of {st['size']} bytes")
             elif cmd == "sd probe" or words[:2] == ["sd", "hold"]:
                 probe = cmd == "sd probe"
                 what = "sd probe" if probe else "sd hold"
@@ -919,6 +1016,9 @@ def shell(board, master):
             elif cmd == "bmc reboot":
                 board.log("wrn", "wallabmc", "Rebooting BMC")
                 board.reset()
+            elif said is not None:
+                for line in said:
+                    board.out(line)
             elif cmd:
                 board.out(words[0] + ": command not found")
 
