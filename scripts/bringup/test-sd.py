@@ -508,6 +508,7 @@ ERRORS = {
     "verify mismatch": "verify", "image larger than card": "card-small",
     "aborted": "aborted", "upload stalled": "upload", "upload ended early": "upload",
     "slot power not released": "release", "no hold in this build": "testbuild",
+    "slot mux held": "mux", "slot mux not routed": "mux",
 }
 
 
@@ -2005,6 +2006,14 @@ ADVICE = {
         slt=["A write in progress ends by itself, and so does a hold, after ten minutes at "
              "most: run this again then.",
              "`sd abort` in the BMC's shell stops a job: only if it is yours to stop."],
+        see="docs/sd-card.md, HTTP endpoints"),
+    "mux": dict(
+        means="The BMC could not turn the slot's mux, U20, to itself: something else holds it "
+              "(slot mux held), or setting its select lines failed and left them on no route "
+              "(slot mux not routed).",
+        slt=["`mux SD` in the BMC's shell says where the mux is and who holds it.",
+             "The BMC's console ({console}) has `mux SD could not be held: <err>`, after the "
+             "select lines' GPIO error where routing failed."],
         see="docs/sd-card.md, HTTP endpoints"),
     "tty": dict(
         means="Nothing of this BMC was seen on {tty}: the BMC logs a request that it turns "

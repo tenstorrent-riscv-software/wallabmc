@@ -100,6 +100,7 @@ in `"error"`. `sd status` shows the same.
 | `unstable read` | `hexdump write` read a sector twice before changing it, and the two reads differed. That sector was not written |
 | `sector written, read back failed` | `hexdump write` wrote a sector and could not read it back to check it |
 | `given up` | `hexdump write` had stopped waiting for the card, and its job then wrote nothing more |
+| `slot mux held`, `slot mux not routed` | The BMC could not turn the slot's mux to itself: something else holds it, or setting its select lines failed |
 
 `sd status` and `GET /sd` say that a job has stalled when it has not
 moved for 15 s. The cause is a card that stopped answering. The SD

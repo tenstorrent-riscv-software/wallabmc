@@ -653,15 +653,16 @@ and `--explain rails` prints one. This page does not repeat them.
 | `image larger than card` | `card-small` |
 | `upload stalled`, `upload ended early` | `upload`. After an HTTP 500: `slow` |
 | `aborted` | `aborted` |
+| `slot mux held`, `slot mux not routed` | `mux` |
 
 The explanations fall into groups:
 
 | Explanations | What they are about |
 | --- | --- |
-| `name`, `unreachable`, `refused`, `redirect`, `login`, `no-service`, `stranger`, `host-on`, `power-busy`, `busy`, `tty`, `standin`, `card-small` | The run could not start, or could not go on. Something to put right. They say nothing about the SD card path |
+| `name`, `unreachable`, `refused`, `redirect`, `certificate`, `login`, `no-service`, `stranger`, `host-on`, `power-busy`, `busy`, `testbuild`, `tty`, `standin`, `card-small` | The run could not start, or could not go on. Something to put right. They say nothing about the SD card path |
 | `rails`, `no-card`, `no-answer`, `no-data`, `card`, `read`, `write`, `verify`, `pattern`, `detect`, `stalled`, `slow` | The slot and the path to it on this board, or the card |
 | `release` | A rail of the host that the BMC could not take down at the end of a job. The BMC reports it in place of the job's own result |
-| `interlock`, `handshake`, `client`, `firmware`, `upload`, `aborted` | The BMC's firmware, its network, or another client |
+| `interlock`, `handshake`, `mux`, `client`, `firmware`, `upload`, `aborted` | The BMC's firmware, its network, or another client |
 | `reset`, `gone` | A BMC that stopped answering: its supply, its network or the firmware |
 | `no-image`, `swapped`, `card-differs` | What `--check-card` finds on a card ([step 4](#step-4-read-the-card-in-another-reader)) |
 | `log` | No explanation fits. The log has what happened |

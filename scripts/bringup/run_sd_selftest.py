@@ -833,11 +833,12 @@ def c_tables():
         if f'"{error}"' not in sd_c:
             raise Bad(f"the simulated board can report {error!r}, which src/sd.c cannot")
     # The jobs of hexdump have errors of their own, and the test starts
-    # none of them: their functions are left out
+    # none of them: their functions are left out. Each string of an
+    # assignment is taken, a conditional's two as well
     jobs = re.sub(r"^(?:static )?\w+ sd_(?:peek|poke)\w*\([^;{]*\)\n\{.*?^\}", "", sd_c,
                   flags=re.M | re.S)
-    for error in re.findall(r'error = "([^"]+)"', jobs) + \
-            re.findall(r'\*error = "([^"]+)"', jobs):
+    for error in [e for rhs in re.findall(r'error = ([^;]+);', jobs)
+                  for e in re.findall(r'"([^"]+)"', rhs)]:
         if f'"{error}"' not in known:
             raise Bad(f"src/sd.c can report {error!r}, which the test does not know")
 
