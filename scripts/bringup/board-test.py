@@ -595,11 +595,13 @@ class Bench:
 class Pmic:
     """The PMICs to read at each stage of the power sequence: (what, address, register, judge,
     required), the judge taking the register byte and whether the host is on. One that does not
-    answer fails the stage when required, and is reported otherwise."""
+    answer fails the stage when required, and is reported otherwise. Then their readings, the
+    telemetry, a Gauge each."""
 
     bus: str
     need: str  # what must be so for the MCU to reach them
     reads: list
+    telemetry: list = field(default_factory=list)
 
 
 @dataclass
@@ -799,6 +801,182 @@ def judged(judge, on=False):
         ok, text = judge(data[0], on)
         return text if ok else Wrong(text)
     return check
+
+# The PMICs' identities and set-up, read once with the host off in the i2c group, and their readings,
+# in the power group beside the status registers. Every read here is of a register that reading leaves
+# alone: the TPS62868s' STATUS, cleared by a read, is the status check's, and their CONTROL register
+# is write-only, so neither is read here. The TPS546E25 datasheet is SLVSHH4A, the TPS62868x's SLVSFS3B
+# and the MPM54304's Rev. 1.0.
+
+
+def smbus_block(data, count):
+    """An SMBus block read's bytes, read as count + 1 bytes: the count the device sends first, then
+    the bytes, or None when the count is not count."""
+    return data[1:1 + count] if len(data) > count and data[0] == count else None
+
+
+def linear11(data):
+    """A PMBus LINEAR11 word, low byte first: a 5-bit exponent over an 11-bit mantissa, both two's
+    complement."""
+    if len(data) != 2:
+        return None
+    word = data[0] | data[1] << 8
+    exp, man = word >> 11, word & 0x7FF
+    return (man - 0x800 if man & 0x400 else man) * 2.0 ** (exp - 32 if exp & 0x10 else exp)
+
+
+def tps546_vout(data):
+    """A TPS546E25 output voltage word: ULINEAR16 at VOUT_MODE's fixed exponent of -9, bits 12:0."""
+    return (data[0] | data[1] << 8 & 0x1F00) / 512 if len(data) == 2 else None
+
+
+def tps546_device_id(data):
+    """IC_DEVICE_ID 0xAD, a 6-byte block: "TI", then the part number's six digits as hex, 54 6E 25,
+    then an extension. The datasheet's own default, 5449546E2500h, is printed in the other order to its
+    block convention, so the reversed bytes are taken too, and said."""
+    got = smbus_block(data, 6)
+    if got is None:
+        return None
+    for order, b in (("", got), (", sent the other way round", got[::-1])):
+        if b[:2] == b"TI" and b[2:5] == b"\x54\x6e\x25":
+            return f"TI TPS546E25, extension 0x{b[5]:02x}{order}"
+    return Wrong(f"IC_DEVICE_ID {got.hex(' ')}, not TI 54 6E 25")
+
+
+def tps546_mfr_id(data):
+    """MFR_ID 0x99, a 2-byte block: "TI"."""
+    got = smbus_block(data, 2)
+    return "TI" if got == b"TI" else (Wrong(f"MFR_ID {got.hex(' ')}") if got else None)
+
+
+def tps546_device_rev(data):
+    """IC_DEVICE_REV 0xAE, a 1-byte block: the power stage's version in bits 6:4, the device's
+    revision below."""
+    got = smbus_block(data, 1)
+    return f"device revision {got[0] & 0xF}, power stage version {got[0] >> 4 & 7}" if got else None
+
+
+def pmbus_revision(data):
+    """PMBUS_REVISION 0x98: 0x55, PMBus 1.5 parts I and II."""
+    if len(data) != 1:
+        return None
+    return "PMBus 1.5" if data[0] == 0x55 else Wrong(f"PMBUS_REVISION 0x{data[0]:02x}, not 0x55 (1.5)")
+
+
+def tps546_vout_mode(data):
+    """VOUT_MODE 0x20, fixed at 0x97: relative, linear, exponent -9, which the voltage words are
+    decoded with."""
+    if len(data) != 1:
+        return None
+    return ("0x97: LINEAR16, exponent -9" if data[0] == 0x97
+            else Wrong(f"VOUT_MODE 0x{data[0]:02x}, not 0x97: the voltages read here are decoded at exponent -9"))
+
+
+def tps546_phase(position):
+    """PHASE 0x04: the device's stack position in bits 1:0, 0 the primary, from the MSEL1 strap."""
+    def check(data):
+        if len(data) != 1:
+            return None
+        said = f"stack position {data[0] & 3}" + (" (the primary)" if data[0] & 3 == 0 else "")
+        return said if data[0] & 3 == position else Wrong(f"{said}, not {position}")
+    return check
+
+
+def tps546_stack(position):
+    """STACK_CONFIG 0xD6: the stack's size and this device's position, from the straps, for a pair.
+    The datasheet's figure puts STACK_NUMBER (01b, two devices) in bits 3:2 and the position in 1:0
+    and its table the other way round, so either is taken; the pin-strapped copy is in bits 7:4."""
+    want = {(position << 2) | 1, (1 << 2) | position}
+    def check(data):
+        if len(data) != 1:
+            return None
+        said = f"0x{data[0]:02x}"
+        return (f"{said}: a two-device stack" if data[0] & 0xF in want
+                else Wrong(f"{said}: not a two-device stack with this device at position {position}"))
+    return check
+
+
+def mpm54304_enables(data):
+    """Register 0x0C: EN1 to EN4 in bits 7:4, each buck's enable beside the EN pin's."""
+    if len(data) != 1:
+        return None
+    off = [f"buck {n}" for n, bit in enumerate((0x80, 0x40, 0x20, 0x10), 1) if not data[0] & bit]
+    return "all four bucks enabled" if not off else Wrong(f"0x{data[0]:02x}: {', '.join(off)} disabled in the register")
+
+
+def mpm54304_freq(data):
+    """Register 0x0D: the bucks' switching frequency in bits 7:6, and the I2C address bits below."""
+    if len(data) != 1:
+        return None
+    return f"{(533, 800, 1060, 1600)[data[0] >> 6]} kHz, address bits A5:A1 {data[0] & 0x1F:05b}"
+
+
+def mpm54304_gpio(data):
+    """Register 0x0E: the GPIO pin's function in bits 7:6, 01 power good, which MPM54304_GPIO is
+    read as by the power sequencer."""
+    if len(data) != 1:
+        return None
+    use = ("an address pin", "power good", "a GPIO output", "SYNCOUT")[data[0] >> 6]
+    return (f"GPIO is {use}" if data[0] >> 6 == 1
+            else Wrong(f"GPIO is {use}, not power good: the sequencer's MPM54304_GPIO power good cannot work"))
+
+
+def mpm54304_mtp_rev(data):
+    """Register 0x10, the MTP revision the factory or the customer stored."""
+    return f"MTP revision 0x{data[0]:02x}" if len(data) == 1 else None
+
+
+def mpm54304_limit(buck):
+    """Register 0x01, 0x04, 0x07 or 0x0A: the buck's forced PWM (bit 6) and valley current limit
+    (bits 5:4); 4.2 A and 5 A are not there for bucks 3 and 4."""
+    def check(data):
+        if len(data) != 1:
+            return None
+        code = data[0] >> 4 & 3
+        said = f"{('2', '3', '4.2', '5')[code]} A valley limit, {'forced PWM' if data[0] & 0x40 else 'auto PFM/PWM'}"
+        return Wrong(f"{said}: not a valid limit for buck {buck}") if buck > 2 and code > 1 else said
+    return check
+
+
+def mpm54304_ref(ratio):
+    """Register 0x02, 0x05, 0x08 or 0x0B: the buck's reference, 550 mV and 10 mV a step in bits
+    6:0, and in bit 7 whether FB is divided by 3 first. The -0001 part sets each output by its
+    external divider against FB at 0.6 V, so 0.600 V and FB direct are wanted; ratio is the
+    divider's, 1 + top / bottom, which gives the output."""
+    def check(data):
+        if len(data) != 1:
+            return None
+        ref = 0.55 + (data[0] & 0x7F) * 0.01
+        fb = ref * (3 if data[0] & 0x80 else 1)
+        said = f"reference {ref:.3f} V{', FB divided' if data[0] & 0x80 else ''}, {fb * ratio:.3f} V out through the divider"
+        return said if data[0] == 0x05 else Wrong(f"{said}: not 0.600 V on FB, the -0001 part's")
+    return check
+
+
+def tps62868_vout(factor):
+    """VOUT register 1 or 2: the voltage factor (1 for the x1A part, 2 for x2A) times 400 mV and 5 mV a
+    step."""
+    return lambda data: factor * (0.4 + 0.005 * data[0]) if len(data) == 1 else None
+
+
+@dataclass
+class Gauge:
+    """A PMIC's reading over the bus in the power group, decoded to a number of unit and judged
+    against a range with the host on and with it off; a range of None reports the reading without
+    judging it. A device that does not answer fails when required. soft maps a stage to why a reading
+    outside its range is reported there without failing, for what the datasheet leaves open."""
+
+    what: str
+    addr: int
+    reg: str
+    count: int
+    decode: object  # bytes -> float or None
+    unit: str
+    on: tuple | None = None  # (low, high) with the host on
+    off: tuple | None = None  # (low, high) with it off
+    stages: tuple = ("on", "off")  # the stages it is read in: the TPS62868s answer only enabled
+    required: bool = False
+    soft: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -2910,6 +3088,7 @@ class Tester:
         await self.power_pins(c, "on", reset=0, goods=1, outs=1)
         if pmic:
             await self.power_pmic(c, "on", True)
+            await self.power_telemetry(c, "on")
         for what, where, want in c.measure:
             seen = await self.seen("power", what, f"Measure {where} with the host on: is it {want}?")
             if seen is not None:
@@ -2920,6 +3099,7 @@ class Tester:
         await self.power_pins(c, "off", reset=1, goods=0, outs=0)
         if pmic:
             await self.power_pmic(c, "off", False)
+            await self.power_telemetry(c, "off")
 
     async def power_logs(self, c, cmd):
         """Run power on or off and return the sequencer's log as (seconds, message), or None with
@@ -2993,6 +3173,32 @@ class Tester:
             ok, text = judge(data[0], on)
             (said if ok else bad).append(f"{what} {text}")
         self.report("FAIL" if bad else "PASS", "power", "PMICs", f"{STAGE[stage]}: " + "; ".join(bad + said))
+
+    async def power_telemetry(self, c, stage):
+        """Read each PMIC reading the stage has, and judge it against its range for the stage."""
+        for g in c.pmic.telemetry:
+            if stage not in g.stages:
+                continue
+            what = f"{g.what}, {STAGE[stage]}"
+            try:
+                data = await self.sh.hexdump(f"i2c read {c.pmic.bus} {g.addr:02x} {g.reg} {g.count:x}")
+            except CheckError as e:
+                self.report("FAIL" if g.required else "INFO", "power", "telemetry", f"{what}: no answer ({e})")
+                continue
+            value = g.decode(data)
+            if value is None:
+                self.report("FAIL", "power", "telemetry", f"{what}: read {readable(data)}, not a reading")
+                continue
+            span = g.on if stage == "on" else g.off
+            seen = f"{what}: {value:.3f} {g.unit}" if abs(value) < 100 else f"{what}: {value:.1f} {g.unit}"
+            if span is None:
+                self.report("INFO", "power", "telemetry", seen)
+            elif span[0] <= value <= span[1]:
+                self.report("PASS", "power", "telemetry", f"{seen}, within {span[0]:g} to {span[1]:g}")
+            else:
+                soft = g.soft.get(stage)
+                self.report("INFO" if soft else "FAIL", "power", "telemetry",
+                            f"{seen}, wanting {span[0]:g} to {span[1]:g}" + (f" ({soft})" if soft else ""))
 
     async def power_fault(self, c):
         """Trip the fault from its far side: grounded first, since with no SoC the shifter's
@@ -4153,6 +4359,35 @@ ATLANTIS_SLT = [
         ("TPS628682 status", 0x41, "05", 1, judged(tps62868_status)),
         ("TPS546E25 U22 status", 0x0d, "78", 1, judged(tps546_status)),
         ("TPS546E25 U2 status", 0x1d, "78", 1, judged(tps546_secondary)),
+        # The bucks' set-up from their registers, which the MTP loads at the input's UVLO: the -0001
+        # part sets each output with its divider against FB at 0.6 V (sheet 43: R714/R715 24K/12K,
+        # R818/R819 68K/15K, R820/R821 24K/12K, R716/R717 12K/36K)
+        ("MPM54304 enables", 0x68, "0c", 1, mpm54304_enables),
+        ("MPM54304 frequency", 0x68, "0d", 1, mpm54304_freq),
+        ("MPM54304 GPIO pin", 0x68, "0e", 1, mpm54304_gpio),
+        ("MPM54304 MTP revision", 0x68, "10", 1, mpm54304_mtp_rev),
+        ("MPM54304 buck 1 (DVDD_1V8) limit", 0x68, "01", 1, mpm54304_limit(1)),
+        ("MPM54304 buck 1 (DVDD_1V8) reference", 0x68, "02", 1, mpm54304_ref(1 + 24 / 12)),
+        ("MPM54304 buck 2 (DVDD_3V3) limit", 0x68, "04", 1, mpm54304_limit(2)),
+        ("MPM54304 buck 2 (DVDD_3V3) reference", 0x68, "05", 1, mpm54304_ref(1 + 68 / 15)),
+        ("MPM54304 buck 3 (AVDD_1V8) limit", 0x68, "07", 1, mpm54304_limit(3)),
+        ("MPM54304 buck 3 (AVDD_1V8) reference", 0x68, "08", 1, mpm54304_ref(1 + 24 / 12)),
+        ("MPM54304 buck 4 (AVDD_0V8) limit", 0x68, "0a", 1, mpm54304_limit(4)),
+        ("MPM54304 buck 4 (AVDD_0V8) reference", 0x68, "0b", 1, mpm54304_ref(1 + 12 / 36)),
+        # The VCORE pair's identities, their PMBus, the voltage format the power group's readings are
+        # decoded with, and where each sits in the stack; block reads are read as their count byte
+        # and the bytes after it. The TPS62868s answer only enabled, so they are read in the power group
+        ("TPS546E25 U22 IC_DEVICE_ID", 0x0d, "ad", 7, tps546_device_id),
+        ("TPS546E25 U22 MFR_ID", 0x0d, "99", 3, tps546_mfr_id),
+        ("TPS546E25 U22 IC_DEVICE_REV", 0x0d, "ae", 2, tps546_device_rev),
+        ("TPS546E25 U22 PMBUS_REVISION", 0x0d, "98", 1, pmbus_revision),
+        ("TPS546E25 U22 VOUT_MODE", 0x0d, "20", 1, tps546_vout_mode),
+        ("TPS546E25 U22 PHASE", 0x0d, "04", 1, tps546_phase(0)),
+        ("TPS546E25 U22 STACK_CONFIG", 0x0d, "d6", 1, tps546_stack(0)),
+        ("TPS546E25 U2 IC_DEVICE_ID", 0x1d, "ad", 7, tps546_device_id),
+        ("TPS546E25 U2 IC_DEVICE_REV", 0x1d, "ae", 2, tps546_device_rev),
+        ("TPS546E25 U2 PHASE", 0x1d, "04", 1, tps546_phase(1)),
+        ("TPS546E25 U2 STACK_CONFIG", 0x1d, "d6", 1, tps546_stack(1)),
     ], need="J67 and J68 are jumpered 1-2, the MCU on the PMIC bus",
         maybe={0x49: "TPS628681 U51", 0x41: "TPS628682 U52"},
         speeds=I2C_SPEEDS, speed=1),  # the PMICs take 3.4 MHz, the bus runs at 100 kHz
@@ -4283,7 +4518,32 @@ ATLANTIS_SLT = [
               ("TPS628681", 0x49, "05", tps62868_status, False),
               ("TPS628682", 0x41, "05", tps62868_status, False),
               ("TPS546E25 U22", 0x0d, "78", tps546_status, False),
-              ("TPS546E25 U2", 0x1d, "78", tps546_secondary, False)]),
+              ("TPS546E25 U2", 0x1d, "78", tps546_secondary, False)],
+              # The readings. The TPS546E25s measure: input (LINEAR11, 31.25 mV), output (ULINEAR16 at
+              # VOUT_MODE's -9), the current through their own low-side FET (LINEAR11; with no SoC the
+              # load is the caps') and their controller die (LINEAR11, 0.25 C); READ_IOUT, READ_VIN and
+              # READ_TEMPERATURE_1 are per phase, so U2 is read at its own address for its own. VOUT_COMMAND
+              # is the target from U22's VSEL strap, 7.32K for 0.8 V. The TPS62868s measure nothing; their
+              # VOUT registers are the targets, VID low through the VSET resistor picking register 1, the
+              # start-up voltage from 56.2K (0.80 V, 0x49) and 86.6K (2 x 0.90 V, 0x41), Table 8-1
+              telemetry=[
+                  Gauge("VCORE U22 input", 0x0d, "88", 2, linear11, "V", (11.4, 12.6), (11.4, 12.6)),
+                  Gauge("VCORE U22 target", 0x0d, "21", 2, tps546_vout, "V", (0.76, 0.84), (0.76, 0.84)),
+                  Gauge("VCORE U22 output", 0x0d, "8b", 2, tps546_vout, "V", (0.76, 0.84), (0, 0.1),
+                        soft={"off": "the output, with no load, can take a while to fall"}),
+                  Gauge("VCORE U22 current", 0x0d, "8c", 2, linear11, "A"),
+                  Gauge("VCORE U22 die", 0x0d, "8d", 2, linear11, "C", (0, 85), (0, 85)),
+                  Gauge("VCORE U2 input", 0x1d, "88", 2, linear11, "V", (11.4, 12.6), (11.4, 12.6)),
+                  Gauge("VCORE U2 output", 0x1d, "8b", 2, tps546_vout, "V"),
+                  Gauge("VCORE U2 current", 0x1d, "8c", 2, linear11, "A"),
+                  Gauge("VCORE U2 die", 0x1d, "8d", 2, linear11, "C", (0, 85), (0, 85)),
+                  Gauge("PCIE_0V8 U51 VOUT register 1", 0x49, "01", 1, tps62868_vout(1), "V", (0.795, 0.805),
+                        stages=("on",), soft={"on": "the datasheet does not say register 1 reads back the start-up voltage"}),
+                  Gauge("PCIE_0V8 U51 VOUT register 2", 0x49, "02", 1, tps62868_vout(1), "V", stages=("on",)),
+                  Gauge("PCIE_1V8 U52 VOUT register 1", 0x41, "01", 1, tps62868_vout(2), "V", (1.79, 1.81),
+                        stages=("on",), soft={"on": "the datasheet does not say register 1 reads back the start-up voltage"}),
+                  Gauge("PCIE_1V8 U52 VOUT register 2", 0x41, "02", 1, tps62868_vout(2), "V", stages=("on",)),
+              ]),
           # The handshakes the MCU drives, at the ground legs of their dividers: the links into the shifters
           # are unfitted (R868, R869, R872 NONE), so PWR1_GD and PWR2_GD go through R864/R866 and R865/R867,
           # 200 R a leg, and OTP_PWRRDY through R870/R871, 470 R (sheets 46, 47), the MCU's 3.3 V halved;
