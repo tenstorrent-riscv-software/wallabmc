@@ -979,8 +979,9 @@ Bring-up checklist
    that PB9 follows PWR_OK. Check what it reads with the PSU in standby:
    step 1 requires it low before PS_ON, so a PSU that leaves PWR_OK open
    in standby fails ``power on`` the same way as no PSU.
-#. Read the PHY ID at MDIO addresses 0 and 1 and fix ``reg`` on
-   ``eth_phy`` if needed; measure U25 pin 1 to learn BASIC vs ENHANCED mode.
+#. Read the PHY's line in the boot log, ``PHY (1) ID ...`` or ``No PHY
+   found at address 1``, and fix ``reg`` on ``eth_phy`` if needed;
+   measure U25 pin 1 to learn BASIC vs ENHANCED mode.
 #. Confirm J44 sections 6/7/8, J47/J49 and the R930-R933 fit.
 #. Start Y13 with ``clock lse`` on a test build, which times its start
    and measures it with the RTC left on LSI; ``clock lse high`` tries

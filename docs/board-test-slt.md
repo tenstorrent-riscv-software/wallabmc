@@ -79,7 +79,9 @@ and `PASS` (BMC's admin password):
 scripts/bringup/board-test.py --status slt-7.json -p PASS -k BMC
 ```
 
-The steps below use `--tty TTY`; `-p PASS -k BMC` works in its place.
+The steps below use `--tty TTY`; `-p PASS -k BMC` works in its place. A run
+over the network shows that the BMC's Ethernet works; if it gets no network,
+see [Troubleshooting](#troubleshooting).
 
 **1. Non-destructive tests.**
 
@@ -126,3 +128,14 @@ For holding the slot or the flash for a meter, and for the full SD and flash
 validation in one run, use `scripts/bringup/test-sd.py` and
 `scripts/bringup/test-nor.py` as [sd-slt.md](sd-slt.md) and
 [nor-slt.md](nor-slt.md) describe.
+
+## Troubleshooting
+
+**No network.** The BMC's boot log on the console names the PHY address it
+uses. `PHY (1) ID ...` is the PHY answering; `PHY (1) is down` after it is no
+link: check the cable on J20. `No PHY found at address 1` is nothing answering:
+older revisions of the DP83826E datasheet give its default address as 0. Set
+`reg = <0x00>` on `eth_phy` (and name it `ethernet-phy@0`) in
+`boards/tenstorrent/common/atlantis_mcu.dtsi`, then build and flash again. If
+nothing answers at 0 either, check the PHY's supply, its reset (PE3) and its
+MDIO lines (PA2 and PC1).

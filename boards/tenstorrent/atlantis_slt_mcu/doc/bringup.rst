@@ -43,8 +43,9 @@ Without a SoC
 =============
 
 #. Network: a link and an address prove the PHY's MDIO address (1, per
-   SNLS647I rev I). ``No PHY found`` in the log means it is 0: change
-   ``reg`` on ``eth_phy``.
+   SNLS647I rev I). Otherwise read the boot log: ``No PHY found at address
+   1`` means it is 0, so change ``reg`` on ``eth_phy`` ("Troubleshooting" in
+   ``docs/board-test-slt.md``).
 #. ``board-test.py --skip eeprom,sd,nor``: pins, muxes, switches, I2C
    buses, JTAG and UART loops, MCU reset, and the power sequence with the
    PMICs read at each stage and TJ_MAX tripped from the SoC side. With
