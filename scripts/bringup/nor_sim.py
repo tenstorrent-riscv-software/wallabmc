@@ -10,7 +10,9 @@ endpoints, on 127.0.0.1 only and over plain HTTP, over a flash that it
 keeps in RAM or in a file, and the nor commands of the BMC's shell on a
 pseudo-terminal that is its console. scripts/bringup/run_nor_selftest.py
 runs the test against it. docs/nor-slt.md, "Try it without a board", says
-more.
+more. It also answers what scripts/bringup/board-test.py asks a board
+first, vpd show and gpio devices: scripts/bringup/run_board_selftest.py
+runs that script's nor group against it.
 
 It does not run the firmware, which is tested on QEMU by
 scripts/run_qemu_ci.py and scripts/run_qemu_nor.py. src/nor.c is the

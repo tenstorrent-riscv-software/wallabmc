@@ -83,6 +83,8 @@ scripts/bringup/board-test.py --batch --insecure http://192.168.1.5
 scripts/bringup/board-test.py --tty /dev/ttyUSB2
 scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only uart --far-tty USB/Host=/dev/ttyUSB6 --far-tty USB/RCPU=/dev/ttyUSB5
 scripts/bringup/board-test.py --status slt-7.json --insecure http://192.168.1.5
+scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only sd,nor --insecure http://192.168.1.5
+scripts/bringup/board-test.py --batch --overwrite sd,nor --insecure http://192.168.1.5
 scripts/bringup/board-test.py --list
 ```
 
@@ -102,7 +104,17 @@ address is taken as https when port 443 answers and as http when port
 network in the clear, which the console UART, `--tty`, does not. A
 build that serves HTTPS is taken as https, with `-k` to skip the
 certificate check, but the script needs the test variant's `gpio` shell
-and exits at the start without it.
+and exits at the start without it. The `sd` and `nor` groups send
+images to the BMC's address, so the address may be given beside `--tty`:
+the shell is then on the console, and the address, with the password,
+is for the images alone. With both, the script holds the BMC UUID that
+`vpd show` printed against the one that the address gives, before
+anything is sent, so that no image goes to another board. The name of
+a BMC that is reached over http is looked up once, and the shell and
+the images go to the address it gave. An https name is looked up by
+each connection, which checks the certificate against it unless `-k`
+is given: where more than one BMC answers to such a name, give the
+address.
 
 The board is read from the BMC board target that `vpd show` prints, or
 given with `--board` when that is not one the script knows. `--far-tty`
@@ -130,12 +142,14 @@ separated list of them:
 | `uart` | With a host console's UART looped at its shifter's 1.8 V pins, TX connected to RX, has `console loop` send 4 KiB, as 16 patterns of 256 bytes, and read it back at each baud rate from 9600 or 115200 to 6 Mbaud: the devicetree's rate must work, the rest say where the path gives out, and a closing line says the highest rate it held. Then, with the same loop and the `UART` mux on `USB` and on `Header`, sends 4 KiB out of a tty on the machine running the script, the SoC-side bridge's channel or a serial cable on the header, and reads it back there at each rate up to 3 Mbaud: the halves of the mux a loopback through the BMC never crosses. Then, with the mux put on `BMC`, nothing must come back: the mux switches. Each tty is named with `--far-tty`; without it the operator opens the tty in a terminal, with local echo off, and says whether typed characters come back, on the route and then off it. Last, with the two consoles connected to each other, TX to the other's RX, sends from each and reads back on the other at each rate: a receiver against the other transmitter's clock, which a loopback never is, so a baud rate off on one UART shows. | A connection, with the bridge on J71 and a serial cable, then two connections |
 | `reset` | Has the operator press the MCU's reset button while it watches the uptime: the shell must go away, and come back, over the console or the network alike, with an uptime shorter than the wait. Runs after the rest, the shell being lost and found again, and only with auto power-on off in the BMC's configuration, since a BMC that boots with it on powers the host on. | The button |
 | `power` | Reads the host reset, the power goods and the handshakes with the host off, then runs `power on`: the sequencer's step log must name every rail in order, and is timed; the pins are read again, and the PMICs' status registers, the MPM54304's power good a buck and the TPS62868s' fault flags; the operator measures the handshakes at the SoC's balls and PG_PH1 at the MCU; the operator grounds TJ_MAX at its SoC side, where the shifter's pull-up holds it high with no SoC, and then drives it high, the rising edge of which must power the host off, or `power off` runs; the pins and PMICs are read once more, and the host is powered off at the end whichever stage fails. Needs 12 V, J17 at 2-5 and the socket empty, or a SoC meant to run. | The confirmation, the PMIC jumpers, a 1.8 V drive on TJ_MAX |
+| `sd` | Through the BMC's card writer, with a card in slot S2. Probes the card three times with `sd probe` in the shell: each time the BMC brings the slot's rails up with the host in reset, reads card detect, turns the mux, initialises the card and reads its first sector. Has the card taken out and put back: with it out the job must stop at card detect, with it back the card must initialise again. Writes a megabyte of each of six data patterns and then 64 MiB that name themselves, each sent to the BMC's address with `scripts/sd-write.py` and read back by the BMC; `scripts/bringup/test-sd.py --check-card` compares that card in another reader. **Everything on the card is overwritten**: the check asks for the word `yes` first. | A card that may be overwritten, taken out and put back; `yes` |
+| `nor` | Through the BMC's boot flash writer. Probes the flash three times with `nor probe`: the mux turns to the BMC, and the flash must answer as the board's part each time. Then four passes over every sector with `scripts/nor-write.py`, each read back by the BMC: `00`; data that differs in every page; the same data again, when nothing must have to be written; and `ff`, which leaves the flash blank. The check ends at the first sector that does not read back. **The whole boot flash is overwritten**, and nothing saves it first: the check asks for the word `yes`. | `yes` |
 
 A check that needs a host rail with the host off, the SoC-side level
 shifters' DVDD_1V8 or the SD slot's DVDD_3V3, has the script hold the
 power sequence up to step 3 with `power hold MPM54304_EN`, the host in
 reset, as the SD writer borrows them; the rails are released before the
-`power` and `reset` groups and at the end; a check that is all hands is
+`power`, `sd`, `nor` and `reset` groups and at the end; a check that is all hands is
 skipped by `--batch` before the rails are held for it. The host reads as
 off meanwhile, and power on and off are refused, as for any borrower;
 before the first hold the script exits unless `power state` says off, so
@@ -143,6 +157,55 @@ before the first hold the script exits unless `power state` says off, so
 not finish left held, which the host reads as off through. The checks
 run in that order in the table, the PMIC bus read before the hold, with
 its bucks off.
+
+The `sd` and `nor` groups go through the BMC's two writers. They are the
+board tests of [sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md) in
+this script's form: those pages stay the procedure for a first board,
+and each says which of its steps these checks are. A job of a writer
+takes the host power lockout itself, so the rails the script holds are
+released first, and the card writer brings the slot's rails up for each
+job. A check that finds a job in its writer, a hold typed in the shell
+or a write from elsewhere, asks it to stop and says so: do not run these
+groups on a BMC through which somebody is writing. The first check of a
+group to run asks whether the BMC may start its jobs, and a `y` or an
+`n` holds for the group in that run: a board's first probe waits for the
+answers to "Questions to ask first" of the group's page, which each
+heading names. Each group's check that writes then asks for the word
+`yes`, typed out at a terminal, where every other question takes one
+key. `--overwrite sd,nor` says both on the command line, and `--batch`
+runs neither group without it.
+
+The images go to the BMC's address with `scripts/sd-write.py` and
+`scripts/nor-write.py`: over `--tty` alone the probes and the card
+detect check run, and the two that send them are skipped until the
+address is given too. A probe check that fails keeps its group's check
+that writes out of that run, but for a flash that only the first probe
+missed. The flash's check that writes probes once more before its first
+pass, in a run without the probe check too, and writes to no other part
+than the board's. Behind a failed probe of the card the card detect
+check still runs where the BMC's words were `no card` or `card init
+failed`, which that check can say more about, and behind any other
+nothing more of the group runs. A line that fails has the BMC's words,
+where they are explained, `--explain NAME` of `test-sd.py` or
+`test-nor.py` or the test of `test-nor.py` that goes on behind a sector
+that does not read back, and what the BMC logged. Ctrl-C in the middle
+of a write ends the BMC's job before the run stops.
+
+The status file says which checks passed, not what the card and the
+flash hold now: after their checks the card holds test data and the
+flash is blank, or holds part of the test data where its check failed or
+was stopped, so write both again before the SoC boots from them. The two
+groups come after `power`, so that no check of the same run powers the
+host on over a flash that they have left blank; before a later run that
+takes `power`, write the boot images or leave `power` out. On a board
+whose SoC has run since the board got its power, answer `n` for the
+flash, cycle the board's power, and take its checks in a run of their
+own, `--only nor`; with auto power-on enabled the SoC starts again at
+that power-up, so disable it first, `config host auto_poweron disable`.
+The two groups are in the SLT's table alone: the stand-in of
+[sd-nucleo.md](sd-nucleo.md) and [nor-nucleo.md](nor-nucleo.md), whose
+flash is another part, is the bench of `test-sd.py` and `test-nor.py`
+with `--nucleo`.
 
 Each check starts with a rule, a `Test:` line naming it, and a line
 for each thing the operator does, in order; each of its steps ends with
@@ -206,10 +269,15 @@ PASS: input PC13 reads 1 while B1 is held.
 What it does not cover: the rails' voltages, which the `power` group
 sees only through the power goods and the PMICs' status registers (the
 bring-up checklist in the board's `doc/hardware.rst` has the meter
-steps); the SD card path, which `scripts/bringup/test-sd.py` brings up
-([docs/sd-slt.md](sd-slt.md)), though the slot's mux and the card
-detects are read here; the boot flash, which `scripts/bringup/test-nor.py`
-validates through the writer ([docs/nor-slt.md](nor-slt.md)); the
+steps); what the `sd` and `nor` groups leave to
+[sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md) and their tests:
+the slot and the flash held for a meter, with the readings of their
+first step, the meter after the card's probes, the flash probed after
+each of three resets of the BMC, the scope during the flash's tests
+and its test `client`, host power on refused during a job, the card
+read in another reader, the flash's data across a power cycle, the pass
+that goes on behind a sector that does not read back, and the SoC
+reading the card and booting from the flash; the
 straps and jumpers with no path to the MCU, the SLT's J42 boot mode
 among them; the Ethernet, which the BMC being reachable shows, but not
 its speed, errors or MAC; and anything past the MCU's pins.
@@ -246,6 +314,8 @@ i2c speed i2c2 3                   # 1 MHz; 1 is 100 kHz, 2 is 400 kHz (the devi
 i2c write i2c2 49 02 00 00         # TMP117 high limit to 0 C: PD3 asserts within a second
 i2c write i2c2 49 02 60 00         # and back to 192 C; i2c read i2c2 49 01 2 clears the flags
 nor hold 300                       # the flash's mux at the BMC for five minutes, for a meter: nor-slt.md's first step
+sd probe                           # slot S2's rails up with the host in reset, the card initialised, its first sector read
+nor probe                          # the flash's mux at the BMC, its ID and size read; sd status and nor status say more
 jtag loop Ascalon tdi 1000         # TDI jumpered to TDO: bits, wrong ones, time
 console loop Host 3000000 256 Host 16   # TX jumpered to RX: 16 x 256 bytes sent and back at 3 Mbaud
 console loop Host 115200 64 RCPU   # Host TX connected to RCPU RX: read back on the RCPU console

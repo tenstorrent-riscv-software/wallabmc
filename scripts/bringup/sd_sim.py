@@ -10,7 +10,10 @@ endpoints, on 127.0.0.1 only and over plain HTTP, over a card that it
 keeps in RAM or in a file, and the sd commands of the BMC's shell on a
 pseudo-terminal that is its console. scripts/bringup/run_sd_selftest.py
 runs the test against it. docs/sd-slt.md, "Try it without a board", says
-more.
+more. It also answers what scripts/bringup/board-test.py types around its
+sd checks: vpd show, gpio devices, gpio conf, gpio get, power hold and
+power release. scripts/bringup/run_board_selftest.py runs that script
+against it.
 
 It does not run the firmware, which is tested on QEMU by
 scripts/run_qemu_ci.py and scripts/run_qemu_sd.py. src/sd.c is the

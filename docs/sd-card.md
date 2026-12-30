@@ -406,4 +406,6 @@ which adds, among others, the only case for the fault `busy`; its
 simulated board does. The simulated board was written from the same
 reading of `src/sd.c` as the test and knows nothing of a real board's
 wiring or timing, and no self-test can say that an explanation is
-true.
+true. `scripts/bringup/board-test.py` drives the same simulated board
+for its `sd` group: after a change to `sd_sim.py` or to that group, run
+`scripts/bringup/run_board_selftest.py` as well.

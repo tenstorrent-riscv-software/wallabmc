@@ -379,7 +379,9 @@ buses and what answers on them, the TMP117's alert made and seen, the
 JTAG chains and host console UARTs looped at the socket and the UARTs
 wired to each other, the muxes' USB and header routes looped from the
 bench PC, the host power sequence with the PMICs' view of it, the MCU's
-die temperature and its reset button. It
+die temperature and its reset button, and, through the BMC's two
+writers, the SD card slot and the boot flash, which it overwrites once
+it has been told that it may. It
 needs the BMC built as its ``test`` board variant, which adds Zephyr's
 ``gpio``, ``i2c`` and ``kernel`` shells and commands of its own. See
 [Board validation](docs/board-test.md).
@@ -484,6 +486,10 @@ serial console, where the test types the shell's ``sd`` commands:
 scripts/bringup/test-sd.py -k --tty <tty> <bmc> hold
 ```
 
+``scripts/bringup/board-test.py`` has the procedure's probe and most
+tests of the procedure's validation as its group ``sd``, with the rest
+of a board's checks. The procedure says which, and what stays its own.
+
 ### Writing the boot flash
 
 The BMC can write an image to the host's boot flash while the host is
@@ -553,6 +559,10 @@ serial console, where the test types the shell's ``nor`` commands:
 ```
 scripts/bringup/test-nor.py -k --tty <tty> <bmc> hold
 ```
+
+``scripts/bringup/board-test.py`` has the procedure's probe and most
+tests of the procedure's validation as its group ``nor``, with the rest
+of a board's checks. The procedure says which, and what stays its own.
 
 ## Contributing
 
