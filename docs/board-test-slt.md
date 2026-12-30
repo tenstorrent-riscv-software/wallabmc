@@ -90,6 +90,16 @@ scripts/bringup/board-test.py --status slt-7.json --tty TTY --skip eeprom,sd,nor
 This skips the tests of the EEPROM, the SD card and the NOR flash, which can be
 long-running and overwrite data on those devices.
 
+Optional, to test the SoC side of the links with no SoC (needs
+`pyftdi`; the options are in [board-test.md](board-test.md)):
+
+- `--ftdi U73A=URL --ftdi U73B=URL` lets the script drive the SoC-side
+  USB bridge's lines itself.
+- `--far-tty BMC/Host=DEV` puts a 1.8 V serial adapter at the Host
+  console's pads, for both directions.
+- `--far-i2c i2c1=URL` puts a 1.8 V FTDI I2C master at U67, for the
+  SoC I2C link.
+
 **2. EEPROM, SD card, NOR flash.**
 
 These run the tests skipped in step 1. Data on the SD card in slot S2, the whole

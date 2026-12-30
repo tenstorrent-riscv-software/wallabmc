@@ -47,7 +47,9 @@ Without a SoC
    ``reg`` on ``eth_phy``.
 #. ``board-test.py --skip eeprom,sd,nor``: pins, muxes, switches, I2C
    buses, JTAG and UART loops, MCU reset, and the power sequence with the
-   PMICs read at each stage and TJ_MAX tripped from the SoC side.
+   PMICs read at each stage and TJ_MAX tripped from the SoC side. With
+   ``--ftdi``, ``--far-tty`` and ``--far-i2c`` it also tests the SoC side of
+   the links with no SoC (quick start, step 1).
 #. ``board-test.py --only eeprom,sd,nor``: the identity EEPROM's last four
    bytes, slot S2 and the whole boot flash are overwritten. Answer "Questions
    to ask first" in ``docs/sd-slt.md`` and ``docs/nor-slt.md`` before the
