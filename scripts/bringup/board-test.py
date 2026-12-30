@@ -17,8 +17,9 @@ console UART:
 
 The checks are in groups. Those the MCU can do by itself run unattended:
 the levels of its inputs, the select lines of each mux read back on every
-route, a scan of each I2C bus and a read of the devices on it, and
-the LSE crystal started and measured. The rest
+route, a scan of each I2C bus and a read of the devices on it, the
+HSE crystal measured against this computer's clock and the LSE crystal
+against HSE. The rest
 need hands, or a word: a DIP switch section to flip while the MCU reads
 its line, a pin the MCU drives while a meter is on its test point, a
 jumper between two pins, a line driven from the USB bridge. Each of those
@@ -63,6 +64,7 @@ import re
 import signal
 import socket
 import ssl
+import subprocess
 import sys
 import termios
 import threading
@@ -113,6 +115,11 @@ LSE_STARTED = re.compile(r"^LSE: (?:started in (\d+) ms|running already), drive 
 LSE_STUCK = re.compile(r"^LSE: not started within (\d+) ms, drive (\S+)$")
 LSE_MEASURED = re.compile(r"^LSE: (\d+\.\d+) Hz, ([+-]\d+\.\d) ppm, against HSE, TIM5 at (\d+) Hz$")
 UPTIME = re.compile(r"^Uptime: (\d+) ms$")  # what "kernel uptime" prints
+# The HSE check: the uptime read this many times at each end, the quickest read kept; the wait
+# between the ends, as long as the reads need for an uncertainty of HSE_TARGET ppm, within HSE_WAIT s
+HSE_READS = 8
+HSE_TARGET = 20
+HSE_WAIT = (60, 300)
 AUTO_POWERON = re.compile(r"^Host auto poweron: (\d+)$")  # a line of "config show"
 SAVED_POWERON = re.compile(r"^host_auto_poweron: (.*)$")  # its line of "config show -f"
 RESET_WAIT = 15  # seconds for the operator to press the reset button once asked
@@ -157,7 +164,7 @@ def log_entry(line):
     return h * 3600 + mi * 60 + s + ms / 1000 + us / 1e6, m.group("module"), m.group("msg")
 
 
-KINDS = ("read", "sensor", "clock", "mux", "switch", "drive", "loop", "external", "i2c", "eeprom", "jtag", "uart",
+KINDS = ("clock", "read", "sensor", "mux", "switch", "drive", "loop", "external", "i2c", "eeprom", "jtag", "uart",
          "power", "sd", "nor", "reset")
 SCOPE_CHANNELS = 4  # an oscilloscope's channels, unless --scope-channels says
 
@@ -220,6 +227,17 @@ class Sensor:
     what: str
     low: float
     high: float
+
+
+@dataclass
+class Hse:
+    """The HSE crystal, which clocks the core, every timer, the UARTs and the BMC's uptime, measured
+    as the uptime's drift against this computer's clock over minutes, judged to within ppm, the
+    crystal's tolerance with room. Every frequency the BMC measures, LSE's too, is against HSE:
+    this goes first. This computer's clock is as good as NTP keeps it, a few ppm."""
+
+    name: str
+    ppm: float
 
 
 @dataclass
@@ -1020,14 +1038,17 @@ class Shell:
             raise LinkLost(f"the shell that came back is not that of the BMC with UUID {self.uuid}: "
                            f"vpd show there says {' / '.join(vpd) or 'nothing'}")
 
-    async def run(self, cmd, timeout=CMD_TIMEOUT, meanwhile=None, ready=None):
+    async def run(self, cmd, timeout=CMD_TIMEOUT, meanwhile=None, ready=None, flush=True):
         """Send cmd and return its output lines: without the echo, the prompt, the log lines that
         share the channel, and the escape sequences. None sends nothing and waits for a prompt.
+        flush False leaves out the wait for the shell to go quiet first, for a caller that has had
+        it already and times the command.
         meanwhile is awaited once the command has gone, before its answer is read: what the far
         end does while the command runs; with ready, a pattern, once the command has printed a line
         that matches it, and not at all if it never does."""
         if cmd is not None:
-            await self.flush()
+            if flush:
+                await self.flush()
             await self.link.send(cmd + "\n")
         if meanwhile is not None and ready is None:
             await meanwhile
@@ -1458,6 +1479,9 @@ class Tester:
         self.off = {}  # group -> why the rest of its checks are skipped in this run
         self.unfit = {}  # group -> why its check that writes is not run: this run's probe check did not pass
         self.down = False  # fill() has lost the shell: it waits for the shell to come back, or gave up
+        self.hse_ppm = None  # HSE's error in ppm, once the hse check has measured it closely enough in this run
+        self.hse_measured = False  # whether the hse check measured it at all
+        self.hse_within = 0.0  # the +/- ppm of hse_ppm
 
     async def start(self):
         """Rails a run that was killed left held, released before the idle readings, which the host
@@ -1584,6 +1608,53 @@ class Tester:
         else:
             self.report("FAIL", "sensor", c.name, f"reads {value:g} C, outside {c.low:g} to {c.high:g}")
 
+    async def uptime_read(self):
+        """The BMC's uptime against this computer's clock: of HSE_READS reads, the one with the
+        quickest round trip, as (uptime in s, this computer's time at the middle of the read, the
+        round trip in s)."""
+        best = None
+        for _ in range(HSE_READS):
+            await self.sh.flush()  # its 20 ms of quiet outside the time: the round trip is the command's
+            before = time.monotonic()
+            up = await self.uptime(flush=False)
+            after = time.monotonic()
+            if best is None or after - before < best[2]:
+                best = (up, (before + after) / 2, after - before)
+        return best
+
+    async def hse(self, c):
+        """The uptime read twice, minutes apart, against this computer's clock, which NTP disciplines:
+        the uptime's drift is HSE's error. The uptime was read at some instant within the read's round
+        trip, and is in whole ms, so each end is known to half its round trip and 1 ms."""
+        up0, t0, trip0 = await self.uptime_read()
+        wait = min(max((trip0 + 0.002) / (HSE_TARGET * 1e-6), HSE_WAIT[0]), HSE_WAIT[1])
+        print(f"  .. measuring {c.name} against this computer's clock: {wait:.0f} s", flush=True)
+        await asyncio.sleep(wait)
+        up1, t1, trip1 = await self.uptime_read()
+        took = t1 - t0
+        if up1 <= up0:
+            raise CheckError(f"the BMC's uptime went from {up0:.3f} s to {up1:.3f} s: it reset during the measurement")
+        ppm = ((up1 - up0) / took - 1) * 1e6
+        within = ((trip0 + trip1) / 2 + 0.002) / took * 1e6
+        ntp = await asyncio.to_thread(ntp_said)
+        said = (f"runs {ppm_num(abs(ppm))} +/- {ppm_num(within)} ppm {'slow' if ppm < 0 else 'fast'}, measured over a "
+                f"{took:.0f} second interval against this computer's clock. {ntp}")
+        slow = (". The reads are quicker on the console, with --tty"
+                if min(trip0, trip1) > 0.01 and not isinstance(self.sh.link, TtyLink) else "")
+        self.hse_measured = True
+        if within <= c.ppm:  # known well enough to take out of what is measured against it
+            self.hse_ppm, self.hse_within = ppm, within
+        # Judged only where the uncertainty cannot change the verdict, either way
+        if abs(ppm) - within > c.ppm:
+            self.report("FAIL", "clock", c.name, f"{said}Outside the {c.ppm:g} ppm limit: check the crystal or its "
+                        "load capacitors. This clock runs Zephyr's time systems")
+        elif abs(ppm) + within <= c.ppm:
+            self.report("PASS", "clock", c.name, f"{said}Within the {c.ppm:g} ppm limit")
+        elif within > c.ppm:
+            self.report("SKIP", "clock", c.name, f"{said}Too uncertain to judge against the {c.ppm:g} ppm limit{slow}")
+        else:
+            self.report("SKIP", "clock", c.name, f"{said}Too near the {c.ppm:g} ppm limit to judge{slow}")
+
     async def lse(self, c):
         """Start the crystal and measure it, each reported on its own, with the RTC's clock."""
         cmd = f"clock lse {c.drive} {c.timeout}"
@@ -1608,9 +1679,24 @@ class Tester:
             return
         hz, ppm = measured.group(1), float(measured.group(2))
         said = f"runs at {hz} Hz, {ppm_off(ppm)} against HSE. "
-        self.report("PASS" if abs(ppm) <= c.ppm else "FAIL", "clock", c.name, said + (
-            f"Within the {c.ppm:g} ppm limit" if abs(ppm) <= c.ppm else
-            f"Outside the {c.ppm:g} ppm limit: check the crystal or its load capacitors"))
+        within = 0.0  # what HSE's own error, taken out, leaves uncertain
+        if self.hse_ppm is not None:  # HSE's own error taken out: the crystal's against true time
+            ppm = (1 + ppm * 1e-6) * (1 + self.hse_ppm * 1e-6) * 1e6 - 1e6
+            within = self.hse_within
+            said += (f"With HSE's own error, measured in this run, taken out: {ppm_num(abs(ppm))} +/- "
+                     f"{ppm_num(within)} ppm {'slow' if ppm < 0 else 'fast'}. ")
+        elif self.hse_measured:
+            said += "HSE's own error was not known closely enough in this run to take out. "
+        else:
+            said += "HSE itself was not measured in this run. "
+        # Judged, as HSE is, only where HSE's uncertainty cannot change the verdict
+        if abs(ppm) - within > c.ppm:
+            self.report("FAIL", "clock", c.name, f"{said}Outside the {c.ppm:g} ppm limit: check the crystal or its "
+                        "load capacitors")
+        elif abs(ppm) + within <= c.ppm:
+            self.report("PASS", "clock", c.name, f"{said}Within the {c.ppm:g} ppm limit")
+        else:
+            self.report("SKIP", "clock", c.name, f"{said}Too near the {c.ppm:g} ppm limit to judge")
 
     async def mux_lines(self, c):
         """Route the mux everywhere it goes, and have the select lines read at the mux, or read
@@ -3601,12 +3687,12 @@ class Tester:
             self.report("FAIL", "reset", what, f"the BMC is up {up:.0f} s, longer than the {since:.0f} s since Enter: "
                         "not reset")
 
-    async def uptime(self):
-        """The BMC's uptime in seconds, from the kernel shell."""
-        line = await self.sh.value("kernel uptime")
-        m = UPTIME.match(line)
+    async def uptime(self, flush=True):
+        """The BMC's uptime in seconds, from the kernel shell; flush as Shell.run() takes it."""
+        out = await self.sh.run("kernel uptime", flush=flush)
+        m = UPTIME.match(out[0]) if len(out) == 1 else None
         if m is None:
-            raise CheckError(f"kernel uptime: {line}")
+            raise CheckError(f"kernel uptime: {' / '.join(out) or 'no answer'}")
         return int(m.group(1)) / 1000
 
     def missing(self, check):
@@ -3653,7 +3739,7 @@ class Tester:
 HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, EepromWrite, JtagLoop, UartLoop, UartCross, Scope, Reset,
               CardDetect, I2cLoop, I2cLoopTarget)
 
-KIND_OF = {Read: "read", Sensor: "sensor", Lse: "clock", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
+KIND_OF = {Read: "read", Sensor: "sensor", Hse: "clock", Lse: "clock", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
            I2cBus: "i2c", I2cAlert: "i2c", I2cFar: "i2c", Eeprom: "eeprom", EepromWrite: "eeprom", JtagLoop: "jtag",
            UartLoop: "uart",
@@ -3661,11 +3747,26 @@ KIND_OF = {Read: "read", Sensor: "sensor", Lse: "clock", MuxLines: "mux", Switch
            CardProbe: "sd", CardDetect: "sd", CardWrite: "sd", FlashProbe: "nor", FlashWrite: "nor", I2cLoop: "i2c",
            I2cLoopTarget: "i2c"}
 # The Tester method that runs a check, where it is not the group's name
-METHOD = {Lse: "lse", MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
+METHOD = {Hse: "hse", Lse: "lse", MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
           EepromWrite: "eeprom_write", Scope: "scope", UartCross: "uart_cross", UartPath: "uart_path",
           UartFar: "uart_far", CardProbe: "card_probe", CardDetect: "card_detect", CardWrite: "card_write",
           FlashProbe: "flash_probe", FlashWrite: "flash_write", I2cLoop: "i2c_loop",
           I2cLoopTarget: "i2c_loop_target"}
+
+
+def ntp_said():
+    """What this computer's clock is worth, which the HSE check is against: NTP's word through
+    timedatectl as a sentence and a space, or nothing where it cannot say."""
+    try:
+        sync = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
+                              text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if sync == "yes":
+        return "This computer's clock is NTP-synchronised. "
+    if sync == "no":
+        return "This computer's clock is not NTP-synchronised, and may be tens of ppm off itself. "
+    return ""
 
 
 def ppm_num(ppm):
@@ -3696,6 +3797,8 @@ def title(check):
         return f"input {named(check.pin)}{pull}, " + ("reported" if check.expect is None else f"expected {check.expect}")
     if isinstance(check, Sensor):
         return f"sensor {check.name}"
+    if isinstance(check, Hse):
+        return f"crystal {check.name} against this computer's clock"
     if isinstance(check, Lse):
         return f"LSE crystal {check.name} started and measured"
     if isinstance(check, MuxLines):
@@ -3938,6 +4041,10 @@ HOLD3 = "MPM54304_EN"
 # are for the host off, slot S2 empty and nothing on the headers: the SoC-side shifters are unpowered
 # then, so the lines through them say nothing until the host rails are up.
 ATLANTIS_SLT = [
+    # First: Y12, the 8 MHz HSE crystal, which every time and frequency the BMC measures is against,
+    # against this computer's clock; then Y13, 32.768 kHz, against Y12
+    Hse("Y12 (HSE)", 50),
+    Lse("Y13", 100),
     Read(Pin("PD10", "STM32_ID0"), 0, "board ID strap, low on the SLT"),
     Read(Pin("PD11", "STM32_ID1"), 0, "board ID strap, low on the SLT"),
     Read(Pin("PD3", "Sensor_ALERT"), 0, "TMP117 alert, active low, 4.7K pull-up: 0 is no alert", flags="l"),
@@ -3959,8 +4066,6 @@ ATLANTIS_SLT = [
     Read(Pin("PC13"), 1, "not connected, follows the pull-up", flags="u"),
     Read(Pin("PC13"), 0, "not connected, follows the pull-down", flags="d"),
     Sensor("die temperature", "the STM32's own sensor", 0, 80),
-    # Y13, 32.768 kHz, against Y12, the 8 MHz HSE crystal
-    Lse("Y13", 100),
     # The select lines, as the gpio-mux controllers and wallabmc,mux nodes in atlantis_wallabmc.dtsi,
     # read at the mux chips: the SN74CB3Q3253s' S0 is pin 14 and S1 pin 2, the same lines on each
     # chip of a chain, so the first chip of each; the TS3A27518Es' IN1 is pin 24, IN2 pin 14 and EN
@@ -4210,10 +4315,12 @@ ATLANTIS_SLT = [
 # The Nucleo F767ZI: Arduino header pins that WallaBMC leaves alone. D7 and D8 are the Atlantis
 # variant's UART mux, so they are left out of the loop.
 NUCLEO = [
+    # First, as on the SLT; HSE is the ST-LINK's 8 MHz, from its own crystal, on MCO
+    Hse("of the ST-LINK (HSE, through its MCO)", 50),
+    Lse("X2", 100),
     Read(Pin("PC13", "user button B1"), 0, "high while pressed, pull-down on the board", hold="B1", held=1,
          looks="the blue USER button"),
     Sensor("die temperature", "the STM32's own sensor", 0, 80),
-    Lse("X2", 100),
     Drive(Pin("PB14", "LD3"), "the red LED", high="on", low="off", do="Watch the red LED"),
     Drive(Pin("PE11", "D5"), "CN10 D5"),
     Drive(Pin("PE9", "D6"), "CN10 D6"),
@@ -4229,8 +4336,8 @@ NUCLEO = [
 ]
 
 # The Nucleo F767ZI as Atlantis: the Nucleo's checks with the variant's UART mux
-NUCLEO_ATLANTIS = NUCLEO[:2] + [MuxLines("UART", [Pin("PF12", "D8"), Pin("PF13", "D7")], {"BMC": 0, "USB": 1, "Header": 2},
-                                         at=("Arduino D8", "Arduino D7"))] + NUCLEO[2:-1] + [
+NUCLEO_ATLANTIS = NUCLEO[:4] + [MuxLines("UART", [Pin("PF12", "D8"), Pin("PF13", "D7")], {"BMC": 0, "USB": 1, "Header": 2},
+                                         at=("Arduino D8", "Arduino D7"))] + NUCLEO[4:-1] + [
     UartLoop("RCPU", ("CN9 PD5 (USART2 TX)", "CN9 PD6 (USART2 RX)"), 115200),
     UartCross("Host", "RCPU", (("CN10 D1 (USART6 TX)", "CN9 PD6 (USART2 RX)"),
                                ("CN9 PD5 (USART2 TX)", "CN10 D0 (USART6 RX)")), 115200),

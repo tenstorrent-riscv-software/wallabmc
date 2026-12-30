@@ -92,6 +92,9 @@ scripts/bringup/board-test.py --status slt-7.json --tty TTY --skip eeprom,sd,nor
 This skips the tests of the EEPROM, the SD card and the NOR flash, which can be
 long-running and overwrite data on those devices.
 
+It starts by measuring the BMC's 8 MHz clock against this computer's, which
+takes up to five minutes; run it with this computer's clock NTP-synchronised.
+
 Optional, to test the SoC side of the links with no SoC (needs
 `pyftdi`; the options are in [board-test.md](board-test.md)):
 
