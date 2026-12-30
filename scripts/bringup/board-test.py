@@ -266,11 +266,18 @@ class Watch:
 
 @dataclass
 class Loop:
-    """Two pins the operator connects: one drives, the other reads, then the other way."""
+    """Two pins the operator connects: one drives, the other reads, then the other way. With idle,
+    the pins reach the connection through level shifters whose pull-ups hold both lines at idle
+    while nothing drives them, stronger than the MCU's pulls: not connected, the other line must
+    stay at idle with one driven away from it; connected, it must follow with no pull; then the
+    connection is taken off."""
 
     a: Pin
     b: Pin
     ends: tuple  # where each is reached, (a's, b's)
+    idle: int | None = None  # the level shifters' pull-ups hold the lines at, where they do
+    via: str = ""  # the shifter between the pins and the connection, for the title
+    rails: str = ""
 
 
 @dataclass
@@ -1676,6 +1683,9 @@ class Tester:
         what = f"{c.a.name} and {c.b.name}"
         if not await self.hands("loop", what, f"With {c.ends[0]} and {c.ends[1]} not connected, press Enter"):
             return
+        if c.idle is not None:
+            await self.loop_shifted(c, what)
+            return
         for src, dst in ((c.a, c.b), (c.b, c.a)):
             got = []
             try:
@@ -1707,6 +1717,61 @@ class Tester:
                 self.report("PASS", "loop", dst.name, f"follows {src.name} high and low")
             else:
                 self.report("FAIL", "loop", dst.name, f"reads {got[0]} with {src.name} high and {got[1]} with it low")
+
+    async def loop_shifted(self, c, what):
+        """Loop through level shifters, whose pull-ups the MCU's pulls cannot beat: a line held at
+        idle by them, the other driven away from idle, then both ways connected, then released."""
+        away = 1 - c.idle
+        for src, dst in ((c.a, c.b), (c.b, c.a)):
+            try:
+                await self.sh.conf(dst, "i")
+                await self.sh.conf(src, "o")
+                await self.sh.set(src, away)
+                got = await self.sh.get(dst)
+            finally:
+                await self.pins_input(src, dst)
+            if got == c.idle:
+                self.report("PASS", "loop", dst.name, f"stays {c.idle} with {src.name} at {away}, not connected")
+            else:
+                self.report("FAIL", "loop", dst.name, f"reads {got} with {src.name} at {away}, not connected: shorted?")
+        if not await self.hands("loop", what, f"{connect(c.ends)}, then press Enter"):
+            return
+        try:
+            for src, dst in ((c.a, c.b), (c.b, c.a)):
+                got = []
+                try:
+                    await self.sh.conf(dst, "i")
+                    await self.sh.conf(src, "o")
+                    for level in (1, 0):
+                        await self.sh.set(src, level)
+                        got.append(await self.sh.get(dst))
+                finally:
+                    await self.pins_input(src, dst)
+                if got == [1, 0]:
+                    self.report("PASS", "loop", dst.name, f"follows {src.name} high and low{c.via and ' ' + c.via}")
+                else:
+                    self.report("FAIL", "loop", dst.name, f"reads {got[0]} with {src.name} high and {got[1]} with it "
+                                f"low{c.via and ' ' + c.via}")
+        finally:
+            # Not left on for the checks that follow; the operator's word for it, nothing to read it by
+            await self.put_back("loop", what, f"Take the connection between {c.ends[0]} and {c.ends[1]} off")
+
+    async def put_back(self, kind, what, restore):
+        """Have the operator put the board back after a check, asked again until it is: the checks
+        after it would run on the wrong connections. A Ctrl-C at the prompt, stdin closed, or a SIGINT
+        from elsewhere stops the run with a failure that says what is left. Run from a finally: no
+        return from here, which would swallow an exception on its way out."""
+        text = f"{restore}, then press Enter"
+        while True:
+            try:
+                if await self.ask(text) == "y":
+                    break
+            except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
+                # A second Ctrl-C, stdin closed, a SIGINT from elsewhere: quitting, with what is left said
+                self.report("FAIL", kind, what, f"not confirmed: {restore[0].lower() + restore[1:]}")
+                raise
+            text = (f"The run does not go on until the board is put back: {restore}, then press Enter, "
+                    "or Ctrl-C to stop the run")
 
     async def external(self, c):
         await self.sh.conf(c.pin, "i")
@@ -3455,7 +3520,7 @@ def title(check):
     if isinstance(check, Bench):
         return check.name
     if isinstance(check, Loop):
-        return f"GPIO {named(check.a)} and {named(check.b)} connected"
+        return f"GPIO {named(check.a)} and {named(check.b)} connected" + (f" {check.via}" if check.via else "")
     if isinstance(check, External):
         return f"input {named(check.pin)} driven from {check.bridge}"
     if isinstance(check, I2cBus):
@@ -3525,6 +3590,8 @@ def steps(check):
     elif isinstance(check, Loop):
         out.append(f"Leave {check.ends[0]} and {check.ends[1]} not connected until asked")
         out.append(f"{connect(check.ends)} when asked")
+        if check.idle is not None:
+            out.append("Take the connection off when asked")
     elif isinstance(check, External):
         out.append(f"Leave {check.where} undriven until asked")
         out.append(f"Drive {check.where} when asked, {check.how}, or name the channel with --ftdi {check.channel}=URL "
@@ -3780,8 +3847,14 @@ ATLANTIS_SLT = [
     Read(Pin("PG0", "TJ_MAX_3V3"), 1, "U61's pull-up with no SoC driving it, DVDD_1V8 up", rails=HOLD3),
     Read(Pin("PA8", "SDIO0_DET"), None, "S1 card detect, 1 is a card, its pull-up on DVDD_3V3", flags="l", rails=HOLD3),
     Read(Pin("PA9", "SDIO1_DET"), None, "S2 card detect, 1 is a card, its pull-up on DVDD_3V3", flags="l", rails=HOLD3),
-    Drive(Pin("PA3", "GPIO2_3V3"), "U67 pin 8 (GPIO2), the SoC side of its shifter", rails=HOLD3),
-    Drive(Pin("PA4", "GPIO8_3V3"), "U67 pin 9 (GPIO8), the SoC side of its shifter", rails=HOLD3),
+    # The SoC GPIOs through their shifters, in pairs on adjacent channels, wired together on the SoC
+    # side: each driven from the MCU and read back through the other channel, both ways, so both
+    # directions of all four channels. The TXS0108Es' own pull-ups hold both sides high when
+    # nothing drives them, once OE is up on DVDD_1V8 (sheet 46), stronger than the MCU's pulls
+    Loop(Pin("PA3", "GPIO2_3V3"), Pin("PA4", "GPIO8_3V3"), ("U67 pin 8 (GPIO2)", "U67 pin 9 (GPIO8)"),
+         idle=1, via="through U67", rails=HOLD3),
+    Loop(Pin("PD1", "GPIO11_3V3"), Pin("PD0", "GPIO12_3V3"), ("U61 pin 5 (GPIO11)", "U61 pin 6 (GPIO12)"),
+         idle=1, via="through U61", rails=HOLD3),
     # The SoC link from the SoC's side of U67, the BMC answering as the test build's EEPROM: the
     # scan above finds nothing on it, which says nothing of the lines. The master must be at
     # 1.8 V, DVDD_1V8 being U67's supply there, and honour clock stretching: an FT232H with its
