@@ -1924,22 +1924,7 @@ class Tester:
         # With nobody at the bench, the master is taken as connected
         if self.ask is not None and not await self.hands("i2c", c.bus, f"With {c.where}, {READY[0].lower() + READY[1:]}"):
             return
-        try:
-            out = await self.sh.run(f"i2c target register {c.target}")
-        except LinkLost:
-            raise
-        except (CheckError, KeyboardInterrupt, asyncio.CancelledError):
-            # No answer, or a Ctrl-C while it ran: the BMC may have registered the target all the
-            # same, and would answer on the bus in the checks after. Unregistered, a refusal of
-            # that saying only that it was not; never after a refusal of the register, which may
-            # be of a target that something else registered
-            try:
-                await self.sh.run(f"i2c target unregister {c.target}")
-            except CheckError:
-                pass
-            raise
-        if not any("Successfully registered" in line for line in out):
-            self.report("FAIL", "i2c", c.bus, f"the BMC's target {c.target} not registered: {' / '.join(out) or 'no answer'}")
+        if not await self.target_register(c.bus, c.target):
             return
         stop = threading.Event()
         try:
@@ -1958,10 +1943,35 @@ class Tester:
                     await asyncio.wait([task])
                     raise
         finally:
-            out = await self.sh.run(f"i2c target unregister {c.target}")
-            if not any("Successfully unregistered" in line for line in out):
-                self.report("FAIL", "i2c", c.bus, f"the BMC's target {c.target} not unregistered, so the BMC answers at "
-                            f"0x{c.addr:02x} on {c.bus} until it reboots: {' / '.join(out) or 'no answer'}")
+            await self.target_unregister(c.bus, c.target, c.addr, c.bus)
+
+    async def target_register(self, what, target):
+        """The BMC made the test build's EEPROM target: False with a result line when not."""
+        try:
+            out = await self.sh.run(f"i2c target register {target}")
+        except LinkLost:
+            raise
+        except (CheckError, KeyboardInterrupt, asyncio.CancelledError):
+            # No answer, or a Ctrl-C while it ran: the BMC may have registered the target all the
+            # same, and would answer on the bus in the checks after. Unregistered, a refusal of
+            # that saying only that it was not; never after a refusal of the register, which may
+            # be of a target that something else registered
+            try:
+                await self.sh.run(f"i2c target unregister {target}")
+            except CheckError:
+                pass
+            raise
+        if not any("Successfully registered" in line for line in out):
+            self.report("FAIL", "i2c", what, f"the BMC's target {target} not registered: {' / '.join(out) or 'no answer'}")
+            return False
+        return True
+
+    async def target_unregister(self, what, target, addr, bus):
+        """The target unregistered, the bus the BMC's to drive again, a result line when not."""
+        out = await self.sh.run(f"i2c target unregister {target}")
+        if not any("Successfully unregistered" in line for line in out):
+            self.report("FAIL", "i2c", what, f"the BMC's target {target} not unregistered, so the BMC answers at "
+                        f"0x{addr:02x} on {bus} until it reboots: {' / '.join(out) or 'no answer'}")
 
     def i2c_far_speed(self, c, url, hz, name, status, stop):
         """One speed from the far master: a scan, and the writes and reads; blocking USB I/O, run
