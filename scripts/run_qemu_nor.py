@@ -11,7 +11,9 @@ shell's nor commands beside an upload, and scripts/nor-write.py.
 The image that CI tests has no HTTP server, so this wants a qemu_cortex_m3
 image built for it, with the Redfish server over plain HTTP and the admin
 password "testpw": the build of run_qemu_sd.py with -DCONFIG_APP_SD=n in
-place of -DCONFIG_APP_NOR=n. boards/qemu_cortex_m3.md has the build line.
+place of -DCONFIG_APP_NOR=n, and without -DCONFIG_APP_HEXDUMP=n, because
+this test types a hexdump write. boards/qemu_cortex_m3.md has the build
+line.
 The flash is that image's simulated flash of four sectors of 512 bytes.
 docs/nor.md, "Testing the flash writer", lists this beside the writer's
 other tests.
@@ -171,7 +173,8 @@ class Qemu:
 
     def cmd(self, line, timeout=40):
         start = len(self.text())
-        # Slowly: the shell's receive ring holds 64 characters
+        # Slowly: without the hexdump command the shell's receive ring
+        # holds 64 characters
         for i in range(0, len(line), 16):
             self.p.stdin.write(line[i:i + 16])
             self.p.stdin.flush()
@@ -2003,6 +2006,24 @@ def main():
                   r.returncode == 1 and lines[-1] == 'upload failed: HTTP 401'
                   and not any(line.startswith('Uploaded') for line in lines) and kept(),
                   ' | '.join(lines[-3:]))
+
+        # A hexdump write goes through the writer's sector code, and GET
+        # /nor counts its sectors as it counts an image's: four bytes
+        # across two sectors that hold zeroes, twice
+        c = 'hexdump write nor 0x%x 4 a1b2c3d4' % (SECTOR - 2)
+        want = bytearray(model)
+        want[SECTOR - 2:SECTOR + 2] = bytes.fromhex('a1b2c3d4')
+        out = q.cmd(c)
+        st = status()
+        out += q.cmd(c)
+        end = status()
+        check('hexdump write across two sectors: both are counted as written, the '
+              'second time as unchanged, and only the four bytes have changed',
+              out.count('nor: wrote 4 bytes at 0x1fe') == 2
+              and (st['sectors_written'], st['sectors_unchanged']) == (2, 0)
+              and (end['sectors_written'], end['sectors_unchanged']) == (0, 2)
+              and flash_is(want),
+              '%s %s' % (st, end))
 
         errs = [line for line in q.text().splitlines()
                 if 'FATAL' in line or 'Fault' in line or 'assert' in line.lower()]

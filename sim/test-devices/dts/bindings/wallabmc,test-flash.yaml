@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  A flash for tests on QEMU. It stands in front of another flash, which
+  holds its data, and its "testnor" shell command makes the next read
+  or write slow or makes a read or a write fail.
+  sim/test-devices/test_flash.c has the rest.
+
+compatible: "wallabmc,test-flash"
+
+include: base.yaml
+
+properties:
+  backing:
+    type: phandle
+    required: true
+    description: Node of the flash that holds the data.

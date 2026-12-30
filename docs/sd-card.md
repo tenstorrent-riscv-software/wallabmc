@@ -2,8 +2,8 @@
 
 The BMC can write a raw image to the host's SD card while the host is
 off. This page describes how to write an image, what the BMC does
-meanwhile, the HTTP endpoints, the boards that have a slot and the
-tests.
+meanwhile, the hexdump shell command, the HTTP endpoints, the boards
+that have a slot and the tests.
 
 - To write a card you only need the command in the README:
   [Writing an SD card](../README.md#writing-an-sd-card).
@@ -42,6 +42,8 @@ The BMC shell has the commands that need no image:
 | `sd probe` | Checks that a card answers, without writing to it |
 | `sd hold [seconds]` | In the board validation build only ([board-test.md](board-test.md)): powers the slot and leaves the card alone, so that the board can be measured. It holds the slot for 60 s, or for the number of seconds given (600 at most) |
 | `sd abort` | Stops a job |
+| `hexdump sd OFFSET [BYTES]` | Shows bytes of the card in hex: see [The hexdump command](#the-hexdump-command) |
+| `hexdump write sd OFFSET COUNT DIGITS` | Writes up to 128 bytes to the card: see [The hexdump command](#the-hexdump-command) |
 
 ## What the BMC does during a write
 
@@ -94,6 +96,10 @@ in `"error"`. `sd status` shows the same.
 | `upload ended early` | The sender's connection closed before the image was complete. The web server also closes a connection that sends nothing for 30 s (10 s in a build without the web UI). The BMC gives the same error after it gave an upload up because the card took no data for 5 s (answer 500), and after a request whose body was shorter than its `Content-Length` (answer 400) |
 | `upload stalled` | No data for 60 s: the next piece of an image in pieces did not come |
 | `aborted` | `sd abort` |
+| `beyond the end of the card` | A `hexdump` command asked for bytes that the card does not have |
+| `unstable read` | `hexdump write` read a sector twice before changing it, and the two reads differed. That sector was not written |
+| `sector written, read back failed` | `hexdump write` wrote a sector and could not read it back to check it |
+| `given up` | `hexdump write` had stopped waiting for the card, and its job then wrote nothing more |
 
 `sd status` and `GET /sd` say that a job has stalled when it has not
 moved for 15 s. The cause is a card that stopped answering. The SD
@@ -101,6 +107,116 @@ controller gives up after some minutes and the job then fails. If the
 job is still stalled after that, only a reset of the BMC gives the
 slot back: `bmc reboot` in its shell, the Redfish action
 `Manager.Reset`, or the board's reset button.
+
+## The hexdump command
+
+`hexdump sd OFFSET [BYTES]` in the BMC shell shows bytes of the card in
+hex: `BYTES` of them from byte `OFFSET` on, 256 at most, and 256 if
+`BYTES` is not given. Both numbers are decimal, or hexadecimal with
+`0x`. A number with a leading 0 is refused, so that none is read as
+octal.
+
+```
+uart:~$ hexdump sd 0x1f0 16
+sd: 16 bytes at 0x1f0
+0x000001f0: 00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00 |........ ........|
+```
+
+Each line begins with the offset of its first byte.
+
+- **A dump is a job of the writer**, as a probe is. The host must be
+  off, host power on is refused meanwhile, and a slot that needs power
+  gets it for the job. The command is turned down while another job
+  has the slot, and with `host power operation in progress` while the
+  boot flash writer has a job. After a dump `sd status` shows
+  `last job: hexdump ok`, or why the job failed, and `sd abort` stops
+  a dump as it stops any job.
+- **A dump can start anywhere** and can run from one sector into the
+  next. A sector is 512 bytes. A dump of bytes that the card does not
+  have fails with `beyond the end of the card`: near the end of the
+  card, give `BYTES`.
+- **The command waits 30 s for the card.** If the card has not
+  answered by then, the command prints `still running, see sd status`
+  and returns. The job runs on, and `sd status` says whether it has
+  stalled:
+  [When a write fails or stalls](#when-a-write-fails-or-stalls) says
+  what becomes of it.
+- **Whoever can type in the BMC shell can read the host's card.** The
+  shell of the web UI needs the admin login, the serial console needs
+  none: see
+  [Where the shell is available](https-certificates.md#where-the-shell-is-available).
+  A build with `CONFIG_APP_HEXDUMP=n` has no `hexdump` command.
+- **No board has run the command.** It has run on `qemu_cortex_m3`
+  only, over a RAM disk.
+
+`hexdump write sd OFFSET COUNT DIGITS` writes `COUNT` bytes to the card
+from byte `OFFSET` on, 128 at most, reads them back and shows them.
+`DIGITS` are the bytes, two hex digits each, in the order in which the
+card stores them. They have no `0x`, and blanks between the bytes are
+allowed:
+
+```
+uart:~$ hexdump write sd 0x1fe 2 55aa
+sd: wrote 2 bytes at 0x1fe
+0x000001fe: 55 aa                                            |U.               |
+```
+
+**The bytes go to the host's card at once, and the command does not
+show what they replace.** Dump the place first. A line of that dump
+undoes the change when it is typed back: `hexdump write sd`, the
+line's offset without its colon, the number of its bytes, and the
+bytes without the text between the bars. For the dump above:
+
+```
+uart:~$ hexdump write sd 0x000001f0 16 00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00
+```
+
+The count must be there. Without it the BMC takes the line's first
+byte for the count, and writes the line if the two happen to agree.
+
+- **A write is a job too**, with all that the list above says of a
+  dump: whoever can type in the BMC shell can change the host's card.
+  `sd abort` is acted on before a sector is written. A sector that is
+  being written is finished and checked first, so `aborted` means that
+  the last sector of the write was not written: of bytes in two
+  sectors, the first may be.
+- **Only the bytes given change, but whole sectors are written.** For
+  each sector that has some of the bytes, the BMC reads the sector
+  twice, changes it, writes it, reads it back and compares all of it.
+  The rest of the sector goes back as it was read, so `unstable read`
+  means that the two reads differed and that the sector was not
+  written. `verify mismatch` means that the sector read back
+  differently. For both the BMC's log names the sector. What a loss
+  of power during the write leaves in that sector depends on the card.
+- **Bytes in two sectors are written one sector after the other.** If
+  the first sector fails, the second is left as it was. If the second
+  fails, the first is written. `sector written, read back failed`
+  means that a sector was written and could not be checked. After any
+  failure, dump the place to see what the card holds.
+- **A line must have as many bytes as `COUNT` says.** One with fewer
+  or more is refused, and nothing is written. That catches a line that
+  lost its end: the shell keeps 319 characters of a line and silently
+  drops the rest, and a serial line can lose characters. A line of 319
+  characters holds 128 bytes with a few blanks, or about 96 with a blank
+  after every byte. A `COUNT` of 0 writes nothing. Nothing guards
+  `OFFSET` in this way: a digit lost from it moves the write. The
+  answer, `sd: wrote ... at 0x...`, names the offset that was written.
+- **On the serial console, send one line at a time** and wait for the
+  prompt. While a command runs the console keeps the next 320
+  characters and drops what comes after them. So when several lines
+  are sent at once, the start of one line can be joined to the end of
+  a later one. The BMC writes such a line if its count and its bytes
+  agree. The telnet shell drops nothing: there the sender is made to
+  wait. No test has pasted lines into the shell of the web UI.
+- **Sector 0 is written like any other.** An image write keeps sector
+  0 zeroed until the image has read back, so that a card with part of
+  an image has no partition table: see
+  [What the BMC does during a write](#what-the-bmc-does-during-a-write).
+  Bytes that `hexdump write` puts into sector 0 are there at once.
+- **If the command gives up after 30 s, its job writes no further
+  sector.** A sector that it was writing is finished and checked.
+  `sd status` then shows how the job ended: `given up`, `hexdump ok`
+  if that was its last sector, or what the card failed with.
 
 ## HTTP endpoints
 
@@ -233,16 +349,25 @@ enabled.
   cannot keep the host off, and the option is not offered.
 - `CONFIG_APP_SD_HTTP` builds the HTTP endpoints and needs the web
   server (`CONFIG_APP_HTTP` or `CONFIG_APP_HTTPS`). Without it the
-  writer only has its shell command.
+  writer only has its shell commands.
 - The writer's buffer, 4 KiB, is in the DTCM on the STM32F7 boards,
   to spare their main RAM.
+- `CONFIG_APP_HEXDUMP` builds the `hexdump` shell command, and is on
+  with the writer, or with the
+  [boot flash writer](nor.md#the-hexdump-command). A line of `hexdump
+  write` can be longer than the shell's own limit, so the option makes
+  the shell's line buffer and the serial console's receive ring 320
+  characters: 128 bytes of RAM more for each shell, 64 more for a
+  shell over the web UI or telnet, and 256 for the ring. That is 576
+  bytes on the Atlantis SLT.
 
 ## Testing the card writer
 
 | Test | What it needs | What it covers | Does CI run it |
 | --- | --- | --- | --- |
-| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no card image, on a RAM disk: a probe, a hold, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
+| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no card image, on a RAM disk: a probe, a hold, a dump, a write of two bytes, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
 | [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` build with the Redfish server and without the boot flash writer | The HTTP endpoints over plain HTTP: card images that are sent whole, in pieces, cut, aborted or turned down, HTTP/2, the shell's `sd` commands during an upload, and `sd-write.py` | no |
+| [run_qemu_hexdump.py](../scripts/run_qemu_hexdump.py) | A `qemu_cortex_m3` build with the test disk of `sim/test-devices` | The `hexdump` command: dumps and writes at both ends of a card of 8 GiB, their limits and refusals, reads and writes that fail, a card that stalls, and two shells at once. The same for the boot flash | no |
 | [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card, over HTTPS: the tests of the set `firmware`, which `test-sd.py --list` names | no |
 | [run_sd_selftest.py](../scripts/bringup/run_sd_selftest.py) | No board. pyserial, as the test itself | `test-sd.py` itself, against the simulated board [sd_sim.py](../scripts/bringup/sd_sim.py). It does not run `src/sd.c` | no |
 
@@ -257,7 +382,11 @@ That run needs `qemu-system-arm` and `telnet`, and this computer's
 port 5023 free. Then make the build for `run_qemu_sd.py` and run that
 test: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#sd-card-writer)
 has both lines. That build has no TLS, so neither QEMU test sends a
-card image over HTTPS.
+card image over HTTPS. After a change to the `hexdump` command or to
+the jobs behind it, make the build for `run_qemu_hexdump.py` as well
+and run that test:
+[qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#hexdump-command) has
+its lines too.
 
 With a board, run `scripts/bringup/test-sd.py -k --tty TTY BMC firmware`.
 `BMC` is the BMC's address and `TTY` its serial console, where the

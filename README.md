@@ -413,6 +413,12 @@ certificates](docs/https-certificates.md).
 * ``nor`` shows what the writer of the host's boot flash is doing,
   probes the flash and stops a job; see
   [Writing the boot flash](#writing-the-boot-flash).
+* ``hexdump sd <offset> [<bytes>]`` shows up to 256 bytes of the host's
+  SD card in hex while the host is off, and ``hexdump write sd <offset>
+  <count> <hex digits>`` writes up to 128 bytes there; see
+  [The hexdump command](docs/sd-card.md#the-hexdump-command).
+  ``hexdump nor`` and ``hexdump write nor`` do the same with the host's
+  boot flash; see [docs/nor.md](docs/nor.md#the-hexdump-command).
 
 ### Writing an SD card
 

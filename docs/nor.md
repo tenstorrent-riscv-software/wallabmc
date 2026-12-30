@@ -2,8 +2,8 @@
 
 The BMC can write an image to the host's boot flash while the host is
 off. This page describes how to write an image, what the BMC does
-meanwhile, the HTTP endpoints, the boards whose flash the BMC can
-reach and the tests.
+meanwhile, the hexdump shell command, the HTTP endpoints, the boards
+whose flash the BMC can reach and the tests.
 
 - To write an image you only need the command in the README:
   [Writing the boot flash](../README.md#writing-the-boot-flash).
@@ -55,6 +55,8 @@ The BMC shell has the commands that need no image:
 | `nor probe` | Checks that the flash answers and shows its ID and size, without writing to it |
 | `nor hold [seconds]` | In the board validation build only ([board-test.md](board-test.md)): turns the mux to the BMC and leaves the flash alone, so that the board can be measured. It holds the flash for 60 s, or for the number of seconds given (600 at most) |
 | `nor abort` | Stops a job |
+| `hexdump nor OFFSET [BYTES]` | Shows bytes of the flash in hex: see [The hexdump command](#the-hexdump-command) |
+| `hexdump write nor OFFSET COUNT DIGITS` | Writes up to 128 bytes to the flash: see [The hexdump command](#the-hexdump-command) |
 
 ## What the BMC does during a write
 
@@ -135,6 +137,8 @@ came.
 | `upload ended early` | The sender's connection closed before the image was complete. The web server also closes a connection that sends nothing for 30 s (10 s in a build without the web UI). The BMC gives the same error after it gave an upload up because the flash took no data for 5 s (answer 500), and after a request whose body was shorter than its `Content-Length` or that was sent before the answer to the one before it (answer 400) |
 | `upload stalled` | No data for 60 s: the next piece of an image in pieces did not come |
 | `aborted` | `nor abort` |
+| `beyond the end of the flash` | A `hexdump` command asked for bytes that the flash does not have |
+| `given up` | `hexdump write` had stopped waiting for the flash, and its job then began no further sector |
 
 `nor status` and `GET /nor` say that a job has stalled when it has not
 moved for 15 s. The cause is a flash that never reads as ready: the
@@ -162,6 +166,70 @@ short may still read as blank, or as what it held, and the BMC erases
 only where a 0 has to become a 1. Zeroes are programmed without an
 erase, and the image then forces one.
 
+## The hexdump command
+
+`hexdump nor OFFSET [BYTES]` in the BMC shell shows bytes of the flash
+in hex, and `hexdump write nor OFFSET COUNT DIGITS` writes up to 128
+bytes to it, reads them back and shows them:
+
+```
+uart:~$ hexdump write nor 0x1fe 4 a1b2c3d4
+nor: wrote 4 bytes at 0x1fe
+0x000001fe: a1 b2 c3 d4                                      |....             |
+uart:~$ hexdump nor 0x1f8 16
+nor: 16 bytes at 0x1f8
+0x000001f8: ff ff ff ff ff ff a1 b2  c3 d4 ff ff ff ff ff ff |........ ........|
+```
+
+Both work as `hexdump sd` and `hexdump write sd` do for the SD card.
+[The hexdump command](sd-card.md#the-hexdump-command) of the card
+writer has the numbers, the form of a line, what is refused, the 30 s
+that a command waits, the limits of the serial console and who can
+type the commands. **The bytes go to the host's boot flash at once.**
+What differs for the flash:
+
+- **A dump or a write is a job of the flash writer.** It takes the
+  flash as a probe does: the mux is held on its route to the MCU, the
+  flash driver is started if it was not, and the flash's ID is read
+  where the driver has one. `nor status` then shows
+  `last job: hexdump ok`, or why the job failed. `nor abort` stops a
+  dump, and a write between two sectors.
+- **A write goes through the writer's own sector code**, so
+  [What the BMC does during a write](#what-the-bmc-does-during-a-write)
+  holds for it. A sector that already holds the bytes is left alone.
+  Any other sector is erased only if one of its bits has to go from 0
+  to 1, then its pages that differ are programmed, and what was
+  written is read back. Only the bytes given change.
+- **A write that erases puts its sector at risk.** A sector is 4 KiB
+  on the boards. From the erase until the sector is programmed again
+  the BMC holds the only copy of the sector's other bytes. A reset of
+  the BMC, a loss of power or a write that fails in that time leaves
+  the sector blank, all of it or from one of its pages on, and typing
+  the line again brings back the typed bytes only. So before such a
+  write, have the image that the sector belongs to at hand:
+  [When a write fails or stalls](#when-a-write-fails-or-stalls) says
+  how to write it again. A write that only takes bits from 1 to 0
+  erases nothing.
+- **Bytes in two sectors are written one sector after the other**, as
+  on the card: if the second sector fails, the first is written. After
+  any failure, dump the place to see what the flash holds: `read
+  failed` can also come from the read-back of a sector that is
+  written, where the card has a text of its own.
+- **While the SD card writer has a job, both commands are refused**
+  with `host power operation in progress`, and so are the card's while
+  the flash writer has a job: the BMC lends host hardware to one job
+  at a time.
+- **If a write gives up after 30 s, its job begins no further
+  sector**, and it finishes a sector that it has begun. `nor status`
+  then shows `given up`, `hexdump ok` if no sector was left to begin,
+  or what the flash failed with. Unlike a job of the card writer, a
+  job that stays stalled does not end by itself:
+  [When a write fails or stalls](#when-a-write-fails-or-stalls) says
+  what gives the flash back.
+- **No board has run these commands.** They have run on
+  `qemu_cortex_m3` only, over a simulated flash with sectors of 512
+  bytes. The example above is from there.
+
 ## HTTP endpoints
 
 Both endpoints need the admin login and are built with
@@ -176,11 +244,11 @@ Both endpoints need the admin login and are built with
 | `"stalled"` | `true` when the job has not moved for 15 s |
 | `"host_off"` | `true` when the host is off |
 | `"size"`, `"offset"`, `"done"` | The size of the image in bytes, the byte of the flash at which the image starts, and how many of the image's bytes are in the sectors that are finished: written and read back, or found unchanged |
-| `"flash_size"` | The bytes of the flash, once a probe or a write has found a flash that the BMC can write. It is the size that the board's devicetree gives the flash, against which the BMC holds the third byte of the ID. 0 again after a hold, and after a job that found no such flash |
+| `"flash_size"` | The bytes of the flash, once a probe, a write or a `hexdump` command has found a flash that the BMC can write. It is the size that the board's devicetree gives the flash, against which the BMC holds the third byte of the ID. 0 again after a hold, and after a job that found no such flash |
 | `"result"` | How the last job ended: `ok` or `failed`. `none` while a job runs, and after a boot of the BMC |
 | `"error"` | The reason, when the result is `failed` |
 | `"crc32"` | The CRC-32 of the image as the BMC received it. It is `00000000` until the last sector of the image is finished |
-| `"flash_id"` | The flash's JEDEC ID as the last probe or write read it, such as `c2 20 18`. Empty after a hold, and where the flash driver has no ID to give, as that of QEMU's simulated flash |
+| `"flash_id"` | The flash's JEDEC ID as the last probe, write or `hexdump` command read it, such as `c2 20 18`. Empty after a hold, and where the flash driver has no ID to give, as that of QEMU's simulated flash |
 | `"sectors_written"`, `"sectors_unchanged"` | The sectors that the job had to write, and those that already held the image's bytes |
 
 **`POST /nor/write[?offset=N]`** takes an image. The body is the image,
@@ -308,11 +376,15 @@ enabled.
   not start.
 - `CONFIG_APP_NOR_HTTP` builds the HTTP endpoints and needs the web
   server (`CONFIG_APP_HTTP` or `CONFIG_APP_HTTPS`). Without it the
-  writer only has its shell command.
+  writer only has its shell commands.
 - `CONFIG_APP_NOR_SECTOR_SIZE` is the size of a sector: 4096 bytes,
   unless a board sets another, as `qemu_cortex_m3` does.
 - The writer's buffer, a sector and a page of 256 bytes, is in the
   DTCM on the STM32F7 boards, to spare their main RAM.
+- `CONFIG_APP_HEXDUMP` builds the `hexdump` shell command, and is on
+  with either writer:
+  [sd-card.md](sd-card.md#boards-devicetree-and-kconfig) has what it
+  costs.
 
 ### Flash parts
 
@@ -340,7 +412,7 @@ read.
 | The flash driver waits for the flash without a time limit | [When a write fails or stalls](#when-a-write-fails-or-stalls) has what follows from that. On the Atlantis boards the MCU pulls the flash's data output down, so a flash that is not connected reads as ready, and as zeroes: a job then fails with `no flash`. A flash whose output is stuck high stalls a job |
 | A QUADSPI controller that is left busy makes the flash driver give up for good | The driver fails its next command after some seconds, and every command after that: the job fails with `read failed` or `write failed`, and every later probe or write with `read failed`, until the BMC is reset. The known cause is a speculative read, by the Cortex-M7, of the controller's memory-mapped window: the QUADSPI then runs its last read command again, and nothing collects it. The node `quadspi_memory` of the STM32F7 devicetree makes the MPU refuse access to that window, and the Atlantis board files keep the node for that reason |
 | A BMC that halts on a fatal error during a job | It keeps the mux at the MCU until it is reset. A reset gives the flash back: on the Atlantis boards gpio-hogs have the mux at the SoC from boot, in MCUboot too |
-| Who can write the flash | Whoever has the BMC's admin login can replace the host's boot firmware while the host is off, and have host power on refused for as long as a job runs. `CONFIG_APP_NOR=n` removes the writer |
+| Who can write the flash | Whoever has the BMC's admin login can replace the host's boot firmware while the host is off, and have host power on refused for as long as a job runs. `CONFIG_APP_NOR=n` removes the writer. Whoever can type in the BMC shell can change the flash 128 bytes at a time with `hexdump write nor`, and the serial console asks for no login. `CONFIG_APP_HEXDUMP=n` removes that command |
 | The EVB is not served | Its flash and mux are on a rail that is up only while the host has power: the flash cannot be written with the host off, and the board keeps its node for the flash disabled |
 | Whose flash is it? | The BMC owns the flash while the host is off. When the host is powered on, the host owns the flash. The plan for the BMC's own firmware update on Atlantis keeps its second image on a SPI NOR outside the MCU (`boards/nucleo_f767zi_atlantis.overlay` has that layout, switched off), and the only SPI NOR on the SLT is this one. So the flash is to be shared. The devicetree of the Atlantis boards marks a megabyte of it for that update, the partitions `image-1` and `image-scratch` from 0xee0000 to 0xfdffff. Neither where WallaBMC's part lies nor how large it is to be is settled, because the layout of the host's part is not. Nothing uses the megabyte yet, and nothing protects it: MCUboot has no driver for this flash, the host has the whole flash while it runs, and the writer takes an image for any offset, that megabyte included |
 | The QUADSPI data lines IO2 and IO3 | They reach the flash's write-protect and reset pins through the mux. In the single-line transfers that the writer makes, the QUADSPI drives IO2 low and IO3 high: ST's reference manuals say so, and the two pins read so at the MCU of the stand-in on 2026-12-11, where nothing is wired to them. So a job has the flash's write-protect pin low. Whether the SLT's flash can be written like that has not been tried |
@@ -358,8 +430,9 @@ the writer took there on 2026-12-11.
 
 | Test | What it needs | What it covers | Does CI run it |
 | --- | --- | --- | --- |
-| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no image, on a simulated flash: a probe, a hold, the mux held meanwhile, as its lines and the `mux` command show, host power on refused meanwhile, a job of either writer that keeps the other writer's jobs out | yes |
+| [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no image, on a simulated flash: a probe, a write of four bytes and a dump, a hold, the mux held meanwhile, as its lines and the `mux` command show, host power on refused meanwhile, a job of either writer that keeps the other writer's jobs out | yes |
 | [run_qemu_nor.py](../scripts/run_qemu_nor.py) | A `qemu_cortex_m3` build with the Redfish server and without the SD card writer | The HTTP endpoints over plain HTTP: images that are sent whole, in pieces, at an offset, cut, aborted or turned down, with the simulated flash read out of the machine's memory and compared with what was sent, HTTP/2, the shell's `nor` commands during an upload, and `nor-write.py` | no |
+| [run_qemu_hexdump.py](../scripts/run_qemu_hexdump.py) | A `qemu_cortex_m3` build with the test flash of `sim/test-devices` | The `hexdump` command: dumps of the flash and writes to it, with and without an erase, their limits and refusals, reads and writes that fail, a flash that stalls, and two shells at once | no |
 | [test-nor.py](../scripts/bringup/test-nor.py) `--tty TTY BMC firmware` | A board whose flash the BMC can reach, and its console. **The flash is overwritten** | What the writer does with requests, on hardware and with a real flash, over HTTPS: the tests of the set `firmware`, which `test-nor.py --list` names | no |
 | [run_nor_selftest.py](../scripts/bringup/run_nor_selftest.py) | No board. pyserial, as the test itself | `test-nor.py` itself, against the simulated board [nor_sim.py](../scripts/bringup/nor_sim.py). It does not run `src/nor.c` | no |
 
@@ -375,12 +448,22 @@ port 5023 free. Then make the build for `run_qemu_nor.py` and run that
 test: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#boot-flash-writer)
 has both lines. That build has no TLS, so neither QEMU test sends an
 image over HTTPS. The simulated flash has no ID, always answers and
-never fails, and its sectors are of 512 bytes. So no QEMU test takes
-the firmware through an ID and its size check, a sector of 4 KiB, a
-flash that does not answer, a failed transfer or a read-back that
-differs. No test makes the firmware end a job with `flash mux held`
-or `flash mux not routed` either: each was made to happen by hand,
-on QEMU, on 2026-12-17.
+never fails, and its sectors are of 512 bytes. So these two tests do
+not take the firmware through an ID and its size check, a sector of
+4 KiB, a flash that does not answer, a failed transfer or a read-back
+that differs. No test makes the firmware end a job with
+`flash mux held` or `flash mux not routed` either: each was made to
+happen by hand, on QEMU, on 2026-12-17. `run_qemu_hexdump.py` has a
+test flash in front of the simulated one, which fails a read or a
+write and answers late when the test asks for it. With writes of a few
+bytes it takes the writer's sector code through a failed read, a
+failed write, a write that fails after its erase, and a flash that
+answers after 36 s:
+[qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#hexdump-command) has
+its build. The test flash has no ID either, keeps the sectors of 512
+bytes and returns what the simulated flash holds. So no QEMU test
+takes the firmware through an ID and its size check, a sector of
+4 KiB or a read-back that differs.
 
 With a board, run `scripts/bringup/test-nor.py -k --tty TTY BMC firmware`.
 `BMC` is the BMC's address and `TTY` its serial console, where the

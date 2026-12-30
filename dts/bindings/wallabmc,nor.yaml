@@ -4,8 +4,9 @@
 description: |
   The host's boot flash, which the BMC can write an image to. src/nor.c
   takes the flash for the length of a job: a write, a probe of the
-  flash, or a hold, which leaves the flash alone so that the board can
-  be measured. A job starts only while the host is off. It locks out
+  flash, a job of the hexdump shell command, or a hold, which leaves
+  the flash alone so that the board can be measured. A job starts only
+  while the host is off. It locks out
   host power on and holds the board mux (mux) on the MCU. At its end
   the job gives the flash back.
 
