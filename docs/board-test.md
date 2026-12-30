@@ -55,7 +55,9 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
   reads it back on that UART or on another, each through a jumper or a
   wire at the far end of the link; `console send` and `console recv`
   send the same pattern to, and await it from, a tty at the far end,
-  one direction at a time. The writers' `sd hold` and `nor
+  one direction at a time; `clock lse`, which starts the LSE crystal
+  with a timeout, the RTC's clock left as it is, and measures it
+  against HSE. The writers' `sd hold` and `nor
   hold`, which keep the slot powered or the flash's mux at the BMC for
   a meter, are this build's too: the first step of the bring-up
   procedures [sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md), and

@@ -587,3 +587,234 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_console_cmds,
 SHELL_CMD_REGISTER(console, &sub_console_cmds, "Host console tests", NULL);
 
 #endif /* CONFIG_APP_CONSOLE_LOGGER */
+
+#if defined(CONFIG_SOC_SERIES_STM32F7X) && DT_NODE_EXISTS(DT_NODELABEL(timers5))
+
+#include <soc.h>
+#include <stm32_ll_rcc.h>
+#include <stm32_ll_tim.h>
+#include <stm32_backup_domain.h>
+#include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/clock_control/stm32_clock_control.h>
+
+#define LSE_HZ 32768
+#define LSE_EDGES 8 /* LSE rising edges a capture: TIM5's input prescaler */
+#define LSE_TIM_NODE DT_NODELABEL(timers5)
+
+static const char *const lse_drive_names[] = {"low", "mediumlow", "mediumhigh", "high"};
+static const uint32_t lse_drive_ll[] = {LL_RCC_LSEDRIVE_LOW, LL_RCC_LSEDRIVE_MEDIUMLOW,
+					LL_RCC_LSEDRIVE_MEDIUMHIGH, LL_RCC_LSEDRIVE_HIGH};
+
+static const char *lse_drive_name(uint32_t ll)
+{
+	for (int i = 0; i < ARRAY_SIZE(lse_drive_ll); i++) {
+		if (lse_drive_ll[i] == ll)
+			return lse_drive_names[i];
+	}
+	return "?";
+}
+
+static const char *rtc_source_name(void)
+{
+	switch (LL_RCC_GetRTCClockSource()) {
+	case LL_RCC_RTC_CLKSOURCE_LSE:
+		return "LSE";
+	case LL_RCC_RTC_CLKSOURCE_LSI:
+		return "LSI";
+	case LL_RCC_RTC_CLKSOURCE_HSE:
+		return "HSE";
+	default:
+		return "none";
+	}
+}
+
+/*
+ * The next capture, spinning on the counter for up to limit ticks; the
+ * read of the capture clears its flag. Called with interrupts locked, so
+ * that no capture is missed between two that are counted.
+ */
+static int lse_capture(uint32_t limit, uint32_t *at)
+{
+	uint32_t start = LL_TIM_GetCounter(TIM5);
+
+	while (!LL_TIM_IsActiveFlag_CC4(TIM5)) {
+		if (LL_TIM_GetCounter(TIM5) - start > limit)
+			return -ETIMEDOUT;
+	}
+	*at = LL_TIM_IC_GetCaptureCH4(TIM5);
+	return 0;
+}
+
+/*
+ * LSE against the timer clock, which is HSE's through the PLL: TIM5's
+ * channel 4 taken from LSE inside the MCU and captured every LSE_EDGES
+ * edges. Eight captures in a row with interrupts locked, 2 ms, give the
+ * period roughly; one more a second later, the number of captures between
+ * worked out from that period, gives it to a fraction of a ppm. Returns
+ * the frequency in mHz, or a negative errno: -ETIMEDOUT when no edges
+ * come.
+ */
+static int64_t lse_measure(uint32_t hz)
+{
+	uint32_t limit = hz / 100, c0 = 0, c = 0, c1 = 0;
+	unsigned int key;
+	uint64_t n, ticks, edges;
+	int rc;
+
+	key = irq_lock();
+	LL_TIM_ClearFlag_CC4(TIM5);
+	rc = lse_capture(limit, &c0);
+	LL_TIM_ClearFlag_CC4OVR(TIM5);
+	for (int i = 0; rc == 0 && i < 8; i++)
+		rc = lse_capture(limit, &c);
+	if (rc == 0 && LL_TIM_IsActiveFlag_CC4OVR(TIM5))
+		rc = -EAGAIN; /* a capture missed after all */
+	irq_unlock(key);
+	if (rc)
+		return rc;
+	ticks = (uint32_t)(c - c0); /* eight captures' worth */
+
+	k_msleep(1000);
+	key = irq_lock();
+	LL_TIM_ClearFlag_CC4(TIM5); /* the captures while asleep */
+	rc = lse_capture(limit, &c1);
+	irq_unlock(key);
+	if (rc)
+		return rc;
+
+	/* Captures between c0 and c1, rounded: the rough period is good to a few ppm */
+	n = ((uint64_t)(uint32_t)(c1 - c0) * 8 + ticks / 2) / ticks;
+	edges = n * LSE_EDGES;
+	return (int64_t)(edges * hz * 1000 / (uint32_t)(c1 - c0));
+}
+
+/*
+ * clock lse [drive] [timeout-ms]: start the LSE crystal, if it is not
+ * running already, and say how long it took, then measure it against HSE.
+ * The RTC keeps the clock it has: its source is chosen once per backup
+ * domain reset, and this does not choose it. LSE is stopped again after,
+ * its drive put back, unless it was running before or the RTC's clock is
+ * LSE. drive is low (the reset value), mediumlow, mediumhigh or high, the
+ * oscillator's drive level. The rate printed is TIM5's, which HSE clocks.
+ */
+static int cmd_clock_lse(const struct shell *sh, size_t argc, char **argv)
+{
+	static const struct stm32_pclken tim_gate = STM32_CLOCK_INFO(0, LSE_TIM_NODE);
+	static const struct stm32_pclken tim_src = STM32_CLOCK_INFO(1, LSE_TIM_NODE);
+	const struct device *rcc = DEVICE_DT_GET(STM32_CLOCK_CONTROL_NODE);
+	unsigned long timeout = argc > 2 ? strtoul(argv[2], NULL, 10) : 5000;
+	uint32_t drive = LL_RCC_LSEDRIVE_LOW, was = LL_RCC_LSEDRIVE_LOW, hz;
+	bool started = false;
+	int64_t mhz, t0;
+	int rc = 0;
+
+	if (argc > 1) {
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(lse_drive_names); i++) {
+			if (!strcmp(argv[1], lse_drive_names[i]))
+				break;
+		}
+		if (i == ARRAY_SIZE(lse_drive_names)) {
+			shell_error(sh, "The drive is low, mediumlow, mediumhigh or high");
+			return -EINVAL;
+		}
+		drive = lse_drive_ll[i];
+	}
+	if (timeout == 0 || timeout > 30000) {
+		shell_error(sh, "Up to 30000 ms");
+		return -EINVAL;
+	}
+
+	shell_print(sh, "RTC clock: %s", rtc_source_name());
+
+	if (LL_RCC_LSE_IsReady()) {
+		shell_print(sh, "LSE: running already, drive %s",
+			    lse_drive_name(LL_RCC_LSE_GetDriveCapability()));
+	} else {
+		stm32_backup_domain_enable_access();
+		was = LL_RCC_LSE_GetDriveCapability();
+		LL_RCC_LSE_Disable();
+		LL_RCC_LSE_SetDriveCapability(drive);
+		LL_RCC_LSE_Enable();
+		started = true;
+		t0 = k_uptime_get();
+		while (!LL_RCC_LSE_IsReady() && k_uptime_get() - t0 < timeout)
+			k_msleep(1);
+		if (!LL_RCC_LSE_IsReady()) {
+			shell_error(sh, "LSE: not started within %lu ms, drive %s", timeout,
+				    lse_drive_name(drive));
+			rc = -ETIMEDOUT;
+			goto out;
+		}
+		shell_print(sh, "LSE: started in %ld ms, drive %s", (long)(k_uptime_get() - t0),
+			    lse_drive_name(drive));
+	}
+
+	if (clock_control_on(rcc, (clock_control_subsys_t)&tim_gate)) {
+		shell_error(sh, "TIM5 has no clock");
+		rc = -EIO;
+		goto out;
+	}
+	if (clock_control_get_rate(rcc, (clock_control_subsys_t)&tim_src, &hz)) {
+		clock_control_off(rcc, (clock_control_subsys_t)&tim_gate);
+		shell_error(sh, "TIM5 has no clock rate");
+		rc = -EIO;
+		goto out;
+	}
+	LL_TIM_DisableCounter(TIM5);
+	LL_TIM_SetPrescaler(TIM5, 0);
+	LL_TIM_SetAutoReload(TIM5, UINT32_MAX);
+	LL_TIM_SetRemap(TIM5, LL_TIM_TIM5_TI4_RMP_LSE);
+	LL_TIM_IC_Config(TIM5, LL_TIM_CHANNEL_CH4,
+			 LL_TIM_ACTIVEINPUT_DIRECTTI | LL_TIM_ICPSC_DIV8 | LL_TIM_IC_FILTER_FDIV1 |
+				 LL_TIM_IC_POLARITY_RISING);
+	LL_TIM_CC_EnableChannel(TIM5, LL_TIM_CHANNEL_CH4);
+	LL_TIM_GenerateEvent_UPDATE(TIM5);
+	LL_TIM_EnableCounter(TIM5);
+
+	mhz = lse_measure(hz);
+
+	LL_TIM_DisableCounter(TIM5);
+	LL_TIM_CC_DisableChannel(TIM5, LL_TIM_CHANNEL_CH4);
+	LL_TIM_SetRemap(TIM5, LL_TIM_TIM5_TI4_RMP_GPIO);
+	clock_control_off(rcc, (clock_control_subsys_t)&tim_gate);
+
+	if (mhz == -ETIMEDOUT) {
+		shell_error(sh, "LSE: no edges reach TIM5 though LSERDY is set");
+		rc = -EIO;
+	} else if (mhz < 0) {
+		shell_error(sh, "LSE: a capture was missed: run it again");
+		rc = -EIO;
+	} else {
+		/* Tenths of a ppm from nominal */
+		int64_t tenths = (mhz - LSE_HZ * 1000LL) * 10000 / LSE_HZ;
+		int64_t mag = tenths < 0 ? -tenths : tenths;
+
+		shell_print(sh, "LSE: %ld.%03ld Hz, %c%ld.%ld ppm, against HSE, TIM5 at %u Hz",
+			    (long)(mhz / 1000), (long)(mhz % 1000), tenths < 0 ? '-' : '+',
+			    (long)(mag / 10), (long)(mag % 10), hz);
+	}
+
+out:
+	if (started) {
+		if (LL_RCC_GetRTCClockSource() != LL_RCC_RTC_CLKSOURCE_LSE) {
+			/* Off, and as it was: the drive holds until a backup domain reset */
+			LL_RCC_LSE_Disable();
+			LL_RCC_LSE_SetDriveCapability(was);
+		}
+		stm32_backup_domain_disable_access();
+	}
+	return rc;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(sub_clock_cmds,
+	SHELL_CMD_ARG(lse, NULL,
+		      "[low|mediumlow|mediumhigh|high] [timeout-ms]: start the LSE crystal at the "
+		      "drive, say how long it took, and measure it against HSE; the RTC's clock "
+		      "is left as it is",
+		      cmd_clock_lse, 1, 2),
+	SHELL_SUBCMD_SET_END);
+SHELL_CMD_REGISTER(clock, &sub_clock_cmds, "Clock tests", NULL);
+
+#endif /* CONFIG_SOC_SERIES_STM32F7X && timers5 */
