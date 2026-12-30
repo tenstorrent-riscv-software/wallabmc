@@ -154,14 +154,17 @@ gives with its VCCIO at 1.8 V. A check whose far end is a device named
 this way runs without an operator, under `--batch` too, when nothing
 else needs hands. `--scope-channels N` says how many channels the
 oscilloscope has for the rails check, four unless said: the reference
-rail and N-1 others a pass.
+rail and N-1 others a pass. `--hse-minutes N` makes the clock group's
+HSE measurement N minutes long in place of about five, a calibration
+where the MCU's timing is in doubt: 100 minutes resolve about 1 ppm for
+each 6 ms of the uptime read's round trip, which the result says.
 
 The checks come in groups, `--only` and `--skip` taking a comma
 separated list of them:
 
 | Group | What it does | Hands |
 | --- | --- | --- |
-| `clock` | First in a run. Measures HSE, the 8 MHz clock that the core, the timers, the UARTs and the BMC's uptime run from, as the drift of `kernel uptime` against this computer's clock over up to five minutes, each end read several times and the quickest read kept, and expects it within 50 ppm, reporting the measurement's own uncertainty; a result past 50 ppm by less than that, or with an uncertainty of more than 50 ppm, as over a slow network, is skipped. This computer's clock is as good as NTP keeps it, which the result says. Then starts the LSE crystal with `clock lse`, which leaves the RTC's clock as it is, and reports how long it took, then measures it against HSE through TIM5's input capture, HSE's own error taken out once measured, to within 100 ppm. A crystal that does not start is reported, where the firmware's clock driver would wait forever for it at boot: this is the check to pass before the RTC moves to LSE. | None |
+| `clock` | First in a run. Measures HSE, the 8 MHz clock that the core, the timers, the UARTs and the BMC's uptime run from, as the drift of `kernel uptime` against this computer's clock over up to five minutes, or as long as `--hse-minutes` says, each end read several times and the quickest read kept, and expects it within 50 ppm, reporting the measurement's own uncertainty; a result past 50 ppm by less than that, or with an uncertainty of more than 50 ppm, as over a slow network, is skipped. This computer's clock is as good as NTP keeps it, which the result says. Then starts the LSE crystal with `clock lse`, which leaves the RTC's clock as it is, and reports how long it took, then measures it against HSE through TIM5's input capture, HSE's own error taken out once measured, to within 100 ppm. A crystal that does not start is reported, where the firmware's clock driver would wait forever for it at boot: this is the check to pass before the RTC moves to LSE. | None |
 | `read` | Reads each input and compares it with what an idle board shows: ID straps, power goods with the host off, the alert line, the button released. With the rails held (see below), the lines that come from the SoC's side: TJ_MAX, which the shifter's pull-up holds high with no SoC, is judged; the others are reported. | The button, when asked |
 | `sensor` | Reads the MCU's die temperature with `sensors show` and expects a bench's range. | None |
 | `mux` | Routes each mux to every route it has and has the operator read its select lines with a meter where they reach the mux, the chip's select pins on the SLT, the active-low enables inverted, and the Arduino pins on a Nucleo, then puts the chosen route back; with nobody at the bench the lines are read back as the firmware sees them, which only says the MCU drives its own pins. The SLT's UART mux is not here: the `uart` checks drive it to each endpoint. A mux a subsystem holds is skipped, and the SD slot's, whose part runs on a host rail, is checked with the first three rails held (`power hold MPM54304_EN`, the host in reset), so the host stays off; see below. | A meter |

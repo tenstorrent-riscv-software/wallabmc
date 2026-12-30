@@ -120,6 +120,7 @@ UPTIME = re.compile(r"^Uptime: (\d+) ms$")  # what "kernel uptime" prints
 HSE_READS = 8
 HSE_TARGET = 20
 HSE_WAIT = (60, 300)
+HSE_POLL = 60  # s between uptime reads while it waits: a reset is caught, and the link kept busy
 AUTO_POWERON = re.compile(r"^Host auto poweron: (\d+)$")  # a line of "config show"
 SAVED_POWERON = re.compile(r"^host_auto_poweron: (.*)$")  # its line of "config show -f"
 RESET_WAIT = 15  # seconds for the operator to press the reset button once asked
@@ -1460,7 +1461,7 @@ MAY = {"sd": ("May the BMC power slot {name} and probe the card in it: a card is
 
 class Tester:
     def __init__(self, shell, report, ask, far_ttys=None, ftdis=None, far_i2c=None, ask_line=None,
-                 scope_channels=SCOPE_CHANNELS, overwrite=()):
+                 scope_channels=SCOPE_CHANNELS, overwrite=(), hse_wait=None):
         self.sh = shell
         self.report = report
         self.ask = ask  # async (text, question, word) -> "y", "n" or "s" to skip; None when running --batch
@@ -1482,6 +1483,7 @@ class Tester:
         self.hse_ppm = None  # HSE's error in ppm, once the hse check has measured it closely enough in this run
         self.hse_measured = False  # whether the hse check measured it at all
         self.hse_within = 0.0  # the +/- ppm of hse_ppm
+        self.hse_wait = hse_wait  # s the hse check waits, from --hse-minutes; None for as long as HSE_TARGET needs
 
     async def start(self):
         """Rails a run that was killed left held, released before the idle readings, which the host
@@ -1627,9 +1629,19 @@ class Tester:
         the uptime's drift is HSE's error. The uptime was read at some instant within the read's round
         trip, and is in whole ms, so each end is known to half its round trip and 1 ms."""
         up0, t0, trip0 = await self.uptime_read()
-        wait = min(max((trip0 + 0.002) / (HSE_TARGET * 1e-6), HSE_WAIT[0]), HSE_WAIT[1])
-        print(f"  .. measuring {c.name} against this computer's clock: {wait:.0f} s", flush=True)
-        await asyncio.sleep(wait)
+        wait = round(self.hse_wait or min(max((trip0 + 0.002) / (HSE_TARGET * 1e-6), HSE_WAIT[0]), HSE_WAIT[1]))
+        print(f"  .. measuring {c.name} against this computer's clock: {wait} s", flush=True)
+        done, last = 0, up0
+        while done < wait:
+            step = min(HSE_POLL, wait - done)
+            await asyncio.sleep(step)
+            done += step
+            up = await self.uptime()
+            if up <= last:
+                raise CheckError(f"the BMC's uptime went from {last:.3f} s to {up:.3f} s: it reset during the measurement")
+            last = up
+            if wait > 600 and done % 600 == 0 and done < wait:
+                print(f"  .. {done // 60} of {wait // 60} minutes", flush=True)
         up1, t1, trip1 = await self.uptime_read()
         took = t1 - t0
         if up1 <= up0:
@@ -4703,6 +4715,9 @@ async def main():
     parser.add_argument("--scope-channels", type=int, default=SCOPE_CHANNELS, metavar="N",
                         help=f"the oscilloscope's channels, for the power group's rails check: the reference rail and N-1 "
                         f"others a pass (default {SCOPE_CHANNELS})")
+    parser.add_argument("--hse-minutes", type=int, metavar="MINUTES",
+                        help="measure HSE in the clock group for this long, in place of about five minutes, where the "
+                        "MCU's timing is in doubt: 100 give about 1 ppm for each 6 ms of the uptime read's round trip")
     parser.add_argument("--board", choices=sorted(BOARDS), help="the board, when the BMC's board target does not say")
     parser.add_argument("--only", metavar="GROUPS", help="run these check groups alone, comma separated")
     parser.add_argument("--skip", metavar="GROUPS", help="leave these check groups out, comma separated")
@@ -4752,6 +4767,8 @@ async def main():
         far_i2c[bus] = url
     if args.scope_channels < 2:
         parser.error("--scope-channels takes 2 or more")
+    if args.hse_minutes is not None and args.hse_minutes < 1:
+        parser.error("--hse-minutes takes 1 or more")
     tests = [t.lower() for t in args.test]
     selected = lambda check: ((not only or KIND_OF[type(check)] in only) and KIND_OF[type(check)] not in skip
                               and (not tests or any(t in title(check).lower() for t in tests)))
@@ -5038,7 +5055,8 @@ async def run_checks(link, args, selected, report, counts, far_ttys, ftdis, far_
             report(status, kind, what, detail)
 
         tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, ftdis, far_i2c,
-                        None if args.batch else read_line, args.scope_channels, overwrite)
+                        None if args.batch else read_line, args.scope_channels, overwrite,
+                        args.hse_minutes * 60 if args.hse_minutes else None)
         stopped = None  # what stopped the run short: a Ctrl-C, or the link lost
         try:
             await tester.start()
