@@ -2787,26 +2787,30 @@ async def read_line(prompt):
             loop.add_reader(fd, lambda: ready.done() or ready.set_result(None))
             try:
                 await ready
-                key = os.read(fd, 64).decode(errors="replace")
+                keys = os.read(fd, 64).decode(errors="replace")
             finally:
                 loop.remove_reader(fd)
-            if key == "\x03":
-                raise KeyboardInterrupt
-            if key == "\x04":
-                raise EOFError
-            if key in ("\r", "\n"):
-                break
-            if key in ("\x7f", "\b"):
-                if text:
-                    text = text[:-1]
-                    print("\b \b", end="", flush=True)
-            elif key.isprintable():
-                text += key
-                print(key, end="", flush=True)
+            # A read can bring several keys, as a pasted word and its Enter. One with an Escape in it
+            # is an arrow or a function key, no key here, and is left out whole
+            if "\x1b" in keys:
+                continue
+            for key in keys:
+                if key == "\x03":
+                    raise KeyboardInterrupt
+                if key == "\x04":
+                    raise EOFError
+                if key in ("\r", "\n"):
+                    return text
+                if key in ("\x7f", "\b"):
+                    if text:
+                        text = text[:-1]
+                        print("\b \b", end="", flush=True)
+                elif key.isprintable():
+                    text += key
+                    print(key, end="", flush=True)
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+        termios.tcsetattr(fd, termios.TCSAFLUSH, attrs)  # what a paste holds behind its line is not for the operator's shell
         print(flush=True)
-    return text
 
 
 async def ask_operator(text, question=False):
