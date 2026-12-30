@@ -62,9 +62,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from bmc_upload import probe_scheme  # noqa: E402
 
 # The shell's prompt, bmc:~$ on the websocket (CONFIG_SHELL_WEBSOCKET_PROMPT) and uart:~$ on the
-# console UART, at the end of what has arrived; and at the start of a line the shell reprinted
+# console UART, at the end of what has arrived; and at the start of a line the shell reprinted,
+# more than once where it printed the prompt again with no log line between
 PROMPT = re.compile(r"\w+:~\$ $")
-PROMPT_LINE = re.compile(r"^\w+:~\$ ")
+PROMPT_LINE = re.compile(r"^(?:\w+:~\$ )+")
 PROMPTED = re.compile(r"\w+:~\$ ")  # and anywhere in what has arrived, for typed()
 CMD_TIMEOUT = 10  # seconds for the prompt to come back after a command
 ECHO_TIMEOUT = 2  # seconds for the shell to show a line typed without its Enter, or its prompt on a Ctrl-C
