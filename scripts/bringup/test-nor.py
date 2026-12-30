@@ -1430,7 +1430,7 @@ def t_hold(arg):
         if mine:
             try:
                 X.bmc.abort()
-            except NETERR:
+            except NETERR + (Fail,):  # a console that was lost: what ended the hold is what is said
                 pass
     X.bmc.wait_state(("idle",), 15)
     return f"the mux was turned to the BMC for {seconds} s"
