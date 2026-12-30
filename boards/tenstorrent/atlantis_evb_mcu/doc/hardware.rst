@@ -975,6 +975,15 @@ Some of these change the BMC design, the rest are hardware questions.
 Bring-up checklist
 ==================
 
+#. Before WallaBMC first runs: reset the backup domain. Take standby
+   power and the cell in J62 off together, and leave them off until
+   D3V3_SB reads 0 V. Whatever ran on the MCU before, a factory test or
+   another image, may have left it set: the RTC's clock chosen, which
+   holds until this reset; LSE on, or its drive raised, where
+   ``clock lse`` below finds it running already and does not time its
+   start; or LSE bypass, where Y13 is not driven and ``clock lse`` finds
+   it does not start. This also clears the SoC-side S35390A RTC, which
+   shares VBAT. Leave the cell out until the step that fits it.
 #. Fit J69. Check PB10 low keeps the PSU off and high turns it on, and
    that PB9 follows PWR_OK. Check what it reads with the PSU in standby:
    step 1 requires it low before PS_ON, so a PSU that leaves PWR_OK open

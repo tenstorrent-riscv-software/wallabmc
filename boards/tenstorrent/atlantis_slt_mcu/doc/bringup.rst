@@ -36,6 +36,11 @@ Board set-up
    check expects: J51 open, J80 and J81 fitted.
 #. Before fitting a fan on J64, check its pinout with a meter: as drawn
    pin 1 is NC, 2 is 12 V and 3 is ground, unlike a usual fan plug.
+#. Before WallaBMC first runs, reset the MCU's backup domain: 12 V and the
+   cell in J62 off together until P_VBATL reads 0 V. A factory test or
+   another image may have chosen the RTC's clock, started the LSE or set
+   its bypass, which ``clock lse`` then misreads. This also clears the
+   SoC-side S35390A RTC. Leave the cell out until the RTC step.
 #. Flash the test build over SWD (FT4232 channel A on J39, J61 as the
    fallback).
 
