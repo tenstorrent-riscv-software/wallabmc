@@ -2734,6 +2734,9 @@ async def read_key(prompt):
     is read on the event loop, not a thread, so nothing is left to wait for at exit."""
     if not sys.stdin.isatty():
         return await asyncio.to_thread(input, prompt)
+    # A key typed before the prompt is up is not its answer. Dropped before the prompt is printed:
+    # after it, the answer itself may be waiting
+    termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     print(prompt, end="", flush=True)
     fd = sys.stdin.fileno()
     attrs = termios.tcgetattr(fd)
@@ -2767,6 +2770,7 @@ async def read_line(prompt):
     they do at input(), and not at the Enter after them."""
     if not sys.stdin.isatty():
         return await asyncio.to_thread(input, prompt)
+    termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)  # nothing typed ahead, as in read_key
     print(prompt, end="", flush=True)
     fd = sys.stdin.fileno()
     attrs = termios.tcgetattr(fd)
