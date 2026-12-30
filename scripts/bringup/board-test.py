@@ -335,6 +335,22 @@ class I2cFar:
 
 
 @dataclass
+class I2cLoop:
+    """An I2C bus of the MCU joined at its far end to another bus, one with devices on it, so
+    that the MCU finds and reads them from this end with no master or device off the board. The
+    operator makes the connection, the bus is scanned and probed as I2cBus does at the
+    devicetree's speed alone, then the operator puts the board back. On the SLT the SoC link,
+    I2C2, is wired on U67's SoC side to the SoC's own I2C4, which J67 and J68 at 2-3 put on the
+    PMIC bus: both of the SoC's I2C paths through U67, two shifter channels in series each way,
+    and the PMIC bus with the pull-ups the SoC will have on it, U67's own."""
+
+    scan: I2cBus  # the bus from this end: what must answer there, and what is read
+    setup: str  # the connection, said as a step
+    restore: str  # what puts the board back, said as a step
+    rails: str = ""
+
+
+@dataclass
 class I2cAlert:
     """A device's alert line, made to assert: a limit written over the bus so that the device must
     alert, the MCU's input read, then the limit put back and the alert cleared, and the input read
@@ -1887,6 +1903,16 @@ class Tester:
             finally:
                 await self.tidy("i2c", c.bus, f"speed not put back to {c.speed}",
                                 self.sh.ok(f"i2c speed {c.bus} {c.speed}"))
+
+    async def i2c_loop(self, c):
+        """The connection made, the bus scanned and probed from this end, the board put back."""
+        bus = c.scan.bus
+        if not await self.hands("i2c", bus, f"{c.setup}, then press Enter"):
+            return
+        try:
+            await self.i2c(c.scan)
+        finally:
+            await self.put_back("i2c", bus, c.restore)
 
     async def i2c_far(self, c):
         """The BMC a target on the bus while a master at the far end scans it and writes and
@@ -3495,19 +3521,19 @@ class Tester:
 # The checks that are all the operator's doing: with no operator, --batch, they ask for nothing
 # One whose far end is a device named on the command line runs without them: Tester.unattended()
 HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, EepromWrite, JtagLoop, UartLoop, UartCross, Scope, Reset,
-              CardDetect)
+              CardDetect, I2cLoop)
 
 KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
            I2cBus: "i2c", I2cAlert: "i2c", I2cFar: "i2c", Eeprom: "eeprom", EepromWrite: "eeprom", JtagLoop: "jtag",
            UartLoop: "uart",
            UartCross: "uart", UartPath: "uart", UartFar: "uart", Power: "power", Scope: "power", Reset: "reset",
-           CardProbe: "sd", CardDetect: "sd", CardWrite: "sd", FlashProbe: "nor", FlashWrite: "nor"}
+           CardProbe: "sd", CardDetect: "sd", CardWrite: "sd", FlashProbe: "nor", FlashWrite: "nor", I2cLoop: "i2c"}
 # The Tester method that runs a check, where it is not the group's name
 METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
           EepromWrite: "eeprom_write", Scope: "scope", UartCross: "uart_cross", UartPath: "uart_path",
           UartFar: "uart_far", CardProbe: "card_probe", CardDetect: "card_detect", CardWrite: "card_write",
-          FlashProbe: "flash_probe", FlashWrite: "flash_write"}
+          FlashProbe: "flash_probe", FlashWrite: "flash_write", I2cLoop: "i2c_loop"}
 
 
 def connect(link):
@@ -3548,6 +3574,8 @@ def title(check):
         return f"{check.name} alert on {named(check.pin)}"
     if isinstance(check, I2cFar):
         return f"I2C bus {check.bus} ({check.name}) from its far end"
+    if isinstance(check, I2cLoop):
+        return f"I2C bus {check.scan.bus} ({check.scan.name}) looped"
     if isinstance(check, Eeprom):
         return f"EEPROM {check.dev} ({check.name}) read at both ends"
     if isinstance(check, EepromWrite):
@@ -3618,6 +3646,9 @@ def steps(check):
     elif isinstance(check, I2cBus):
         if check.need:
             out.append(f"Answer whether {check.need}")
+    elif isinstance(check, I2cLoop):
+        out.append(f"{check.setup} when asked")
+        out.append(f"{check.restore} when asked")
     elif isinstance(check, I2cFar):
         out.append(f"Connect {check.where}")
         out.append(f"Name it with --far-i2c {check.bus}=URL")
@@ -3731,6 +3762,8 @@ def describe(check):
         return "scope"
     if isinstance(check, Reset):
         return f"{check.button} ({check.signal})"
+    if isinstance(check, I2cLoop):
+        return check.scan.bus
     if hasattr(check, "pin"):
         return check.pin.name
     for attr in ("name", "mux", "bus", "chain", "console"):
@@ -3886,6 +3919,19 @@ ATLANTIS_SLT = [
     I2cFar("i2c1", "I2C2 to the SoC through U67", "i2c1_target", 0x50,
            "an I2C master at 1.8 V on the SoC side of U67: SCL to U67 pin 1 (I2C2_SCL_1V8), SDA to U67 pin 3 "
            "(I2C2_SDA_1V8), ground to ground, an FT232H with VCCIO at 1.8 V and AD7 wired to SCL", rails=HOLD3),
+    # The same link with nothing off the board: wired on U67's SoC side to the SoC's I2C4, which J67 and
+    # J68 at 2-3 put on the PMIC bus, so the MCU's I2C1 finds the PMICs through both of the SoC's I2C
+    # paths, two TXS0108E channels in series on each line. At 2-3 the bus's only pull-ups are U67's
+    # own, as the SoC will have them; at the devicetree's 100 kHz alone. The bucks are on, the rails held
+    I2cLoop(I2cBus("i2c1", "I2C2 to the SoC through U67, to the PMIC bus",
+                   {0x68: "MPM54304 U53", 0x0d: "TPS546E25 U22, the VCORE stack",
+                    0x1d: "TPS546E25 U2, the VCORE secondary"}, [
+                       ("MPM54304 vendor ID", 0x68, "13", 1, mpm54304_vendor),
+                       ("MPM54304 MTP code", 0x68, "0f", 1, mpm54304_mtp),
+                   ], maybe={0x49: "TPS628681 U51", 0x41: "TPS628682 U52"}),
+            "Move J67 and J68 to 2-3, the SoC's I2C4 on the PMIC bus, and wire U67 pin 1 (I2C2_SCL_1V8) to U67 pin 4 "
+            "(I2C4_SCL_1V8) and U67 pin 3 (I2C2_SDA_1V8) to U67 pin 5 (I2C4_SDA_1V8)",
+            "Take the wires off U67 and put J67 and J68 back to 1-2, the MCU on the PMIC bus", rails=HOLD3),
     # U20 on SD slot S2, wired like the boot flash's, runs on DVDD_3V3: its select pins are not driven
     # high into it unpowered
     MuxLines("SD", [Pin("PG3", "SDIO_MUX_IN1"), Pin("PG4", "SDIO_MUX_IN2"), Pin("PE8", "SDIO_MUX_EN", low=True)],
