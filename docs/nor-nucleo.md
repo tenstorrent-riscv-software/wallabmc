@@ -383,9 +383,9 @@ The SLT bring-up must check what the Nucleo does not have, and
   those pins of the flash through the mux, so a job there has the
   flash's write-protect pin low. Here they are not wired;
 - the first job after a boot of the BMC: on the SLT the mux connects
-  the flash to MCU pins that nothing drives yet, and the chip select
-  has only the MCU's own pull-up. Here the module has the pull-up of
-  rule 2.
+  the flash to MCU pins that nothing drives yet, and only pull-ups
+  hold the chip select, the board's and the MCU's own. Here the module
+  has the pull-up of rule 2.
 
 ## 8. Where the pin numbers come from
 
