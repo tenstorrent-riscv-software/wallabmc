@@ -74,8 +74,9 @@ SGR = re.compile(r"\x1b\[[0-9;]*m")  # of them, the colours the shell gives its 
 # A log line, which shares the shell's channel: on the console UART with its level and a line end,
 # on the websocket as a frame of its own with neither
 LOGLINE = re.compile(r"^\[\d\d:\d\d:\d\d\.\d{3},\d{3}\] ")
-# A log line's parts: the console's carry the level, the websocket's do not
-LOGSTAMP = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\.(\d{3}),(\d{3})\] (?:<\w+> )?(?P<module>\S+): (?P<msg>.*)$")
+# A log line's parts: the console's carry the level, the websocket's do not. A debug line's module
+# ends at a dot, and the function's name starts the message: wallabmc_power.rail_on: P5V on
+LOGSTAMP = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\.(\d{3}),(\d{3})\] (?:<\w+> )?(?P<module>[^\s.]+)(?:: |\.)(?P<msg>.*)$")
 POWER_TIMEOUT = 30  # eleven steps of up to a second each, and their settling
 # What "jtag loop" and "console loop" print
 JTAG_LOOP = re.compile(r"^\S+ \S+: (\d+) bits, (\d+) wrong(?:, first at bit (\d+))?, (\d+) us$")
@@ -1955,7 +1956,9 @@ class Tester:
         steps = [(t, m.group(1)) for t, msg in logs for m in [re.match(r"^(?:\w+: )?(\S+) on$", msg)] if m]
         if not steps:
             self.report("FAIL", "power", "power on", "logged no steps, so the order is not checked: the sequencer's "
-                        "debug log is off or lost; the board validation build compiles it in (CONFIG_APP_BOARD_TEST)")
+                        "debug log is off or lost; the board validation build compiles it in (CONFIG_APP_BOARD_TEST), "
+                        "and over the network it needs an image built with "
+                        "CONFIG_LOG_RUNTIME_DEFAULT_LEVEL=4, or --tty")
             return
         names = [name for _, name in steps]
         if names != c.steps:
