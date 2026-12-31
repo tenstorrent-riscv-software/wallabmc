@@ -2171,8 +2171,8 @@ ADVICE = {
              "Ethernet PHY run whenever it does.",
              "The cable on J20 and the link LEDs there; `ping {host}`.",
              LEASE + " `No PHY found` there means the Ethernet PHY U25 did not answer at the "
-             "MDIO address the devicetree gives, and the BMC has no network: the first item "
-             "of the bring-up checklist."],
+             "MDIO address the devicetree gives, and the BMC has no network: Troubleshooting "
+             "in docs/board-test-slt.md."],
         nucleo=["The Nucleo's USB power and its Ethernet cable; `ping {host}`.", LEASE],
         see="docs/nor-slt.md, Before you start"),
     "refused": dict(

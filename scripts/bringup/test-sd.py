@@ -2016,8 +2016,8 @@ ADVICE = {
              "Ethernet PHY run whenever it does.",
              "The cable on J20 and the link LEDs there; `ping {host}`.",
              LEASE + " `No PHY found` there means the Ethernet PHY U25 did not answer at the "
-             "MDIO address the devicetree gives, and the BMC has no network: the first item "
-             "of the bring-up checklist."],
+             "MDIO address the devicetree gives, and the BMC has no network: Troubleshooting "
+             "in docs/board-test-slt.md."],
         nucleo=["The Nucleo's USB power and its Ethernet cable; `ping {host}`.", LEASE],
         see="docs/sd-slt.md, Before you start"),
     "refused": dict(
@@ -2153,8 +2153,8 @@ ADVICE = {
              "They are the first three steps of `power on`, which fails at the same one. "
              "The hardware reference has the power-good input of each in its table of "
              "rails: PWR_GOOD_5V (PG6) for POWER_5V_EN, PG_PH1 (PC7) for VCORE_0V8_EN, "
-             "MPM54304_GPIO (PF10) for MPM54304_EN. Its bring-up checklist says what to "
-             "measure for the last two, where the LED DS2 can hold PG_PH1 too low for the "
+             "MPM54304_GPIO (PF10) for MPM54304_EN. The bring-up notes beside it, "
+             "bringup.rst, say what to measure for the last two, where the LED DS2 can hold PG_PH1 too low for the "
              "MCU to read, and that the jumper J17 must give the VCORE enable to the MCU.",
              "`{run}{target} probe` tries again: each try holds the rails that do come up "
              "for up to a second, long enough to measure."],
