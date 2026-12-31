@@ -12,12 +12,13 @@ board-test.py against it, its console as --tty, and checks what the script did: 
 the status file keeps, and what the simulated board did and holds
 afterwards. Some cases have an operator at a terminal, who answers the
 script's questions and takes the card out and puts it back; in the others
-nobody is at the bench. Six cases need no simulated board: they check
+nobody is at the bench. Seven cases need no simulated board: they check
 the checks' headings, the command line, and the script's own tables
 against the tree: that every explanation a line names is one test-sd.py
 or test-nor.py has, and that what the script looks for in the shell's
 answers is what src/sd.c and src/nor.c print; that the power check
-finds the sequencer's steps in a console's log; that a log line behind
+finds the sequencer's steps in a console's log; that the TJ_MAX trip's
+drive is asked off until that is confirmed; that a log line behind
 a command's answer is no part of it; and what a shell that is opened
 again must do to be taken. A few of the others are
 about what the script does around every check: a word that comes with
@@ -366,6 +367,69 @@ def c_power_steps():
     said = power_on(power.steps[1::-1] + power.steps[2:], 1, True)
     if len(said) != 2 or not said[1].startswith("FAIL: host power on logged the steps "):
         raise Bad(f"of a log with two steps the other way round the power check says {said}")
+
+
+def c_power_trip():
+    """the TJ_MAX trip's drive is asked off however the trip ended, a
+    shell error or a Ctrl-C in it too, and asked again until it is
+    confirmed: the check returns only then; a Ctrl-C, stdin closed or a
+    SIGINT from elsewhere (the task cancelled) at the prompt raises, with a FAIL that says what may be left there; the
+    same when the grounding prompt is skipped or ended by Ctrl-C, as the
+    ground may be on; --batch asks nothing and skips it"""
+    bt = board_test()
+    power = next(c for c in bt.ATLANTIS_SLT if isinstance(c, bt.Power))
+
+    def trip(answers, off=True, cut=None, ground="y"):
+        """power_fault() with the trip's own reads played: (what it returned or raised, the
+        removal prompts asked, the result lines, whether the power state was read again)"""
+        said, asked, again, left = [], [], [], list(answers)
+
+        async def ask(text, question=False, word=""):
+            if not text.startswith(("Take the ground or the 1.8 V off", "The run does not go on")):
+                if ground is KeyboardInterrupt:
+                    raise KeyboardInterrupt
+                return ground  # the grounding
+            asked.append(text)
+            answer = left.pop(0)
+            if answer in (KeyboardInterrupt, EOFError, asyncio.CancelledError):
+                raise answer
+            return answer
+
+        async def driven(c, what):
+            if cut is not None:
+                raise cut
+            return off
+
+        async def released(c, what):
+            again.append(what)
+            return True
+        tester = bt.Tester(None, lambda *line: said.append(bt.report_text(*line)), None if ground is None else ask)
+        tester.power_driven, tester.power_released = driven, released
+        try:
+            got = asyncio.run(tester.power_fault(power))
+        except (KeyboardInterrupt, EOFError, asyncio.CancelledError, bt.CheckError) as e:
+            got = type(e)
+        if left:
+            raise Bad(f"of the answers {answers}, {left} were not asked for: {asked}")
+        return got, len(asked), said, bool(again)
+
+    gone = "FAIL: host TJ_MAX_3V3 trip not confirmed taken off U61 pin 7"
+    for answers, off, cut, ground, want in (
+            (["y"], True, None, "y", (True, 1, [], False)),
+            (["y"], False, None, "y", (True, 1, [], True)),  # not tripped: the release can trip it
+            (["s", "s", "y"], True, None, "y", (True, 3, [], False)),
+            (["s", KeyboardInterrupt], True, None, "y", (KeyboardInterrupt, 2, [gone], False)),
+            ([EOFError], True, None, "y", (EOFError, 1, [gone], False)),
+            ([asyncio.CancelledError], True, None, "y", (asyncio.CancelledError, 1, [gone], False)),  # a SIGINT
+            (["y"], True, bt.CheckError("power state: no answer"), "y", (bt.CheckError, 1, [], False)),
+            (["s", "y"], True, KeyboardInterrupt(), "y", (KeyboardInterrupt, 2, [], False)),
+            (["y"], True, None, "s", (False, 1, ["SKIP: host TJ_MAX_3V3 trip."], False)),  # the ground perhaps on
+            (["y"], True, None, KeyboardInterrupt, (KeyboardInterrupt, 1, [], False)),
+            ([], True, None, None, (False, 0, ["SKIP: host TJ_MAX_3V3 trip needs hands."], False))):
+        got, n, said, again = trip(answers, off, cut, ground)
+        if (got, n, [line[:len(gone)] for line in said], again) != want:
+            raise Bad(f"of the answers {answers}, the trip {'cut by ' + repr(cut) if cut else 'off' if off else 'not off'}: "
+                      f"returned {got}, {n} prompts, {said}, the power state read again: {again}")
 
 
 def c_typed_log():
@@ -903,6 +967,7 @@ def c_usage():
 
 CASES = [
     ("list", c_list), ("tables", c_tables), ("usage", c_usage), ("power-steps", c_power_steps),
+    ("power-trip", c_power_trip),
     ("typed-log", c_typed_log), ("reopen", c_reopen),
     ("sd", c_sd), ("sd-operator", c_sd_operator), ("sd-nobody", c_sd_nobody),
     ("sd-declined", c_sd_declined), ("sd-no-word", c_sd_no_word),
