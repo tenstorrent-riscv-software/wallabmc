@@ -214,9 +214,7 @@ job. A check that finds a job in its writer, a hold typed in the shell
 or a write from elsewhere, asks it to stop and says so: do not run these
 groups on a BMC through which somebody is writing. The first check of a
 group to run asks whether the BMC may start its jobs, and a `y` or an
-`n` holds for the group in that run: a board's first probe waits for the
-answers to "Questions to ask first" of the group's page, which each
-heading names. Each group's check that writes then asks for the word
+`n` holds for the group in that run. Each group's check that writes then asks for the word
 `yes`, typed out at a terminal, where every other question takes one
 key. `--overwrite sd,nor` says both on the command line, and `--batch`
 runs neither group without it.

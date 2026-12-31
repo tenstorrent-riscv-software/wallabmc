@@ -954,7 +954,7 @@ def c_sd_declined():
     and no job runs"""
     with Sim("sd") as sim:
         r = run(sim, "--all", "--only", "sd", answers=[(ANSWERS, "n")])
-        r.want(0, "SKIP: SD slot S2 not until a card is in slot S2", "as answered earlier in this run",
+        r.want(0, "SKIP: SD slot S2 not run: the BMC may not use slot S2", "as answered earlier in this run",
                PASS=0, FAIL=0, SKIP=3)
         if sim.state()["jobs"] or r.out.count(ANSWERS) != 1:
             raise Bad("a job ran, or the question came twice", r.out)
@@ -1170,7 +1170,7 @@ def c_nor_operator():
         r.want(0, "INFO: boot flash U19 is blank", PASS=5, FAIL=0, SKIP=0)
         jobs = sim.state()["jobs"]
         r = run(sim, "--all", "--only", "nor", answers=[(ANSWERS, "n")])
-        r.want(0, "SKIP: boot flash U19 not until those answers allow a job", PASS=0, FAIL=0, SKIP=2)
+        r.want(0, "SKIP: boot flash U19 not run: the BMC may not take the boot flash", PASS=0, FAIL=0, SKIP=2)
         if sim.state()["jobs"] != jobs:
             raise Bad("a job ran behind a no", r.out)
 

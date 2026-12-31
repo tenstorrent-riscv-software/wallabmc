@@ -1628,14 +1628,9 @@ def explained(cmd, words, step=""):
     return f" (scripts/bringup/test-{cmd}.py --explain {key})" if key else f' (docs/{cmd}-slt.md, "When a test fails")'
 
 
-# The question a writer's first job of a run waits for, and what a no to it leaves the rest of its group
-# as. "Those answers" are the ones to "Questions to ask first" in docs/sd-slt.md and docs/nor-slt.md,
-# which each check's heading names: a board's first probe needs them
-MAY = {"sd": ("May the BMC power slot {name} and probe the card in it: a card is in, and those answers allow it?",
-              "not until a card is in slot {name} and those answers allow a job"),
-       "nor": ("May the BMC take the boot flash: those answers allow it, and no SoC has run since the board got "
-               "its power?", "not until those answers allow a job, and the board's power was cycled if a SoC "
-               "has run")}
+# The question a writer's first job of a run waits for, and what a no to it leaves the rest of its group as
+MAY = {"sd": ("May the BMC power slot {name} and probe the card in it?", "the BMC may not use slot {name}"),
+       "nor": ("May the BMC take the boot flash?", "the BMC may not take the boot flash")}
 
 
 class Tester:
@@ -3467,7 +3462,7 @@ class Tester:
             if not ok:
                 if ok is False:
                     self.off[cmd] = f"not run: {until}, as answered earlier in this run"
-                    self.report("SKIP", cmd, name, until)
+                    self.report("SKIP", cmd, name, f"not run: {until}")
                 return None
             self.may.add(cmd)
         self.sh.take_logs()  # what the BMC logs from here on is this check's
@@ -4172,9 +4167,6 @@ def steps(check):
         out.append("Read each rail's settled voltage off the scope when asked, and say whether the rails rose and fell in order")
         out.append(f"Move channel 1 to {check.trip} for each pass's trip, ground it and drive it to 1.8 V when asked")
     elif isinstance(check, (CardProbe, CardDetect, CardWrite)):
-        out.append('Have the answers to questions 1 and 2 of docs/sd-slt.md, "Questions to ask first": each job powers '
-                   "part of the host with the SoC in reset, and the first probe leaves the MCU's pull-ups on the "
-                   "card's lines until the BMC is reset")
         if isinstance(check, CardProbe):
             out.append(f"Fit a card in slot {check.name} before you answer: the slot has no power then, and this "
                        "check writes nothing")
@@ -4184,20 +4176,10 @@ def steps(check):
         else:
             out.append(f"Have a card of {check.mib} MiB or more in slot {check.name}: EVERYTHING ON IT IS OVERWRITTEN "
                        "with test data")
-            out.append(f"Type yes when asked: six patterns of a megabyte, then {check.mib} MiB, about two minutes at "
-                       "the rates of the stand-in of docs/sd-nucleo.md")
-    elif isinstance(check, (FlashProbe, FlashWrite)):
-        out.append('Have the answers to questions 1 and 2 of docs/nor-slt.md, "Questions to ask first": from its first '
-                   "probe on, the BMC drives the flash's write-protect pin low and its reset pin high whenever it "
-                   "has the flash")
-        out.append("If a SoC has run since the board got its power, answer n when asked, cycle the board's power "
-                   "after this run and take this check in a run of its own, --only nor: the flash may not answer the "
-                   "BMC otherwise")
-        if isinstance(check, FlashWrite):
-            out.append("Have the host's boot images at hand: THE WHOLE FLASH IS OVERWRITTEN, and left blank")
-            out.append("Type yes when asked: four passes over every sector, about twelve minutes at the rates of the "
-                       "stand-in of docs/nor-nucleo.md")
-            out.append("Keep the host off afterwards until the boot images are written")
+            out.append(f"Type yes when asked: six patterns of a megabyte, then {check.mib} MiB, about two minutes")
+    elif isinstance(check, FlashWrite):
+        out.append("THE WHOLE FLASH IS OVERWRITTEN, and left blank")
+        out.append("Type yes when asked: four passes over every sector, about twelve minutes")
     return out
 
 
