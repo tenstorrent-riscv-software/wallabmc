@@ -93,6 +93,7 @@ struct nor_flash {
 	const struct device *dev;
 	const char *mux_label;			/* the board mux the flash is behind, NULL without one */
 	const char *mux_route;			/* its route to the MCU */
+	bool erases_4k;				/* the driver erases any 4 KiB, whatever its pages */
 	struct mux *mux;			/* the mux, found at init; NULL without one */
 
 	bool ready;		/* nor_flash_init() succeeded */
@@ -178,6 +179,8 @@ struct nor_flash {
 		.dev = DEVICE_DT_GET(DT_PHANDLE(node, flash)),			\
 		.mux_label = NOR_MUX_LABEL(node),				\
 		.mux_route = DT_PROP_OR(node, mux_route, NULL),			\
+		.erases_4k = DT_NODE_HAS_COMPAT(DT_PHANDLE(node, flash),	\
+						jedec_spi_nor),			\
 		.state = ATOMIC_INIT(NOR_IDLE),					\
 		.result = 1,							\
 	},
@@ -326,10 +329,19 @@ static int nor_flash_open(struct nor_flash *nor, bool flash, const char **error)
 		return ret;
 	}
 
-	/* The binding wants an ID whose last byte is the size as a power of two */
+	/*
+	 * The binding wants an ID whose last byte is the size as a power of
+	 * two. A sector is erased with flash_erase(), which takes whole pages
+	 * of the driver's layout, so a page must be a sector. The SPI NOR
+	 * driver is the exception: its page is a size it is configured with,
+	 * 64 KiB by default, but it erases any 4 KiB on a 4 KiB boundary with
+	 * the flash's smallest erase, and refuses if the flash has none that
+	 * small.
+	 */
 	if (flash_get_size(nor->dev, &size) != 0 || size > UINT32_MAX ||
 	    flash_get_page_info_by_offs(nor->dev, 0, &info) != 0 ||
-	    info.size != NOR_SECTOR ||
+	    (info.size != NOR_SECTOR &&
+	     !(nor->erases_4k && NOR_SECTOR % 4096 == 0 && info.size % NOR_SECTOR == 0)) ||
 	    (nor->have_id && (nor->id[2] > 31 || BIT(nor->id[2]) != size))) {
 		/* What was held against what: 0 where the driver gave nothing */
 		LOG_ERR("%s: %llu bytes in sectors of %u, where the writer has sectors of %u",
