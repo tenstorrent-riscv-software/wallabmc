@@ -359,6 +359,14 @@ config APP_MUXES
 	  its saved route at boot, or its default, and the mux shell command
 	  and Redfish change it.
 
+config APP_HOST_CTRL_I2C
+	bool "Provide wallabmc host control channel on I2C"
+	default y
+	depends on DT_HAS_WALLABMC_HOST_CTRL_I2C_ENABLED
+	select I2C
+	select I2C_TARGET
+	select APP_BLOCKING_WORKQUEUE
+
 config REDFISH
 	bool "Redfish server"
 	default y

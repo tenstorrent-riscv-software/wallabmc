@@ -288,6 +288,22 @@
 		status-led = &green_led;
 
 		reset-button = &user_button;
+
+		host-i2c = &i2c1;
+	};
+};
+
+/*
+ * Host control channel on the level-shifted link to the SoC: SLT SoC I2C2
+ * through U67, EVB SoC I2C0 through U105. The alert is SoC GPIO_DATA[2]
+ * on PA3 (soc_gpio2), through the auto-direction shifter (SLT U67, EVB
+ * U61): open drain, the shifter's pull-ups hold it high when released.
+ */
+&i2c1 {
+	host_ctrl_i2c: host-ctrl-i2c@20 {
+		compatible = "wallabmc,host-ctrl-i2c";
+		reg = <0x20>;
+		host-alert-gpios = <&gpioa 3 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
 	};
 };
 

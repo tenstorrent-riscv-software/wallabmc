@@ -10,6 +10,14 @@
 
 #include <zephyr/dt-bindings/gpio/gpio.h>
 
+/*
+ * No host control channel: there is no SoC software for it in this build,
+ * and the SoC link is left free for the checks' own I2C targets
+ */
+&host_ctrl_i2c {
+	status = "disabled";
+};
+
 /* The PMIC bus, I2C5 on the SLT behind J67/J68 at 1-2, for i2c scan */
 &i2c4 {
 	status = "okay";

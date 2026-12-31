@@ -370,7 +370,8 @@
 
 /*
  * Level-shifted link to the SoC (SLT: I2C2 through U67, EVB: I2C0 through
- * U105), 4.7K pull-ups both sides. Protocol and master undefined.
+ * U105), 4.7K pull-ups both sides. The SoC is the master; WallaBMC puts its
+ * host control target on it.
  */
 &i2c1 {
 	pinctrl-0 = <&i2c1_scl_pb8 &i2c1_sda_pb7>;

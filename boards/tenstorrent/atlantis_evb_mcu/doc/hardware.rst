@@ -249,7 +249,7 @@ Implemented in WallaBMC
    * - PB8 / PB7
      - MCU_S_SCL / SDA
      - ``i2c1``
-     - Level-shifted link to SoC I2C0 (enabled, unused)
+     - Level-shifted link to SoC I2C0, host control target at 0x20
    * - PE5, PE6, PE7
      - QSPI_MUX_EN, IN1, IN2
      - ``boot_flash_mux``, the ``BootFlash`` mux, + gpio-hogs
@@ -282,7 +282,8 @@ Defined in the DTS, not yet used
      - ``soc_gpio*``
      - Bidir
      - SoC GPIO_DATA[2/8/11/12] through auto-direction shifter U61. PD0
-       is also wired to header J52 pin 18 (see Known issues)
+       is also wired to header J52 pin 18 (see Known issues). GPIO2 is the
+       host control alert, active low and open drain
    * - PF6-PF9, PB2, PB6
      - STM_QSPI_*
      - ``quadspi``, ``mx25l12833f`` (disabled)
@@ -801,7 +802,8 @@ I2C buses
      - PB8 SCL, PB7 SDA
      - SoC I2C0 through TXS0102 U105 (3.3 V side on D3V3_SB, OE from
        DVDD_1V8), 4.7K pull-ups both sides, nothing else on the SoC side.
-       Protocol and master undefined.
+       The SoC is the master; WallaBMC's host control target answers at
+       0x20 (see ``docs/host-ctrl-i2c.md``).
    * - MCU_P
      - I2C4 (``i2c4``, disabled)
      - PD12 SCL, PD13 SDA
@@ -819,7 +821,10 @@ with nothing else attached: the SoC sees 1.8 V when the MCU drives
 
 GPIO2/8/11/12_3V3 go through TXS0108E U61 with OE from DVDD_1V8: undriven
 until MPM54304 is enabled, and no pull-downs (they would fight the shifter's
-pull-ups). TJ_MAX_3V3 comes through SN74AVC4T245 U103, a fixed direction
+pull-ups). GPIO2 is the exception: the MCU drives it as the host control
+alert, open drain with no pull and released from boot, so it pulls low only
+while an alert is pending and never fights the pull-ups. TJ_MAX_3V3 comes
+through SN74AVC4T245 U103, a fixed direction
 push-pull buffer that is high-Z while DVDD_1V8 is off, so the DTS gives PG0
 a pull-down and the sequencer's ``fault`` input reads low until then (see
 Power). The MCU-facing I2C shifters U105 and U107 have their 3.3 V side on

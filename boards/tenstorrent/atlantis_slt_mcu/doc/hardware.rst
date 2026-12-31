@@ -220,7 +220,7 @@ Implemented in WallaBMC
    * - PB8 / PB7
      - I2C2_SCL_3V3 / SDA_3V3
      - ``i2c1``
-     - Level-shifted link to SoC I2C2 (enabled, unused)
+     - Level-shifted link to SoC I2C2, host control target at 0x20
    * - PE5, PE6, PE7
      - QSPI_MUX_EN, IN1, IN2
      - ``boot_flash_mux``, the ``BootFlash`` mux, + gpio-hogs
@@ -264,7 +264,8 @@ Defined in the DTS, not yet used
      - ``soc_gpio*``
      - Bidir
      - SoC GPIO_DATA[2/8/11/12] through auto-direction shifters. GPIO11/12
-       also on header J53 pins 3/1
+       also on header J53 pins 3/1. GPIO2 is the host control alert,
+       active low and open drain
    * - PA8
      - SDIO0_DET
      - ``sdio0_det``
@@ -826,7 +827,8 @@ I2C buses
      - I2C1 (``i2c1``)
      - PB8 SCL, PB7 SDA
      - SoC I2C2 through auto-direction shifter U67, 4.7K pull-ups both
-       sides. Protocol and master undefined.
+       sides. The SoC is the master; WallaBMC's host control target
+       answers at 0x20 (see ``docs/host-ctrl-i2c.md``).
    * - I2C5
      - I2C4 (``i2c4``, disabled)
      - PD12 SCL, PD13 SDA
@@ -839,7 +841,10 @@ All TXS0108E/TXS0102 shifters between the SoC and the MCU have their OE
 pulled to DVDD_1V8. Until MPM54304 is enabled, TJ_MAX_3V3 and
 GPIO2/8/11/12_3V3 are undriven on the MCU side; firmware must ignore them
 until DVDD_1V8 is up, and must not add pull-downs (they would fight the
-shifters' internal pull-ups once enabled). Those pull-ups also make
+shifters' internal pull-ups once enabled). GPIO2 is the exception: the
+MCU drives it as the host control alert, open drain with no pull and
+released from boot, so it pulls low only while an alert is pending and
+never fights the pull-ups. Those pull-ups also make
 TJ_MAX_3V3 read high whenever the SoC does not drive it, so the
 sequencer acts only on its edges (see Power).
 
