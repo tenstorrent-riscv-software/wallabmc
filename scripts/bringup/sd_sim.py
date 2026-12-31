@@ -42,7 +42,12 @@ A FAULT is a name, some with =VALUE:
                    sd for them
     https-only     this firmware serves HTTPS, and answers here only with
                    a redirect to it
-    auto-on        auto power-on is enabled: the host is on after a reset
+    auto-on        auto power-on is enabled, until the shell's config host
+                   auto_poweron disable: the host is on after a reset
+    auto-unsaved   config host auto_poweron disable says it is done, and
+                   the flash keeps the setting it had: its save failed
+    no-storage     the config storage did not mount: config show -f says
+                   there is none, and nothing is saved
     rails          the slot's rail does not come up
     no-card        the slot is empty
     no-answer      card detect says a card is there and none answers
@@ -313,6 +318,8 @@ class Board:
         self.down = 0.0         # no HTTP answer until then: a BMC that resets
         self.power_ups = 0
         self.jobs = 0
+        self.auto_on = "auto-on" in faults  # the BMC's setting: config show says it
+        self.auto_saved = 1 if self.auto_on else None  # in its flash, config show -f: None for not stored
         self.boot()
         if "host-on" in faults:
             self.host_on = True
@@ -693,7 +700,8 @@ class Board:
             self.out("*** Booting MCUboot sim ***")
             self.t0 = time.monotonic()
             self.log("inf", "wallabmc", "BMC boot complete")
-            if "auto-on" in self.f:
+            self.auto_on = bool(self.auto_saved)  # loaded again from the flash
+            if self.auto_on:
                 self.host_on = True
                 self.log("inf", "wallabmc_power", "System Power State changed to: ON")
 
@@ -769,7 +777,7 @@ def handler_for(board, auth):
                 return self.answer(200, {
                     "jobs": board.jobs, "power_ups": board.power_ups, "rails": board.rails,
                     "state": board.state,
-                    "written": board.card.written, "host_on": board.host_on,
+                    "written": board.card.written, "host_on": board.host_on, "auto_on": board.auto_on, "auto_saved": board.auto_saved,
                     "card_present": board.card.present,
                     "sector0": board.card.read(0, SECTOR).hex()})
             if "https-only" in board.f:
@@ -787,7 +795,7 @@ def handler_for(board, auth):
             if self.path == "/redfish/v1/Systems/system":
                 return self.answer(200, {
                     "PowerState": "On" if board.host_on else "Off",
-                    "PowerRestorePolicy": "AlwaysOn" if "auto-on" in board.f
+                    "PowerRestorePolicy": "AlwaysOn" if board.auto_on
                     else "AlwaysOff"})
             return self.answer(200, {"FirmwareVersion": "sim", "UUID": board.uuid})
 
@@ -957,6 +965,21 @@ def bench(board, words):
             board.held = True
         board.log("inf", "wallabmc_power", f"Host rails held up to {words[2]}, host in reset")
         return []
+    if cmd == "config show":  # of what src/config.c prints, the line about auto power-on
+        return [f"Host auto poweron: {int(board.auto_on)}"]
+    if cmd == "config show -f":  # of the items in flash, the one about auto power-on
+        if "no-storage" in board.f:
+            return ["no persistent config storage"]
+        return ["--- Configuration flash ---", "host_auto_poweron: "
+                + ("(not stored)" if board.auto_saved is None else str(board.auto_saved)),
+                "---------------------------"]
+    if cmd == "config host auto_poweron disable":  # as the firmware, which says so even when the save fails
+        board.auto_on = False
+        if "auto-unsaved" not in board.f and "no-storage" not in board.f:
+            board.auto_saved = 0
+        return ["Host auto poweron disabled"]
+    if cmd == "power off":  # nothing on success, as the shell's: the log says the change
+        return [] if board.power(False) == 204 else ["power off failed (err=-16)"]
     if cmd == "power release":
         with board.lock:
             if not board.held:

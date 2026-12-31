@@ -99,6 +99,7 @@ UART_LOOP_PASSES = 16  # and how many times over
 SENSOR = re.compile(r"^Sensor (\S+): (-?\d+\.\d+) °C$")  # what "sensors show" prints
 UPTIME = re.compile(r"^Uptime: (\d+) ms$")  # what "kernel uptime" prints
 AUTO_POWERON = re.compile(r"^Host auto poweron: (\d+)$")  # a line of "config show"
+SAVED_POWERON = re.compile(r"^host_auto_poweron: (.*)$")  # its line of "config show -f"
 RESET_WAIT = 15  # seconds for the operator to press the reset button once asked
 READY = "Press Enter when ready"  # the prompt where the heading has said what to set up
 RULE = "-" * 80  # between checks
@@ -3742,6 +3743,83 @@ async def campaign_end(campaign, args, checks, stopped=False):
           f"{campaign.summary(checks)}")
 
 
+async def booted(sh, cmd, timeout=CMD_TIMEOUT):
+    """A command the shell refuses until the BMC's boot is over, typed again until it takes it, for
+    up to 30 s: its output."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + 30
+    while True:
+        out = await sh.run(cmd, timeout=timeout)
+        if not any("must wait for boot to finish" in line for line in out) or loop.time() >= end:
+            return out
+        await asyncio.sleep(1)
+
+
+def saved_on(lines):
+    """Whether config show -f says that the BMC powers the host on when it boots: False when its
+    flash holds 0, or nothing, from which the boot takes 0; True when it holds another number; None
+    when it says neither, as when the item could not be read, or there is no persistent storage,
+    which is also what a storage that failed to mount says: a later boot may find a setting there."""
+    m = next((m for m in map(SAVED_POWERON.match, map(str.strip, lines)) if m), None)
+    if m is None or m.group(1).startswith("(could not read"):
+        return None
+    return m.group(1) not in ("0", "(not stored)")
+
+
+async def host_off(sh, name, nucleo):
+    """The bench made the run's: auto power-on disabled, saved in the BMC's config, so that the resets
+    of the BMC that the checks and their troubleshooting take do not power the host on; then the host
+    powered off, as the checks drive pins, muxes and rails it uses. Each said when it was needed.
+    False, said, when either cannot be done."""
+    # power state first: the shell refuses it until the boot is over, and the config is loaded by
+    # then; config show is not refused, and before that it shows the defaults, not what is saved
+    try:
+        out = await booted(sh, "power state")
+    except CheckError as e:
+        out = [f"no answer ({e})"]
+    if any("must wait for boot to finish" in line for line in out):
+        print(f"{name}: the BMC's boot did not finish within 30 s: power state still says "
+              f"{' / '.join(out)}", file=sys.stderr)
+        return False
+    state = out[-1] if out and out[-1].startswith("Host power state: ") else f"no answer ({' / '.join(out)})"
+    out = await sh.run("config show")
+    auto = next((m for m in map(AUTO_POWERON.match, out) if m), None)
+    on = auto is not None and auto.group(1) != "0"
+    # The flash as well as what the BMC runs with: a disable whose save failed leaves 0 here and the
+    # old setting there, which the next boot takes
+    stored = saved_on(await sh.run("config show -f"))
+    if on or stored is not False:
+        said = await sh.run("config host auto_poweron disable")
+        # The shell says disabled even when the save failed: the flash says whether it took
+        saved = await sh.run("config show -f") if any("Host auto poweron disabled" in line for line in said) else []
+        if saved_on(saved) is not False:
+            print(f"{name}: auto power-on {'is enabled' if on or stored else 'may be saved as enabled'}, and could "
+                  f"not be disabled for good: config host auto_poweron "
+                  f"disable says {' / '.join(said) or 'nothing'}"
+                  + (f", and config show -f says {' / '.join(line for line in saved if 'auto' in line or 'storage' in line) or 'nothing of it'}"
+                     if saved else ""), file=sys.stderr)
+            return False
+        was = ("enabled" if on else "saved as enabled in the BMC's flash" if stored
+               else "not shown as saved off by config show -f")
+        print(f"{name}: auto power-on was {was}: disabled now, and saved, so that a reset of the BMC does not "
+              "power the host on")
+    if nucleo and state.startswith("no answer"):  # a Nucleo has no host power
+        return True
+    if state.endswith(": off"):
+        return True
+    if state.startswith("no answer"):  # a BMC that does not answer is not one to drive pins on
+        print(f"{name}: power state: {state}", file=sys.stderr)
+        return False
+    said = await booted(sh, "power off", timeout=POWER_TIMEOUT)
+    now = await sh.value("power state")
+    if said or not now.endswith(": off"):
+        print(f"{name}: the host is not off, power state said {state!r}, and power off "
+              f"{'says ' + ' / '.join(said) if said else 'did not change it'}: {now!r}", file=sys.stderr)
+        return False
+    print(f"{name}: the host was on, power state said {state!r}: powered off for the checks")
+    return True
+
+
 async def run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts, overwrite=()):
     """Open the shell, name the board, run what the menu chooses, keeping each check's result as it
     ends; 0, 130 when stopped by Ctrl-C, or 2 when the board or the build is not one to test."""
@@ -3778,15 +3856,7 @@ async def run_checks(link, args, selected, report, counts, far_ttys, campaign, i
             print(f"{link.name}: its shell has no gpio command: build the BMC as its test board variant"
                   f" (docs/board-test.md)", file=sys.stderr)
             return 2
-        try:
-            state = await sh.value("power state")
-        except CheckError as e:
-            # A Nucleo has no host power; a BMC that does not answer is not one to drive pins on
-            state = "" if board.startswith("nucleo") else f"no answer ({e})"
-        if state and not state.endswith(": off"):
-            print(f"{link.name}: the host is not off, power state says {state!r}: the checks drive pins, "
-                  "muxes and rails it uses; type `power off` in the BMC's shell first, or wait for it "
-                  "to finish booting", file=sys.stderr)
+        if not await host_off(sh, link.name, board.startswith("nucleo")):
             return 2
         mode, picked, chosen = await choose(campaign, checks, args)
         if not chosen:

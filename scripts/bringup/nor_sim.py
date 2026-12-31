@@ -43,7 +43,12 @@ A FAULT is a name, some with =VALUE:
                    help of nor for them
     https-only     this firmware serves HTTPS, and answers here only with
                    a redirect to it
-    auto-on        auto power-on is enabled: the host is on after a reset
+    auto-on        auto power-on is enabled, until the shell's config host
+                   auto_poweron disable: the host is on after a reset
+    auto-unsaved   config host auto_poweron disable says it is done, and
+                   the flash keeps the setting it had: its save failed
+    no-storage     the config storage did not mount: config show -f says
+                   there is none, and nothing is saved
     mux-held       something else in the firmware holds the flash's mux:
                    every job ends in flash mux held
     mux-fault      the mux's controller was not ready when the BMC booted:
@@ -361,6 +366,8 @@ class Board:
         self.seen = threading.Condition()
         self.jobs = 0
         self.aborts = 0
+        self.auto_on = "auto-on" in faults  # the BMC's setting: config show says it
+        self.auto_saved = 1 if self.auto_on else None  # in its flash, config show -f: None for not stored
         self.boot()
         if "host-on" in faults:
             self.host_on = True
@@ -753,7 +760,8 @@ class Board:
             self.out("*** Booting MCUboot sim ***")
             self.t0 = time.monotonic()
             self.log("inf", "wallabmc", "BMC boot complete")
-            if "auto-on" in self.f:
+            self.auto_on = bool(self.auto_saved)  # loaded again from the flash
+            if self.auto_on:
                 self.host_on = True
                 self.log("inf", "wallabmc_power", "System Power State changed to: ON")
 
@@ -902,7 +910,7 @@ def handler_for(board, auth):
                 return self.answer(200, board.status())
             if path == "/redfish/v1/Systems/system":
                 return self.answer(200, {
-                    "PowerRestorePolicy": "AlwaysOn" if "auto-on" in board.f
+                    "PowerRestorePolicy": "AlwaysOn" if board.auto_on
                     else "AlwaysOff",
                     "PowerState": "On" if board.host_on else "Off"})
             return self.answer(200, {"FirmwareVersion": "sim", "UUID": board.uuid})
@@ -1103,6 +1111,25 @@ def command(board, words):
                     ("nor", 2048, 832), ("http_server", 4096, 2760),
                     ("shell_uart", 3072, 1128), ("sysworkq", 2048, 408),
                     ("logging", 1024, 296), ("main", 3072, 1704)))]
+    if cmd == "config show":  # of what src/config.c prints, the line about auto power-on
+        return [f"Host auto poweron: {int(board.auto_on)}"]
+    if cmd == "config show -f":  # of the items in flash, the one about auto power-on
+        if "no-storage" in board.f:
+            return ["no persistent config storage"]
+        return ["--- Configuration flash ---", "host_auto_poweron: "
+                + ("(not stored)" if board.auto_saved is None else str(board.auto_saved)),
+                "---------------------------"]
+    if cmd == "config host auto_poweron disable":  # as the firmware, which says so even when the save fails
+        board.auto_on = False
+        if "auto-unsaved" not in board.f and "no-storage" not in board.f:
+            board.auto_saved = 0
+        return ["Host auto poweron disabled"]
+    if cmd == "power off":  # nothing on success, as the shell's: the log says the change
+        with board.lock:
+            if board.host_on:
+                board.log("inf", "wallabmc_power", "System Power State changed to: OFF")
+            board.host_on = False
+        return []
     if cmd == "vpd show":       # what scripts/bringup/board-test.py asks first
         return [f"BMC UUID: {board.uuid}", "BMC version: sim", "BMC Zephyr version: sim",
                 "BMC board target: atlantis_slt_mcu/stm32f746xx/test"]

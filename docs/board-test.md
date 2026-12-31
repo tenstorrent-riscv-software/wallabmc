@@ -149,10 +149,15 @@ power sequence up to step 3 with `power hold MPM54304_EN`, the host in
 reset, as the SD writer borrows them; the rails are released before the
 `power`, `sd`, `nor` and `reset` groups and at the end; a check that is all hands is
 skipped by `--batch` before the rails are held for it. The host reads as
-off meanwhile, and power on and off are refused, as for any borrower;
-before the first hold the script exits unless `power state` says off, so
-`power off` first, and a run begins by releasing rails a run that did
-not finish left held, which the host reads as off through. The checks
+off meanwhile, and power on and off are refused, as for any borrower.
+At its start the script waits up to 30 s for the BMC's boot to finish,
+then disables auto power-on when `config show` or the flash, `config
+show -f`, has it on, `config host auto_poweron disable`, checked saved
+with `config show -f`, so that a reset of the BMC does not power the
+host on, and powers the host off with `power off` when `power state`
+says it is not off, each said when it is done; it exits when any of
+these cannot be done. A run then begins by releasing rails a
+run that did not finish left held, which the host reads as off through. The checks
 run in the order of the board's list: those that need no rails first,
 group by group as in the table, the PMIC bus read with its bucks off,
 then those that need the rails held, then `power`, `sd` and `nor`,
@@ -199,7 +204,8 @@ takes `power`, write the boot images or leave `power` out. On a board
 whose SoC has run since the board got its power, answer `n` for the
 flash, cycle the board's power, and take its checks in a run of their
 own, `--only nor`; with auto power-on enabled the SoC starts again at
-that power-up, so disable it first, `config host auto_poweron disable`.
+that power-up, so disable it first, `config host auto_poweron disable`,
+as any earlier run of the script has done.
 The two groups are in the SLT's table alone: the stand-in of
 [sd-nucleo.md](sd-nucleo.md) and [nor-nucleo.md](nor-nucleo.md), whose
 flash is another part, is the bench of `test-sd.py` and `test-nor.py`

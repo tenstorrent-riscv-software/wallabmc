@@ -535,13 +535,14 @@ def hands(sim):
             ("Put the card back", lambda: sim.card(True) or "\n")]
 
 
-def sd_healthy(*args, **how):
+def sd_healthy(*args, faults=(), **how):
     """A run of the sd group on a healthy board whose card is a file: the
-    result, the board's state afterwards, and what --check-card says"""
+    result, the board's state afterwards, and what --check-card says.
+    faults: the board's, that are not the card's"""
     tmp = tempfile.mkdtemp(prefix="board-selftest-card-")
     try:
         card = os.path.join(tmp, "card.img")
-        with Sim("sd", options=("--card", card, "--card-size", str(96 << 20))) as sim:
+        with Sim("sd", *faults, options=("--card", card, "--card-size", str(96 << 20))) as sim:
             if "answers" in how:
                 how["answers"] = how["answers"](sim)
             r = run(sim, "--all", "--only", "sd", *args, **how)
@@ -569,6 +570,52 @@ def c_sd():
         raise Bad(f"the board was left as {state}", r.out)
     if check.returncode:
         raise Bad("test-sd.py --check-card does not take the card that board-test.py wrote", check.stdout + check.stderr)
+
+
+def c_sd_auto_on():
+    """a BMC that booted with auto power-on enabled, the host on: the
+    script disables auto power-on and powers the host off, each said,
+    before the checks, which then run as on a healthy board"""
+    r, state, _ = sd_healthy("--batch", "--overwrite", "sd", faults=("auto-on", "host-on"))
+    r.want(0, "PASS: SD slot S2 answers 3 probes", "PASS: SD slot S2 image of 64 MiB written and read back",
+           PASS=8, FAIL=0, SKIP=1, INFO=1)
+    for words in ("auto power-on was enabled: disabled now, and saved",
+                  "the host was on, power state said 'Host power state: on': powered off for the checks"):
+        if words not in r.out:
+            raise Bad(f"the run does not say {words!r}", r.out)
+    if state["host_on"] or state["auto_on"]:
+        raise Bad(f"the board was left as {state}", r.out)
+
+
+def c_sd_auto_unsaved():
+    """auto power-on enabled, and its disable not saved, though the shell
+    says it is done: the flash says what took, so the run stops before
+    any check, saying so, and the host is left as it was; the same in a
+    run again, with config show saying 0 by then and the flash still 1"""
+    with Sim("sd", "auto-on", "host-on", "auto-unsaved") as sim:
+        for again in (False, True):
+            r = run(sim, "--batch", "--overwrite", "sd", "--all", "--only", "sd")
+            r.want(2, PASS=0, FAIL=0, SKIP=0)
+            for words in ("could not be disabled for good", "config show -f says host_auto_poweron: 1"):
+                if words not in r.out:
+                    raise Bad(f"the run{' again' if again else ''} does not say {words!r}", r.out)
+            state = sim.state()
+            if state["jobs"] or not state["host_on"] or state["auto_saved"] != 1:
+                raise Bad(f"the board was left as {state}", r.out)
+
+
+def c_sd_no_storage():
+    """config show -f says there is no persistent storage, which is also
+    what a storage that failed to mount says, and may hold auto power-on
+    enabled for a later boot: the run stops before any check, saying so"""
+    with Sim("sd", "no-storage") as sim:
+        r = run(sim, "--batch", "--overwrite", "sd", "--all", "--only", "sd")
+        r.want(2, PASS=0, FAIL=0, SKIP=0)
+        for words in ("could not be disabled for good", "config show -f says no persistent config storage"):
+            if words not in r.out:
+                raise Bad(f"the run does not say {words!r}", r.out)
+        if sim.state()["jobs"]:
+            raise Bad("a job ran", r.out)
 
 
 def c_sd_operator():
@@ -969,7 +1016,7 @@ CASES = [
     ("list", c_list), ("tables", c_tables), ("usage", c_usage), ("power-steps", c_power_steps),
     ("power-trip", c_power_trip),
     ("typed-log", c_typed_log), ("reopen", c_reopen),
-    ("sd", c_sd), ("sd-operator", c_sd_operator), ("sd-nobody", c_sd_nobody),
+    ("sd", c_sd), ("sd-auto-on", c_sd_auto_on), ("sd-auto-unsaved", c_sd_auto_unsaved), ("sd-no-storage", c_sd_no_storage), ("sd-operator", c_sd_operator), ("sd-nobody", c_sd_nobody),
     ("sd-declined", c_sd_declined), ("sd-no-word", c_sd_no_word),
     ("sd-no-card", c_sd_no_card), ("sd-rails", c_sd_rails), ("sd-pattern", c_sd_pattern),
     ("sd-detect", c_sd_detect), ("sd-hot-reset", c_sd_hot_reset), ("sd-stranger", c_sd_stranger),
