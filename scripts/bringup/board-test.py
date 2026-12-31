@@ -11,7 +11,7 @@ console UART:
     scripts/bringup/board-test.py --insecure http://192.168.1.5
     scripts/bringup/board-test.py --only i2c,mux --insecure http://192.168.1.5
     scripts/bringup/board-test.py --tty /dev/ttyUSB2
-    scripts/bringup/board-test.py --tty /dev/ttyUSB2 --insecure http://192.168.1.5
+    scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only sd,nor
     scripts/bringup/board-test.py --status slt-7.json --insecure http://192.168.1.5
     scripts/bringup/board-test.py --list
 
@@ -36,11 +36,11 @@ asks whether to keep the run's results and for a note on it, and a second
 Ctrl-C quits with the file untouched. --list shows the runs and where each
 check stands.
 The groups sd and nor go through the BMC's card writer and boot flash
-writer: they probe from the shell, and send images to the BMC's address with
-scripts/sd-write.py and scripts/nor-write.py, so the address may be given
-beside --tty. They OVERWRITE the card in the slot and the whole boot flash:
-each asks first, the word yes typed out before anything is written, and
---overwrite sd,nor says it on the command line, as --batch needs it.
+writer, all from the shell: they probe, and write test data that the BMC
+makes itself with the test build's sd fill and nor fill, so they need no
+network either. They OVERWRITE the card in the slot and the whole boot
+flash: each asks first, the word yes typed out before anything is written,
+and --overwrite sd,nor says it on the command line, as --batch needs it.
 Over the network the password is -p, $WALLABMC_PASSWORD or prompted for,
 and the websockets package is needed; over the console UART neither is.
 A BMC given as an address alone is taken as https when port 443 answers, and as http when
@@ -59,7 +59,6 @@ import signal
 import socket
 import ssl
 import sys
-import tempfile
 import termios
 import time
 import tty
@@ -67,10 +66,10 @@ import zlib
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-# The probe for an address alone is bmc_upload's, in scripts/, and so is the client of one request
+# The probe for an address alone is bmc_upload's, in scripts/
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from bmc_upload import Bmc, HttpError, probe_scheme  # noqa: E402
+from bmc_upload import probe_scheme  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))  # test-sd.py and test-nor.py are beside this script
 
@@ -100,12 +99,13 @@ UART_LOOP_PASSES = 16  # and how many times over
 SENSOR = re.compile(r"^Sensor (\S+): (-?\d+\.\d+) °C$")  # what "sensors show" prints
 UPTIME = re.compile(r"^Uptime: (\d+) ms$")  # what "kernel uptime" prints
 AUTO_POWERON = re.compile(r"^Host auto poweron: (\d+)$")  # a line of "config show"
+SAVED_POWERON = re.compile(r"^host_auto_poweron: (.*)$")  # its line of "config show -f"
 RESET_WAIT = 15  # seconds for the operator to press the reset button once asked
 READY = "Press Enter when ready"  # the prompt where the heading has said what to set up
 RULE = "-" * 80  # between checks
 MIB = 1024 * 1024
 PROBE_WAIT = 40  # seconds for "sd probe" or "nor probe": the shell itself waits 30 for the job
-WRITE_WAIT = 1800  # seconds for a writer's client to end
+WRITE_WAIT = 1800  # seconds for an sd fill or nor fill job to end
 # Seconds a job that is still there is waited for, as test-sd.py and test-nor.py wait: the SD controller
 # gives up on data that does not come by then, and a flash job that has not ended by then is stuck
 JOB_WAIT = {"sd": 400, "nor": 30}
@@ -114,11 +114,16 @@ STATUS = re.compile(r"^\S+: (\w+(?: \(stalled\))?), host \w+$")  # the first lin
 FOUND = re.compile(r"^(?:card|flash): (.+)$")  # what a probe found
 NOT_DONE = re.compile(r"failed: (.+?) \(err=-?\d+\)")  # "sd probe failed: no card (err=-19)", "last job: failed: ..."
 DETECT = re.compile(r"^card detect ([01]), as the job read it$")
-SECTORS = re.compile(r"\((\d+) sectors written, (\d+) unchanged\)$")  # the end of nor-write.py's last line
+SECTORS = re.compile(r"(\d+) sectors written, (\d+) unchanged$")  # the end of a nor write's last job line
 # Log messages that tell of a failure, where the line carries no level, the websocket's
 TROUBLE = re.compile(r"fail|error|not good|mismatch|invalid|no card|no flash|the ID reads", re.I)
 # After these the next pattern says more about the same card; after any other, the same again
 DATA_ERRORS = ("write failed", "read failed", "verify mismatch")
+# The sd group's patterns, as test-sd.py's test patterns, for sd fill: a name, the pattern and its seed
+SD_PATTERNS = (("zeros", "00", 0), ("ones", "ff", 0), ("0f", "0f", 0), ("5a", "5a", 0), ("walking", "walking", 0),
+               ("random", "random", 11))
+# A job that sd fill or nor fill could not start or that failed: its words, and how far a nor write got
+FILL_FAILED = re.compile(r"failed: (.+?) \(err=-?\d+\)(?:, (after \d+ of \d+ bytes))?")
 
 
 def log_entry(line):
@@ -381,8 +386,8 @@ class UartCross:
     """Two host consoles connected to each other at the far end, each TX to the other's RX, and a
     pattern sent from each and read back on the other by "console loop" at each baud rate: a
     receiver against the other transmitter's clock, which a loopback never is, so a baud rate
-    off on one UART shows. Run after the loopbacks, and skipped when either failed, so that a
-    failure here is read against single paths known to be good."""
+    off on one UART shows. Run after the loopbacks, so that a failure here is read against the
+    single paths' own results."""
 
     a: str  # the consoles' node labels
     b: str
@@ -489,8 +494,8 @@ class CardDetect:
 
 @dataclass
 class CardWrite:
-    """Images sent to the BMC's address with scripts/sd-write.py, the tool a card is written with, and
-    read back by the BMC: a megabyte of each of test-sd.py's data patterns, then the image that names
+    """Test data the BMC makes and writes itself with sd fill, the card writer's job without an image,
+    and reads back: a megabyte of each of test-sd.py's data patterns, then the image that names
     itself, which test-sd.py --check-card reads in another reader. EVERYTHING ON THE CARD IS
     OVERWRITTEN: the word yes is asked for first, or --overwrite gives it."""
 
@@ -510,8 +515,8 @@ class FlashProbe:
 
 @dataclass
 class FlashWrite:
-    """Four passes over every sector with scripts/nor-write.py, the tool the flash is written with, each
-    read back by the BMC: 00; data of its own in every page; the same again, when nothing must have to
+    """Four passes over every sector with nor fill, the flash writer's job with test data the BMC makes
+    itself, each read back by the BMC: 00; data of its own in every page; the same again, when nothing must have to
     be written; ff, which leaves the flash blank. THE WHOLE FLASH IS OVERWRITTEN: the word yes is asked
     for first, or --overwrite gives it. One probe goes before the first pass, and no other part than
     the board's is written."""
@@ -1026,7 +1031,7 @@ class Shell:
         """The mux's chosen route and its holder, from the mux shell listing; None when the build
         has no such mux, or no muxes at all."""
         line = await self.value(f"mux {name}")
-        m = re.match(rf"{re.escape(name)}\s+(\S+)\s+of (.*?)(?:, on \S+ for (?P<owner>.*?)|, lines on \S+)?"
+        m = re.match(rf"{re.escape(name)}\s+(\S+)\s+of (.*?)(?:, on (?:no route|\S+) for (?P<owner>.*?)|, lines on (?:no route|\S+))?"
                      r"(?P<held>, not routed by hand)?$", line)
         if not m:
             if line.startswith("No mux ") or "command not found" in line:
@@ -1149,7 +1154,7 @@ MAY = {"sd": ("May the BMC power slot {name} and probe the card in it: a card is
 
 
 class Tester:
-    def __init__(self, shell, report, ask, far_ttys=None, http=None, overwrite=()):
+    def __init__(self, shell, report, ask, far_ttys=None, overwrite=()):
         self.sh = shell
         self.report = report
         self.ask = ask  # async (text, question, word) -> "y", "n" or "s" to skip; None when running --batch
@@ -1159,12 +1164,11 @@ class Tester:
         # released what a run that was killed left behind
         self.hold_sent = True
         self.eeprom_bad = set()  # the EEPROMs whose read check did not pass in this run: nothing is written to them
-        self.http = http  # where the writers' tools reach the BMC, and its login; None with the console alone
         self.overwrite = set(overwrite)  # the groups --overwrite named: nothing is asked for them
         self.may = set()  # the groups whose jobs the operator has allowed in this run
         self.off = {}  # group -> why the rest of its checks are skipped in this run
         self.unfit = {}  # group -> why its check that writes is not run: this run's probe check did not pass
-        self.down = False  # send() has closed the link: it waits for the shell to come back, or gave up
+        self.down = False  # fill() has lost the shell: it waits for the shell to come back, or gave up
 
     async def start(self):
         """Rails a run that was killed left held, released before the idle readings, which the host
@@ -1350,10 +1354,18 @@ class Tester:
             # The sections first: an output driven high into a section that is still ON would source
             # current through its resistor. Not confirmed, the pins stay inputs and the route unset.
             # No return from here, which would swallow an exception on its way out, a lost link's too.
-            if self.ask is not None and await self.ask(f"Set {c.name} to {c.restore}, then press Enter: the {c.mux} "
-                                                       f"mux drives its lines again, on {chosen}") != "y":
-                self.report("FAIL", "switch", what, f"{c.name} not confirmed at {c.restore}: the lines are left as "
-                            f"inputs; set it so, then restart the BMC to have {c.mux} driven again")
+            left = (f"{c.name} not confirmed at {c.restore}: the lines are left as inputs; set it so, then "
+                    f"restart the BMC to have {c.mux} driven again")
+            try:
+                confirmed = self.ask is None or await self.ask(
+                    f"Set {c.name} to {c.restore}, then press Enter: the {c.mux} mux drives its lines again, "
+                    f"on {chosen}") == "y"
+            except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
+                # A second Ctrl-C, stdin closed, a SIGINT from elsewhere: quitting, with what is left said
+                self.report("FAIL", "switch", what, left)
+                raise
+            if not confirmed:
+                self.report("FAIL", "switch", what, left)
             else:
                 # Outputs again, with the polarity the mux driver configured, each tried, then the route drives them
                 for _, pin, low in c.sections:
@@ -2083,7 +2095,7 @@ class Tester:
         logs = [(t, msg) for t, module, msg in filter(None, map(log_entry, self.sh.take_logs())) if module == c.module]
         if out or not any(msg == want for _, msg in logs):
             said = out + [msg for _, msg in logs if "fail" in msg or " good " in msg]
-            self.report("FAIL", "power", cmd, ": " + " / ".join(said) if said else f"did not log '{want}'")
+            self.report("FAIL", "power", cmd, " / ".join(said) if said else f"did not log '{want}'")
             return None
         self.report("PASS", "power", cmd, f"logged '{want}'")
         return logs
@@ -2153,8 +2165,62 @@ class Tester:
         pull-up holds it high and the sequencer acts on a rising edge alone, then driven high.
         Returns whether the host is off afterwards."""
         what = f"{c.fault.signal} trip"
-        if not await self.hands("power", what, f"Ground {c.trip}, then press Enter"):
+        if self.ask is None:  # --batch: SKIP, nobody there to have put a ground on
+            return await self.hands("power", what, f"Ground {c.trip}, then press Enter")
+        try:
+            # The prompt inside: the ground may be on when it is skipped or Ctrl-C ends it
+            if not await self.hands("power", what, f"Ground {c.trip}, then press Enter"):
+                return False
+            off = await self.power_driven(c, what)
+        finally:
+            # Not left on, however the trip ended: with the host off the 1.8 V would feed an unpowered
+            # shifter, and a ground holds the fault. The pins are read again next, and later checks
+            # power the shifter's rails
+            await self.power_trip_off(c, what)
+        if not off:
+            off = await self.power_released(c, what)
+        return off
+
+    async def power_trip_off(self, c, what):
+        """Have the trip's drive taken off, asked again until it is: the run does not go on with it
+        there. A Ctrl-C at the prompt, stdin closed, or a SIGINT from elsewhere, which cancels the
+        task, stops the run with a failure that says what may be left. Run from a finally: no return
+        from here, which would swallow an exception."""
+        text = f"Take the ground or the 1.8 V off {c.trip}, then press Enter"
+        while True:
+            try:
+                if await self.ask(text) == "y":
+                    break
+            except (KeyboardInterrupt, EOFError, asyncio.CancelledError):  # the last: a SIGINT from elsewhere
+                self.report("FAIL", "power", what, f"not confirmed taken off {c.trip}: a ground or 1.8 V left there "
+                            "feeds the shifter or holds the fault; take it off before the host or its rails are "
+                            "powered again")
+                raise
+            text = (f"The run does not go on with a ground or 1.8 V on {c.trip}: take it off, then press Enter, "
+                    "or Ctrl-C to stop the run")
+
+    async def power_released(self, c, what):
+        """The fault's far side let go with the host not tripped, as when the 1.8 V was skipped: the
+        shifter's pull-up then gives it its rising edge, which can trip it. Returns whether the host
+        is off, waited for, the log's tail too, when the trip was logged."""
+        await self.settle()
+        logs = [msg for t, module, msg in filter(None, map(log_entry, self.sh.take_logs())) if module == c.module]
+        trip = next((msg for msg in logs if msg.endswith("asserted, powering off")), None)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + POWER_TIMEOUT
+        while True:
+            state = await self.sh.value("power state")
+            if trip is None or state.endswith(": off") or loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.5)
+        if not state.endswith(": off"):
             return False
+        self.report("INFO", "power", what, f"the host went off once {c.trip} was let go, the pull-up's rising edge: "
+                    + (trip or "logged no trip"))
+        return True
+
+    async def power_driven(self, c, what):
+        """The fault grounded at its far side, then driven high: returns whether the host is off."""
         level = await self.sh.get(c.fault)
         if level:
             self.report("FAIL", "power", what, f"{c.fault.signal} reads 1 with its far side grounded: the drive "
@@ -2191,8 +2257,8 @@ class Tester:
         self.report("PASS", "power", f"{c.fault.signal} trip", f"{trip}, off {round((times[off] - times[trip]) * 1000)} ms later")
         return True
 
-    # The card slot and the boot flash, through the BMC's writers: a job that brings no image is typed in
-    # the shell, and an image is sent to the BMC's address by the tool a user writes with
+    # The card slot and the boot flash, through the BMC's writers: every job is typed in the shell, the
+    # writes too, of test data that the BMC makes itself
 
     async def writer(self, cmd, name, write=False):
         """Before a check through a writer, one that writes or not: its status lines, or None with a SKIP
@@ -2299,95 +2365,84 @@ class Tester:
         said = said[:2] + said[2:][-2:]
         return explained(cmd, words, step) + (f"; the BMC logged: {' / '.join(said)}" if said else "")
 
-    async def same_bmc(self):
-        """Is the address the images go to this shell's BMC? With the shell on the console the two could be
-        two boards: the UUID that vpd show printed must be the one the address gives over Redfish. Over
-        the network the shell and the tools have one address. A CheckError says what was found instead,
-        before anything is sent."""
-        if not isinstance(self.sh.link, TtyLink):
-            return
-        http = self.http
-        try:
-            status, _, body = await asyncio.to_thread(
-                Bmc(http.url, http.password, http.insecure, timeout=10).request, "GET", "/redfish/v1/Managers/bmc")
-            theirs = json.loads(body).get("UUID") if status == 200 else None
-        except (OSError, HttpError, ValueError) as e:
-            raise CheckError(f"the BMC at {http.base} does not answer: {os_error_text(e)}: nothing was written") from None
-        if status != 200:
-            raise CheckError(f"the BMC at {http.base} {'refuses the password' if status == 401 else 'does not say which BMC it is'}"
-                             f" (HTTP {status}): nothing was written")
-        if not self.sh.uuid or theirs != self.sh.uuid:
-            raise CheckError(f"the BMC at {http.base} has the UUID {theirs}, and the shell on {self.sh.link.name} is of "
-                             f"the BMC {self.sh.uuid or 'whose build has none of its own'}: are they one board's? "
-                             "Nothing was written")
-
     async def agreed(self, cmd, name, loss):
-        """Leave to overwrite: the tools' address there and this shell's BMC's, then the word yes, typed at a
-        terminal, or --overwrite. A key pressed by habit must not start it. False, with a SKIP line,
-        without it."""
-        if self.http is None:
-            self.report("SKIP", cmd, name, "needs the BMC's address beside --tty: the images go to it over HTTP")
-            return False
-        await self.same_bmc()
+        """Leave to overwrite: the word yes, typed at a terminal, or --overwrite. A key pressed by habit must
+        not start it. False, with a SKIP line, without it."""
         if cmd in self.overwrite:
             return True
-        answer = await self.ask(f"{loss} of the BMC at {self.http.base} IS OVERWRITTEN with test data: overwrite it?",
-                                word="yes")
+        answer = await self.ask(f"{loss} of the BMC on {self.sh.link.name} IS OVERWRITTEN with test data: "
+                                "overwrite it?", word="yes")
         if answer == "y":
             return True
         self.report("SKIP", cmd, name, "not overwritten: " + (
             "not agreed to" if answer == "s" else f"there is no terminal to agree at, and no --overwrite {cmd}"))
         return False
 
-    async def send(self, cmd, data, doing):
-        """One image sent by the writer's own tool, scripts/sd-write.py or nor-write.py, run as a user runs
-        it: (its last line, the seconds it took). A CheckError with the tool's words, which for a job that
-        failed are the BMC's. Nothing is typed meanwhile: the link is read, and its log lines kept."""
-        http, loop = self.http, asyncio.get_running_loop()
-        want = f"ok, crc32 {zlib.crc32(data):08x}"
+    async def fill(self, cmd, size, pattern, seed, doing):
+        """One write of test data that the BMC makes itself, typed as sd fill or nor fill and followed in
+        the writer's status until it is over: (the last job's line, the seconds it took). Its CRC-32 must
+        be that of test_data() of test-sd.py, which makes the same bytes. A CheckError with the BMC's
+        words for a job that was not taken or that failed."""
+        loop = asyncio.get_running_loop()
+        want = f"crc32 {zlib.crc32(kit('test-sd').test_data(pattern, size, seed)):08x}"
+        words = f"{cmd} fill {size} {pattern}" + (f" {seed}" if pattern in ("random", "named") else "")
         print(f"  .. {NOUN[cmd]} {doing}", flush=True)
-        with tempfile.NamedTemporaryFile(prefix="board-test-", suffix=".img") as image:
-            image.write(data)
-            image.flush()
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, os.path.join(HERE, "..", f"{cmd}-write.py"),
-                *(["--insecure"] if http.insecure else []), http.base, image.name,
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "WALLABMC_PASSWORD": http.password})
-            done = asyncio.create_task(proc.communicate())
-            began, lost = loop.time(), None
-            try:
-                while not done.done():
-                    if loop.time() - began > WRITE_WAIT:
-                        raise CheckError(f"nothing more: it did not end in {WRITE_WAIT} s and was stopped")
-                    if lost is None:
-                        try:
-                            await self.sh.flush(0.25)
-                        except CheckError as e:  # the shell went away, as when the BMC resets: the tool's end says how the write went
-                            lost = e
-                    else:
-                        await asyncio.wait([done], timeout=0.25)
-            finally:
-                if proc.returncode is None:  # Ctrl-C, or the time is up: the check's end stops the job
-                    proc.kill()
-                await asyncio.wait([done])
-        took = loop.time() - began
-        if lost is None and proc.returncode:
-            try:
-                await self.sh.run("")
-            except CheckError as e:  # a BMC that reset says nothing on its old websocket
-                lost = e
-        if lost is not None:
+        began = loop.time()
+        try:
+            out = await self.sh.run(words, timeout=PROBE_WAIT)
+        except LinkLost:
+            raise
+        except CheckError as e:  # the shell went away: open it again for the cleanup, which ends a job begun
             self.down = True
             await self.sh.reopen(60)  # a LinkLost ends the run, as after any reset
             self.down = False
-        out, err = ([line.strip() for line in text.decode(errors="replace").replace("\r", "\n").split("\n")
-                     if line.strip()] for text in done.result())
-        if proc.returncode == 0 and out and out[-1].startswith(want):
-            return out[-1], took
-        prefix = f"{cmd}-write: "
-        raise CheckError(next((line.removeprefix(prefix) for line in reversed(err) if line.startswith(prefix)), None)
-                         or (err or out or [f"nothing, and it ended with status {proc.returncode}"])[-1])
+            raise CheckError(f"{e}; the shell is open again, and the command is not typed again") from None
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            # The shell may still be in the command, which waits up to 30 s for the job to start: the
+            # cleanup's status and abort would queue behind it and time out, and the write go on after
+            # the run. An Enter's prompt first, which comes once the command is over, or at once if
+            # it was never sent; a second Ctrl-C quits without it
+            print(f"  .. stopped: waiting up to {PROBE_WAIT} s for the BMC's shell to have started the job, so "
+                  "that it can be ended", flush=True)
+            try:
+                await self.sh.run("", timeout=PROBE_WAIT)
+            except CheckError:  # the cleanup says what it finds
+                pass
+            raise
+        m = next(filter(None, map(FILL_FAILED.search, out)), None)
+        if m:
+            raise CheckError(m.group(1) + (f", {m.group(2)}" if m.group(2) else ""))
+        if not any("bytes of test data" in line or "still starting" in line for line in out):
+            raise CheckError(f"{words}: {' / '.join(out) or 'no answer'}")
+        while True:
+            if loop.time() - began > WRITE_WAIT:
+                raise CheckError(f"nothing more: it did not end in {WRITE_WAIT} s")
+            await asyncio.sleep(1)
+            try:
+                out = await self.sh.run(f"{cmd} status")
+            except LinkLost:
+                raise
+            except CheckError:  # the shell went away, as when the BMC resets
+                self.down = True
+                await self.sh.reopen(60)  # a LinkLost ends the run, as after any reset
+                self.down = False
+                out = await self.sh.run(f"{cmd} status")
+            if "last job: none" in out or "must wait for boot to finish" in out:  # only a boot forgets the job
+                raise CheckError("the BMC reset during the write: it knows of no job any more")
+            state = next((m.group(1) for m in map(STATUS.match, out) if m), None)
+            if state is None:
+                raise CheckError(f"{cmd} status: {' / '.join(out) or 'no answer'}")
+            if state.endswith("(stalled)"):
+                raise CheckError(f"the job has not moved for 15 s: {cmd} status says {state}")
+            if state == "idle":
+                break
+        last = next((line.removeprefix("last job: ") for line in out if line.startswith("last job: ")), "nothing")
+        m = FILL_FAILED.match(last)
+        if m:
+            raise CheckError(m.group(1) + (f", {m.group(2)}" if m.group(2) else ""))
+        if not last.startswith("ok, ") or want not in last:
+            raise CheckError(f"{last}, where test-sd.py's test data has {want}")
+        return last, loop.time() - began
 
     async def card_probe(self, c):
         if await self.writer("sd", c.name) is None:
@@ -2482,26 +2537,25 @@ class Tester:
         if await self.writer("sd", c.name, write=True) is None or not await self.agreed(
                 "sd", c.name, f"EVERYTHING ON THE CARD IN SLOT {c.name}"):
             return
-        sd = kit("test-sd")
-        images = [(f"pattern {name}, 1 MiB", lambda make=make: make(MIB)) for name, make in sd.PATTERNS]
-        images.append((f"image of {c.mib} MiB", lambda: sd.signed(c.mib * MIB, c.mib)))
+        images = [(f"pattern {name}, 1 MiB", MIB, pattern, seed) for name, pattern, seed in SD_PATTERNS]
+        images.append((f"image of {c.mib} MiB", c.mib * MIB, "named", c.mib))
         good, sent = 0, False  # the images that went well, and whether the data of one reached the card
         try:
-            for i, (what, make) in enumerate(images):
-                if i == len(sd.PATTERNS) and good < i:
+            for i, (what, size, pattern, seed) in enumerate(images):
+                if i == len(SD_PATTERNS) and good < i:
                     # Some patterns pass and others do not: single data lines, which the kit explains
                     self.report("INFO", "sd", c.name, f"{good} of {i} patterns were written and read back" + (
                         ": those that fail say what the data lines cannot carry (scripts/bringup/test-sd.py "
                         "--explain pattern)" if good else "") + "; the image is not written")
                     break
                 try:
-                    last, took = await self.send("sd", make(), f"{c.name}: {what}")
+                    last, took = await self.fill("sd", size, pattern, seed, f"{c.name}: {what}")
                 except LinkLost:
                     self.report("INFO", "sd", c.name, "may hold part of an image, with zeros in its first sector, if "
                                 "the write had begun: write the card again before the SoC boots from it")
                     raise
                 except CheckError as e:
-                    self.report("FAIL", "sd", c.name, f"{what}: sd-write.py says: {e}{await self.failed('sd', str(e))}")
+                    self.report("FAIL", "sd", c.name, f"{what}: the BMC says: {e}{await self.failed('sd', str(e))}")
                     if not str(e).startswith(DATA_ERRORS):
                         break  # not the data's: the next image would say the same
                     sent = True
@@ -2516,7 +2570,7 @@ class Tester:
                 self.report("INFO", "sd", c.name, "holds test data, with zeros in its first sector where a write "
                             "did not end well: write the card again before the SoC boots from it")
             else:
-                self.report("INFO", "sd", c.name, "may hold part of an image, with zeros in its first sector, if the "
+                self.report("INFO", "sd", c.name, "may hold part of the test data, with zeros in its first sector, if the "
                             "write had begun: write the card again before the SoC boots from it")
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("  .. stopped: the card may hold test data, with zeros in its first sector where a write did not "
@@ -2577,27 +2631,25 @@ class Tester:
                 f"found another part than this board's: {found} (scripts/bringup/test-nor.py --explain part)"))
             return
         size = c.mib * MIB
-        passes = (("zero", "00 in every sector", lambda: bytes(size)),
-                  ("unique", "data of its own in every page", lambda: kit("test-nor").unique(size)),
-                  ("reread", "the same data again", None),
-                  ("erase", "ff in every sector", lambda: b"\xff" * size))
-        data = None
+        passes = (("zero", "00 in every sector", "00", 0),
+                  ("unique", "data of its own in every page", "random", 1),
+                  ("reread", "the same data again", "random", 1),
+                  ("erase", "ff in every sector", "ff", 0))
         try:
-            for step, what, make in passes:
-                data = make() if make else data
+            for step, what, pattern, seed in passes:
                 try:
-                    last, took = await self.send("nor", data, f"{c.name}: {what}")
+                    last, took = await self.fill("nor", size, pattern, seed, f"{c.name}: {what}")
                 except LinkLost:
                     self.report("INFO", "nor", c.name, "may hold test data, the passes behind this one not run: write "
                                 "the boot images with scripts/nor-write.py before the host is powered on")
                     raise
                 except CheckError as e:
-                    self.report("FAIL", "nor", c.name, f"{what}: nor-write.py says: {e}"
+                    self.report("FAIL", "nor", c.name, f"{what}: the BMC says: {e}"
                                 f"{await self.failed('nor', str(e), step)}")
                     break
                 m = SECTORS.search(last)
                 if m is None:
-                    raise CheckError(f"{what}: nor-write.py says: {last}")
+                    raise CheckError(f"{what}: nor status says: {last}")
                 written, unchanged = int(m.group(1)), int(m.group(2))
                 if step == "reread" and written:
                     self.report("FAIL", "nor", c.name, f"{what}: {written} sectors differed and were written again "
@@ -3118,7 +3170,7 @@ ATLANTIS_SLT = [
                    ("OTP_PWRRDY at the SoC", "across R871 (OTP_PWRRDY to ground)", "about 1.65 V, not 3.3 V"),
                    ("PG_PH1", "PC7 (PG_PH1, clamped by DS2)", "at least 2.3 V, the MCU's input high level")]),
     # The card slot and the boot flash through the BMC's writers (docs/sd-slt.md, docs/nor-slt.md): jobs typed
-    # in the shell, images sent to the BMC's address with scripts/sd-write.py and scripts/nor-write.py. A job
+    # in the shell, the test data made by the BMC itself with sd fill and nor fill. A job
     # takes the host power lockout itself, and the card writer brings the slot's three rails up for each job,
     # so nothing is held for these. Behind power: no check then powers the host on over a flash that these
     # leave blank; on a board whose SoC ran there, the flash is for a later run, its power cycled first
@@ -3349,15 +3401,27 @@ class Interrupts:
     """SIGINT, Ctrl-C anywhere but at a prompt, taken on the event loop for the run: each one
     cancels the main task, which the run loop catches the first time, to stop and offer the
     results so far, and lets through after that, to quit with the file untouched. Ctrl-C at a
-    prompt is a KeyboardInterrupt from read_key or read_line, and goes the same ways."""
+    prompt is a KeyboardInterrupt from read_key or read_line, counted as it is pressed, and goes
+    the same ways."""
+
+    run = None  # the run's, in which a Ctrl-C at a prompt is counted
 
     def __init__(self, task):
         self.task = task
         self.count = 0
+        Interrupts.run = self
 
     def __call__(self):
         self.count += 1
         self.task.cancel()
+
+
+def prompt_ctrl_c():
+    """A Ctrl-C at a prompt, to raise: counted now, not where it is caught, as a second Ctrl-C at a
+    cleanup's prompt is raised in place of the first, which then never reaches the run loop."""
+    if Interrupts.run is not None:
+        Interrupts.run.count += 1
+    return KeyboardInterrupt()
 
 
 async def read_key(prompt):
@@ -3387,7 +3451,7 @@ async def read_key(prompt):
         loop.remove_reader(fd)
         termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
     if key == "\x03":
-        raise KeyboardInterrupt
+        raise prompt_ctrl_c()
     if key == "\x04":
         raise EOFError
     if key in ("\r", "\n"):
@@ -3428,7 +3492,7 @@ async def read_line(prompt):
                 continue
             for key in keys:
                 if key == "\x03":
-                    raise KeyboardInterrupt
+                    raise prompt_ctrl_c()
                 if key == "\x04":
                     raise EOFError
                 if key in ("\r", "\n"):
@@ -3473,15 +3537,14 @@ async def main():
                                      epilog=f"check groups: {', '.join(KINDS)}")
     parser.add_argument("bmc", nargs="?", metavar="BMC",
                         help="BMC address: https, or http when only port 80 answers, which needs --insecure; or give its "
-                        "console with --tty, and then the address is where the sd and nor groups send their images")
+                        "console with --tty instead")
     parser.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
                         help="BMC admin password over the network (default $WALLABMC_PASSWORD, else prompted for)")
     parser.add_argument("-k", "--insecure", action="store_true",
                         help="reach the BMC insecurely: over http, the password in the clear, or over https without "
-                        "verifying its certificate; not needed with --tty alone")
+                        "verifying its certificate; not with --tty")
     parser.add_argument("--tty", metavar="DEV",
-                        help="the BMC's serial console, /dev/ttyUSB2: the shell is driven there, with no network but "
-                        "for the images of the sd and nor groups, which need the BMC's address as well")
+                        help="the BMC's serial console, /dev/ttyUSB2: the shell is driven there, with no network")
     parser.add_argument("--baud", type=int, default=115200, help="the console tty's rate (default 115200)")
     parser.add_argument("--far-tty", metavar="ROUTE/CONSOLE=DEV", action="append", default=[],
                         help="a tty on this machine at the far end of a console's mux route, for the uart group's loops "
@@ -3547,7 +3610,8 @@ async def main():
         return 0
     if not args.tty and not args.bmc:
         parser.error("the BMC's address, or its console with --tty, is needed")
-    http = None
+    if args.tty and args.bmc:
+        parser.error("the BMC's address or its console with --tty, not both: every group runs on the console")
     if args.bmc:
         try:
             url = one_address(bmc_url(args.bmc, args.insecure))
@@ -3560,10 +3624,6 @@ async def main():
                 args.password = getpass.getpass("BMC password: ")
             except EOFError:  # no terminal to ask at
                 parser.error("no password: give -p or $WALLABMC_PASSWORD")
-        # Where the writers' tools reach the BMC, and its login
-        http = argparse.Namespace(url=url, base=f"{url.scheme}://{url.netloc}", password=args.password,
-                                  insecure=args.insecure)
-    # The shell on the console where one is given: the address is then for the writers' tools alone
     link = TtyLink(args.tty, args.baud) if args.tty else WsLink(url, args.password, args.insecure)
 
     counts = {}
@@ -3576,7 +3636,7 @@ async def main():
     interrupts = Interrupts(asyncio.current_task())
     loop.add_signal_handler(signal.SIGINT, interrupts)
     try:
-        rc = await run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts, http, overwrite)
+        rc = await run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts, overwrite)
     except CheckError as e:
         print(f"{link.name}: {e}", file=sys.stderr)
         if isinstance(e, LinkLost):
@@ -3683,7 +3743,84 @@ async def campaign_end(campaign, args, checks, stopped=False):
           f"{campaign.summary(checks)}")
 
 
-async def run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts, http=None, overwrite=()):
+async def booted(sh, cmd, timeout=CMD_TIMEOUT):
+    """A command the shell refuses until the BMC's boot is over, typed again until it takes it, for
+    up to 30 s: its output."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + 30
+    while True:
+        out = await sh.run(cmd, timeout=timeout)
+        if not any("must wait for boot to finish" in line for line in out) or loop.time() >= end:
+            return out
+        await asyncio.sleep(1)
+
+
+def saved_on(lines):
+    """Whether config show -f says that the BMC powers the host on when it boots: False when its
+    flash holds 0, or nothing, from which the boot takes 0; True when it holds another number; None
+    when it says neither, as when the item could not be read, or there is no persistent storage,
+    which is also what a storage that failed to mount says: a later boot may find a setting there."""
+    m = next((m for m in map(SAVED_POWERON.match, map(str.strip, lines)) if m), None)
+    if m is None or m.group(1).startswith("(could not read"):
+        return None
+    return m.group(1) not in ("0", "(not stored)")
+
+
+async def host_off(sh, name, nucleo):
+    """The bench made the run's: auto power-on disabled, saved in the BMC's config, so that the resets
+    of the BMC that the checks and their troubleshooting take do not power the host on; then the host
+    powered off, as the checks drive pins, muxes and rails it uses. Each said when it was needed.
+    False, said, when either cannot be done."""
+    # power state first: the shell refuses it until the boot is over, and the config is loaded by
+    # then; config show is not refused, and before that it shows the defaults, not what is saved
+    try:
+        out = await booted(sh, "power state")
+    except CheckError as e:
+        out = [f"no answer ({e})"]
+    if any("must wait for boot to finish" in line for line in out):
+        print(f"{name}: the BMC's boot did not finish within 30 s: power state still says "
+              f"{' / '.join(out)}", file=sys.stderr)
+        return False
+    state = out[-1] if out and out[-1].startswith("Host power state: ") else f"no answer ({' / '.join(out)})"
+    out = await sh.run("config show")
+    auto = next((m for m in map(AUTO_POWERON.match, out) if m), None)
+    on = auto is not None and auto.group(1) != "0"
+    # The flash as well as what the BMC runs with: a disable whose save failed leaves 0 here and the
+    # old setting there, which the next boot takes
+    stored = saved_on(await sh.run("config show -f"))
+    if on or stored is not False:
+        said = await sh.run("config host auto_poweron disable")
+        # The shell says disabled even when the save failed: the flash says whether it took
+        saved = await sh.run("config show -f") if any("Host auto poweron disabled" in line for line in said) else []
+        if saved_on(saved) is not False:
+            print(f"{name}: auto power-on {'is enabled' if on or stored else 'may be saved as enabled'}, and could "
+                  f"not be disabled for good: config host auto_poweron "
+                  f"disable says {' / '.join(said) or 'nothing'}"
+                  + (f", and config show -f says {' / '.join(line for line in saved if 'auto' in line or 'storage' in line) or 'nothing of it'}"
+                     if saved else ""), file=sys.stderr)
+            return False
+        was = ("enabled" if on else "saved as enabled in the BMC's flash" if stored
+               else "not shown as saved off by config show -f")
+        print(f"{name}: auto power-on was {was}: disabled now, and saved, so that a reset of the BMC does not "
+              "power the host on")
+    if nucleo and state.startswith("no answer"):  # a Nucleo has no host power
+        return True
+    if state.endswith(": off"):
+        return True
+    if state.startswith("no answer"):  # a BMC that does not answer is not one to drive pins on
+        print(f"{name}: power state: {state}", file=sys.stderr)
+        return False
+    said = await booted(sh, "power off", timeout=POWER_TIMEOUT)
+    now = await sh.value("power state")
+    if said or not now.endswith(": off"):
+        print(f"{name}: the host is not off, power state said {state!r}, and power off "
+              f"{'says ' + ' / '.join(said) if said else 'did not change it'}: {now!r}", file=sys.stderr)
+        return False
+    print(f"{name}: the host was on, power state said {state!r}: powered off for the checks")
+    return True
+
+
+async def run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts, overwrite=()):
     """Open the shell, name the board, run what the menu chooses, keeping each check's result as it
     ends; 0, 130 when stopped by Ctrl-C, or 2 when the board or the build is not one to test."""
     async with Shell(link) as sh:
@@ -3719,15 +3856,7 @@ async def run_checks(link, args, selected, report, counts, far_ttys, campaign, i
             print(f"{link.name}: its shell has no gpio command: build the BMC as its test board variant"
                   f" (docs/board-test.md)", file=sys.stderr)
             return 2
-        try:
-            state = await sh.value("power state")
-        except CheckError as e:
-            # A Nucleo has no host power; a BMC that does not answer is not one to drive pins on
-            state = "" if board.startswith("nucleo") else f"no answer ({e})"
-        if state and not state.endswith(": off"):
-            print(f"{link.name}: the host is not off, power state says {state!r}: the checks drive pins, "
-                  "muxes and rails it uses; type `power off` in the BMC's shell first, or wait for it "
-                  "to finish booting", file=sys.stderr)
+        if not await host_off(sh, link.name, board.startswith("nucleo")):
             return 2
         mode, picked, chosen = await choose(campaign, checks, args)
         if not chosen:
@@ -3740,7 +3869,7 @@ async def run_checks(link, args, selected, report, counts, far_ttys, campaign, i
             lines.append(report_text(status, kind, what, detail))
             report(status, kind, what, detail)
 
-        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, http, overwrite)
+        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, overwrite)
         stopped = None  # what stopped the run short: a Ctrl-C, or the link lost
         try:
             await tester.start()
@@ -3760,9 +3889,10 @@ async def run_checks(link, args, selected, report, counts, far_ttys, campaign, i
             print(RULE, flush=True)
         except LinkLost as e:
             stopped = e
-        except (KeyboardInterrupt, asyncio.CancelledError) as e:
-            # The first Ctrl-C, at a prompt or not; a cancel from anywhere else is not one
-            if not isinstance(e, KeyboardInterrupt) and interrupts.count != 1:
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            # The first Ctrl-C, at a prompt or not, each counted as it came; a cancel from anywhere
+            # else is not one
+            if interrupts.count != 1:
                 raise
             asyncio.current_task().uncancel()
             stopped = "Ctrl-C"

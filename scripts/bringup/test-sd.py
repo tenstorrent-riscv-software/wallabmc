@@ -18,13 +18,17 @@ is given with --tty.
 EVERYTHING ON THE CARD IS OVERWRITTEN with test data, and nothing puts
 back what it held. Host power on is refused while a job runs.
 
-The steps for a board, in order. TTY is the BMC's serial console:
+The steps for a board, in order. TTY is the BMC's serial console; -k
+takes the BMC's certificate unchecked, or its plain HTTP on the test
+build, which step 1 needs:
 
-    test-sd.py --tty TTY BMC hold   1: the slot powered and at the BMC for
+    test-sd.py -k --tty TTY BMC hold
+                                    1: the slot powered and at the BMC for
                                     a minute, for a meter; needs no card
-    test-sd.py --tty TTY BMC probe  2: a first look and three more probes
+    test-sd.py -k --tty TTY BMC probe
+                                    2: a first look and three more probes
                                     of the card; nothing is written
-    test-sd.py --tty TTY BMC        3: validate the board: a first look
+    test-sd.py -k --tty TTY BMC     3: validate the board: a first look
                                     that writes nothing, a question, then
                                     the tests of the set board; the card
                                     is left with a test image
@@ -102,6 +106,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import socket
 import ssl
@@ -119,7 +124,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The probe for an address alone is bmc_upload's, in scripts/
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(HERE))
-from bmc_upload import probe_scheme  # noqa: E402
+try:
+    from bmc_upload import probe_scheme  # noqa: E402
+except ImportError:
+    # A copy of this script by itself: the address needs its scheme
+    def probe_scheme(host, insecure):
+        raise ValueError(f"{host}: scripts/bmc_upload.py is not beside this script to find "
+                         "the scheme, so give http:// or https:// in front of the address")
 SD_WRITE = os.path.join(os.path.dirname(HERE), "sd-write.py")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # On the console: the STM32 Ethernet driver out of receive buffers, and a
@@ -139,6 +150,11 @@ NETERR = (OSError, http.client.HTTPException, ValueError)
 def tls_options():
     """The writer's options for the BMC's certificate, as this run has them."""
     return (["--insecure"] if X.insecure else []) + (["--cafile", X.cafile] if X.cafile else [])
+
+
+def tls_words():
+    """The same, as words of a command line to type"""
+    return "".join(f"{shlex.quote(w)} " for w in tls_options())
 # The first bytes of an image that names itself, see signed()
 MAGIC = b"WallaBMC test-sd image 1\n"
 # The image of the tests of the service: 128 KiB of 512-byte stripes, 0x55
@@ -349,6 +365,75 @@ def image(n, seed=1, mbr=False):
     return bytes(data)
 
 
+# The test data that the BMC makes itself, for sd fill and nor fill: the
+# same bytes as test_data_make() in src/test_data.c. Random data comes a
+# 4 KiB page at a time: 1024 little-endian words, the states of an
+# xorshift32 generator that starts from the seed, each XORed with the
+# page's number times an odd constant. A named image has a header of its
+# own in its first sector, as signed() has
+FILL_MAGIC = b"WallaBMC fill image 1\n"
+FILL_PAGE = 4096
+FILL_LANES = int.from_bytes(b"\x01\0\0\0" * (FILL_PAGE // 4), "little")  # a word in every lane
+
+
+def fill_page(seed):
+    """The 1024 words of every page of seed's random data, as one number,
+    before the page's own constant"""
+    x = (seed * 0x2545F491 ^ 0xA5A5A5A5) & 0xFFFFFFFF or 1
+    words = []
+    for _ in range(FILL_PAGE // 4):
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFFFFFF
+        words.append(x)
+    return int.from_bytes(b"".join(w.to_bytes(4, "little") for w in words), "little")
+
+
+def fill_header(size, seed):
+    """The first sector of a named image of sd fill"""
+    return (FILL_MAGIC + b"size=%d seed=%d\n" % (size, seed)).ljust(SECTOR, b"\0")
+
+
+def test_data_parse(size, pattern, seed=None):
+    """What test_data_parse() in src/test_data.c says of a pattern and a
+    seed as the shell gives them: None where it takes them, else its words"""
+    if pattern not in ("walking", "random", "named") and not re.fullmatch(r"[0-9a-fA-F]{2}", pattern):
+        return "the pattern is two hex digits, walking, random or named"
+    if pattern in ("random", "named"):
+        if seed is None:
+            return "random and named take a seed"
+        if not re.fullmatch(r"\d+", seed) or int(seed) > 0xFFFFFFFF:
+            return "the seed is a number from 0 to 4294967295"
+    elif seed is not None:
+        return "only random and named take a seed"
+    if pattern == "named" and size < SECTOR:
+        return "named takes 512 bytes or more"
+    return None
+
+
+def test_data(pattern, size, seed=0, off=0, n=None):
+    """The n bytes at off, all of them to the end without n, of the image
+    of size bytes that sd fill or nor fill makes of pattern: two hex
+    digits, walking, random or named, the last two with seed"""
+    n = size - off if n is None else n
+    if pattern == "walking":
+        turn = off % 4
+        walk = b"\x11\x22\x44\x88"
+        return ((walk[turn:] + walk[:turn]) * (n // 4 + 1))[:n]
+    if pattern not in ("random", "named"):
+        return bytes([int(pattern, 16)]) * n
+    head = b""
+    if pattern == "named" and off < SECTOR:
+        head = fill_header(size, seed)[off:off + n]
+        off, n = off + len(head), n - len(head)
+    words = fill_page(seed)
+    first, last = off // FILL_PAGE, (off + n - 1) // FILL_PAGE
+    pages = b"".join((words ^ (p * 0x9E3779B1 & 0xFFFFFFFF) * FILL_LANES).to_bytes(FILL_PAGE, "little")
+                     for p in range(first, last + 1)) if n > 0 else b""
+    start = off - first * FILL_PAGE
+    return head + pages[start:start + n]
+
+
 def header(n, seed):
     """Sector 0 of an image that names itself: MAGIC, the size and the
     seed, and zeros behind them. No 55 AA: no computer is to take it for a
@@ -493,6 +578,7 @@ TURNED_DOWN = {
     "a job is already running": "busy", "host is not off": "host-on",
     "host power operation in progress": "power-busy",
     "SD slot not initialised": "firmware",
+    "another job has the slot": "busy",
     "sd hold is not in this image": "testbuild",
 }
 
@@ -507,6 +593,7 @@ ERRORS = {
     "verify mismatch": "verify", "image larger than card": "card-small",
     "aborted": "aborted", "upload stalled": "upload", "upload ended early": "upload",
     "slot power not released": "release", "no hold in this build": "testbuild",
+    "slot mux held": "mux", "slot mux not routed": "mux",
 }
 
 
@@ -612,8 +699,18 @@ class Bmc:
         X.con.send(command)
         end = time.monotonic() + timeout
         while True:
-            hit = X.con.wait(rf"{done}|sd {name} failed: |sd {name} still |"
-                             "specify a subcommand|command not found", 1, mark)
+            hit = X.con.wait(rf"{done}|sd {name} failed: |sd {name} still |sd {name} is over |"
+                             "must wait for boot|Subcommands:|specify a subcommand|command not found",
+                             1, mark)
+            if hit and "must wait for boot" in hit:
+                # Just after a reboot: the shell takes jobs once the BMC is up
+                if time.monotonic() > end:
+                    raise Fail(f"`{command}` on the console: the BMC was still booting after "
+                               f"{timeout} s", "firmware")
+                time.sleep(1)
+                mark = X.con.mark()
+                X.con.send(command)
+                continue
             if hit:
                 break
             # The shell waits for a probe for up to 30 s. A job that stands
@@ -627,9 +724,12 @@ class Bmc:
             if time.monotonic() > end:
                 raise Fail(f"`{command}` on the console: the BMC's shell said nothing in "
                            f"{timeout} s", "tty")
-        # A command this image does not have: hold is the test build's
-        if "specify a subcommand" in hit or "command not found" in hit:
+        # A command this image does not have: hold is the test build's. The
+        # shell prints the help of sd for a subcommand it does not know
+        if any(w in hit for w in ("Subcommands:", "specify a subcommand", "command not found")):
             return f"sd {name} is not in this image"
+        if f"sd {name} is over " in hit:
+            return "another job has the slot"
         m = re.search(rf"sd {name} failed: (.*) \(err=-?\d+\)", hit)
         if m and (m.group(1) in TURNED_DOWN or m.group(1).startswith("1 to ")):
             return m.group(1)
@@ -1117,7 +1217,16 @@ def t_interlock(arg):
     off as long as the job holds the slot's rail. The job is a hold:
     nothing is written."""
     mark = X.con.mark()
-    why = X.bmc.hold(60)
+    try:
+        why = X.bmc.hold(60)
+    except BaseException:
+        # Typed, and not yet answered: Ctrl-C, or a shell that said nothing.
+        # The hold may be running, so it is not left up for a minute
+        try:
+            X.bmc.abort()
+        except NETERR + (Fail,):  # a console that was lost too: the stop stays the stop
+            pass
+        raise
     if why == "sd hold is not in this image":
         raise Skip("sd hold is a command of the board validation build, and this image has no "
                    "such command: the interlock is checked with the board's test variant "
@@ -1288,7 +1397,7 @@ def t_hold(arg):
         if mine:
             try:
                 X.bmc.abort()
-            except NETERR:
+            except NETERR + (Fail,):  # a console that was lost: what ended the hold is what is said
                 pass
     X.bmc.wait_state(("idle",), 15)
     return (f"the slot was held for {seconds} s" +
@@ -1992,6 +2101,14 @@ ADVICE = {
              "most: run this again then.",
              "`sd abort` in the BMC's shell stops a job: only if it is yours to stop."],
         see="docs/sd-card.md, HTTP endpoints"),
+    "mux": dict(
+        means="The BMC could not turn the slot's mux, U20, to itself: something else holds it "
+              "(slot mux held), or setting its select lines failed and left them on no route "
+              "(slot mux not routed).",
+        slt=["`mux SD` in the BMC's shell says where the mux is and who holds it.",
+             "The BMC's console ({console}) has `mux SD could not be held: <err>`, after the "
+             "select lines' GPIO error where routing failed."],
+        see="docs/sd-card.md, HTTP endpoints"),
     "tty": dict(
         means="Nothing of this BMC was seen on {tty}: the BMC logs a request that it turns "
               "down, one was sent, and no such line came there. Or its shell did not answer "
@@ -2070,7 +2187,7 @@ ADVICE = {
               "says the slot is empty. The BMC goes no further: the mux is not turned and no "
               "card is tried.",
         slt=["Is a card in slot S2, and pushed home? S1 is the other slot: it is wired "
-             "straight to the SoC, and the BMC sees only its card detect.",
+             "straight to the SoC, and the BMC does not read even its card detect.",
              "The level is an assumption of the firmware: PA9 low means a card "
              "(`sdio1_det` in boards/tenstorrent/common/atlantis_mcu.dtsi, GPIO_ACTIVE_LOW). "
              "Take the card out and run `{run}{target} probe`: if the BMC then says `card "
@@ -2356,7 +2473,8 @@ ADVICE = {
         see="docs/board-test.md, The test build"),
     "no-image": dict(
         means="The card does not start with the header of an image that names itself, which "
-              "the tests `client` and `big` write, however the data lines are swapped. Another "
+              "the tests `client` and `big` write, and the write check of board-test.py, "
+              "however the data lines are swapped. Another "
               "test wrote the card last, the write did not end well (the card then has zeros "
               "in sector 0, or is as it was if the BMC had written nothing), something else "
               "has written the card since, or its first sector does not read as it was "
@@ -2370,7 +2488,7 @@ ADVICE = {
               "data lines are swapped between the BMC and the slot. A byte crosses the "
               "four data lines as two groups of four bits, bit 3 of a group on D3 and bit 0 "
               "on D0. The BMC reads back through the same swapped lines, so its own check "
-              "passes, and any other reader sees other data than the BMC was sent. The SoC "
+              "passes, and any other reader sees other data than the BMC wrote. The SoC "
               "does too where the lines are swapped between the MCU and U20; where it is between "
               "U20 and the slot, the SoC reads what the BMC wrote and misreads a card "
               "written anywhere else.",
@@ -2381,7 +2499,7 @@ ADVICE = {
         see="docs/sd-slt.md, Step 4: read the card in another reader"),
     "card-differs": dict(
         means="The card starts with the header of the test's image and does not hold all of "
-              "the image: bytes differ from what the BMC was sent, although the BMC's own "
+              "the image: bytes differ from what the BMC wrote, although the BMC's own "
               "read-back matched, block by block and line by line. So the difference is "
               "not the board's: this reader returns other bytes than the card holds, or the "
               "card has changed since, by itself or because something wrote to it.",
@@ -2408,7 +2526,7 @@ def explain(key, logged=(), again=None, start=False):
              console="the ST-LINK's serial port" if nucleo
                      else "channel C of the USB bridge behind the USB-C port J39, 115200 8N1",
              run="scripts/bringup/test-sd.py " + ("--nucleo " if nucleo else "") +
-                 ("--insecure " if X.insecure else "") + f"--tty {X.tty or 'DEV'} ")
+                 tls_words() + f"--tty {X.tty or 'DEV'} ")
     # Without their times, so that a line that repeats counts once; the
     # first is the nearest to the cause
     lines = list(dict.fromkeys(re.sub(r"^\[[\d:.,]+\] ", "", line) for line in logged))
@@ -2446,7 +2564,8 @@ def table_for(perm):
 
 def check_card(path):
     """--check-card: compare a card, or a copy of one, with the image that
-    names itself in its first sector. Returns the exit status."""
+    names itself in its first sector: one that signed() made, or one that
+    the BMC's sd fill made as named. Returns the exit status."""
     X.name = X.host = X.target = "BMC"
     X.url, X.port = "https://BMC", 443
     X.status = Status()
@@ -2467,9 +2586,10 @@ def check_card(path):
         return 2
     with f:
         first = f.read(SECTOR)
-        back = None
+        back = magic = None
         for perm in itertools.permutations(range(4)):
-            if first.translate(table_for(perm)).startswith(MAGIC):
+            magic = next((m for m in (MAGIC, FILL_MAGIC) if first.translate(table_for(perm)).startswith(m)), None)
+            if magic:
                 back = perm
                 break
         if back is None:
@@ -2477,12 +2597,13 @@ def check_card(path):
                         f"16 bytes are {first[:16].hex(' ')}", "no-image")
         undo = table_for(back)
         head = first.translate(undo)
-        m = re.match(rb"size=(\d+) seed=(\d+)\n", head[len(MAGIC):])
-        if not m or head[len(MAGIC) + m.end():].strip(b"\0"):
+        m = re.match(rb"size=(\d+) seed=(\d+)\n", head[len(magic):])
+        if not m or head[len(magic) + m.end():].strip(b"\0"):
             return fail(f"{path} starts with the header of a test image and the rest of its "
                         "first sector is not as the test writes it", "card-differs")
         size, seed = int(m.group(1)), int(m.group(2))
-        want = header(size, seed)
+        filled = magic == FILL_MAGIC
+        want = fill_header(size, seed) if filled else header(size, seed)
         bad = 0             # bytes that differ
         where = None        # the offset of the first
         lines = [0] * 4     # bits that differ, by data line
@@ -2494,7 +2615,7 @@ def check_card(path):
             if len(got) < n:
                 short = True
                 break
-            exp = body(seed, off, n)
+            exp = test_data("random", size, seed, off, n) if filled else body(seed, off, n)
             if off == 0:
                 exp = want + exp[SECTOR:]
             if got != exp:
@@ -2524,8 +2645,8 @@ def check_card(path):
         moved = ", ".join(f"the BMC's D{i} reaches the card's D{back[i]}"
                           for i in range(4) if back[i] != i)
         return fail(f"{path} holds {what}, with data lines swapped: {moved}", "swapped")
-    tell("PASS card  ", f"{path} holds {what}, as the BMC was sent it: what the BMC wrote "
-         "reads the same in this reader", 11)
+    tell("PASS card  ", f"{path} holds {what}, as the BMC {'made' if filled else 'was sent'} it: what the "
+         "BMC wrote reads the same in this reader", 11)
     return 0
 
 
@@ -3071,7 +3192,7 @@ def finish(done, left, began, stopped, ready=True):
     names = [item.partition(":")[0] for item in passed]
     whole = not (failed or cut) and all(test in names for test in SETS["board"])
     run = (f"scripts/bringup/test-sd.py {'--nucleo ' if X.nucleo else ''}"
-           f"{'--insecure ' if X.insecure else ''}--tty {X.tty} "
+           f"{tls_words()}--tty {X.tty} "
            f"{X.target}")
     if ready:
         if left:

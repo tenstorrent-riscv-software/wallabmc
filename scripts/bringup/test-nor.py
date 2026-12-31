@@ -18,21 +18,25 @@ test types them on the BMC's serial console, which every run is given with
 THE BOOT FLASH IS OVERWRITTEN with test data, and nothing puts back what
 it held. Host power on is refused while a job runs.
 
-The steps for a board, in order. TTY is the BMC's serial console:
+The steps for a board, in order. TTY is the BMC's serial console; -k
+takes the BMC's certificate unchecked, or its plain HTTP on the test
+build, which step 1 needs:
 
-    test-nor.py --tty TTY BMC hold  1: the mux turned to the BMC for a
+    test-nor.py -k --tty TTY BMC hold
+                                    1: the mux turned to the BMC for a
                                     minute, for a meter; needs no flash
-    test-nor.py --tty TTY BMC probe 2: a first look and three more probes
+    test-nor.py -k --tty TTY BMC probe
+                                    2: a first look and three more probes
                                     of the flash; nothing is written
-    test-nor.py --tty TTY BMC       3: validate the board: a first look
+    test-nor.py -k --tty TTY BMC    3: validate the board: a first look
                                     that writes nothing, a question, then
                                     the tests of the set board; the flash
                                     is left blank
-    test-nor.py --tty TTY BMC unique
+    test-nor.py -k --tty TTY BMC unique
                                     4: data of its own in every page;
                                     then, after the board's power was off
                                     and on,
-    test-nor.py --tty TTY BMC reread
+    test-nor.py -k --tty TTY BMC reread
                                     must find it there: the flash keeps
                                     its data without power. Nothing reads
                                     a soldered flash outside its board,
@@ -112,6 +116,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import socket
 import ssl
@@ -129,7 +134,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The probe for an address alone is bmc_upload's, in scripts/
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(HERE))
-from bmc_upload import probe_scheme  # noqa: E402
+try:
+    from bmc_upload import probe_scheme  # noqa: E402
+except ImportError:
+    # A copy of this script by itself: the address needs its scheme
+    def probe_scheme(host, insecure):
+        raise ValueError(f"{host}: scripts/bmc_upload.py is not beside this script to find "
+                         "the scheme, so give http:// or https:// in front of the address")
 
 NOR_WRITE = os.path.join(os.path.dirname(HERE), "nor-write.py")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -156,6 +167,13 @@ NETERR = (OSError, http.client.HTTPException, ValueError)
 def tls_options():
     """The writer's options for the BMC's certificate, as this run has them."""
     return (["--insecure"] if X.insecure else []) + (["--cafile", X.cafile] if X.cafile else [])
+
+
+def tls_words():
+    """The same, as words of a command line to type"""
+    return "".join(f"{shlex.quote(w)} " for w in tls_options())
+
+
 # The flash of an Atlantis SLT, an MX25L12833F: its ID and its bytes
 SLT = ("c2 20 18", 16 * MIB)
 # The job errors of a sector that did not take its data. A pass over the
@@ -616,7 +634,7 @@ class Bmc:
         while True:
             hit = X.con.wait(rf"{done}|nor {name} failed: |nor {name} still |nor {name} is over "
                              "and another job has the flash|must wait for boot to finish|"
-                             "specify a subcommand|command not found", 1, mark)
+                             "Subcommands:|specify a subcommand|command not found", 1, mark)
             if hit and "must wait for boot to finish" in hit and time.monotonic() < end:
                 # The BMC has not finished its boot: the command is typed
                 # again until it has
@@ -638,8 +656,9 @@ class Bmc:
                 raise Fail(f"`{command}` on the console: the BMC's shell said nothing in "
                            f"{timeout} s", "tty")
         self.said = hit
-        # A command this image does not have: hold is the test build's
-        if "specify a subcommand" in hit or "command not found" in hit:
+        # A command this image does not have: hold is the test build's. The
+        # shell prints the help of nor for a subcommand it does not know
+        if any(w in hit for w in ("Subcommands:", "specify a subcommand", "command not found")):
             return f"nor {name} is not in this image"
         m = re.search(rf"nor {name} failed: (.*) \(err=-?\d+\)", hit)
         if m and (m.group(1) in TURNED_DOWN or m.group(1).startswith("1 to ")):
@@ -1099,7 +1118,16 @@ def t_interlock(arg):
     off it takes, and the job goes on: a flash job holds no rail of the
     host. The job is a hold: nothing is written."""
     mark = X.con.mark()
-    why = X.bmc.hold(60)
+    try:
+        why = X.bmc.hold(60)
+    except BaseException:
+        # Typed, and not yet answered: Ctrl-C, or a shell that said nothing.
+        # The hold may be running, so the mux is not left at the BMC
+        try:
+            X.bmc.abort()
+        except NETERR + (Fail,):
+            pass
+        raise
     if why == "nor hold is not in this image":
         raise Skip("nor hold is a command of the board validation build, and this image has no "
                    "such command: the interlock is checked with the board's test variant "
@@ -1414,7 +1442,7 @@ def t_hold(arg):
         if mine:
             try:
                 X.bmc.abort()
-            except NETERR:
+            except NETERR + (Fail,):  # a console that was lost: what ended the hold is what is said
                 pass
     X.bmc.wait_state(("idle",), 15)
     return f"the mux was turned to the BMC for {seconds} s"
@@ -1443,15 +1471,27 @@ def t_shell(arg):
     if not hit or want not in hit:
         raise Fail(f"nor status: {hit}, expected `{want}`", "firmware")
     X.bmc.stall = None      # a job of its own, started on the console
-    hit, _ = con.run("nor hold 30", r"held for 30 s, nor abort|nor hold failed|nor hold still|"
-                     r"specify a subcommand|command not found", 40)
-    if hit and ("specify a subcommand" in hit or "command not found" in hit):
-        return ("nor probe and nor status after a write on the shell; nor hold is the test "
-                "build's and not in this image")
-    if not hit or "held for" not in hit:
-        raise Fail(f"nor hold: {hit}", "firmware")
-    con.send("nor abort")
-    expect_failed(X.bmc.wait_state(("idle",), 15), "aborted")
+    try:
+        hit, _ = con.run("nor hold 30", r"held for 30 s, nor abort|nor hold failed|nor hold still|"
+                         r"Subcommands:|specify a subcommand|command not found", 40)
+        if hit and any(w in hit for w in ("Subcommands:", "specify a subcommand",
+                                          "command not found")):
+            return ("nor probe and nor status after a write on the shell; nor hold is the test "
+                    "build's and not in this image")
+        if not hit or "held for" not in hit:
+            raise Fail(f"nor hold: {hit}", "firmware")
+        con.send("nor abort")
+        expect_failed(X.bmc.wait_state(("idle",), 15), "aborted")
+    except KeyboardInterrupt:
+        # Ctrl-C before the abort was seen to end the hold: the mux is not
+        # left at the BMC for the rest of its 30 s. The hold or the abort
+        # may be half typed: Ctrl-C drops that line, then the abort, which
+        # does nothing when no hold is left
+        try:
+            con.send("\x03nor abort")
+        except NETERR + (Fail,):  # a console that was lost too: the stop stays the stop
+            pass
+        raise
     return "nor probe, nor status after a write, nor hold and nor abort on the shell"
 
 
@@ -2607,7 +2647,7 @@ def explain(key, logged=(), again=None, start=False):
              console="the ST-LINK's serial port" if nucleo
                      else "channel C of the USB bridge behind the USB-C port J39, 115200 8N1",
              run="scripts/bringup/test-nor.py " + ("--nucleo " if nucleo else "") +
-                 ("--insecure " if X.insecure else "") + f"--tty {X.tty or 'DEV'} ")
+                 tls_words() + f"--tty {X.tty or 'DEV'} ")
     # Without their times, so that a line that repeats counts once; the
     # first is the nearest to the cause
     lines = list(dict.fromkeys(re.sub(r"^\[[\d:.,]+\] ", "", line) for line in logged))
@@ -3215,7 +3255,7 @@ def finish(done, left, began, stopped, ready=True):
     names = [item.partition(":")[0] for item in passed]
     valid = not (failed or cut) and all(test in names for test in SETS["board"])
     run = (f"scripts/bringup/test-nor.py {'--nucleo ' if X.nucleo else ''}"
-           f"{'--insecure ' if X.insecure else ''}--tty {X.tty} "
+           f"{tls_words()}--tty {X.tty} "
            f"{X.target}")
     if ready:
         if left:

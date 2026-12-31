@@ -51,7 +51,7 @@ network link has met.
 | --- | --- | --- |
 | The board on its 12 V supply | The LED DS3 (12V Ready) is lit | The console's USB chip has its power from the cable: without 12 V the port is there and shows nothing |
 | The board validation build on the BMC, which has the `eeprom` and `i2c` commands | The script ends at its start on another image: `its shell has no gpio command` | [Board validation](board-test.md) has the line that builds it. Flash it as [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md) says |
-| The host off | The script ends at its start otherwise: `the host is not off` | `power off` in the BMC's shell |
+| The host off | The script powers it off at its start, and disables auto power-on, saying so; it ends there when it cannot: `the host is not off` | `power off` in the BMC's shell, and `power state` to see what it says |
 | The BMC's console | The USB-C port J39 gives the computer four serial ports, and the console is the third, at 115200 baud, 8N1. `ls -l /dev/serial/by-path/` lists them under Linux: it is the entry ending in `:1.2-port0` that appears when J39 is plugged in | The names under `/dev/serial/by-id/` do not tell two boards apart: a USB chip of this kind without a serial number has the same four on every board, and so has the SoC's on the other USB-C port, J71. Leave J71 unplugged if you can: whoever opens or closes its first port moves the SoC's reset line |
 | The port to itself | Close your terminal program before a run | Two readers of one port each get part of what the BMC prints: the script then waits for answers that the other reader took |
 | Python 3.11 or later | `python3 --version` | The console needs nothing else; the network needs the `websockets` package |

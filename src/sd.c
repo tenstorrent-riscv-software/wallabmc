@@ -20,7 +20,9 @@
  * server's), writes it to the card and reads it back. The thread that
  * brings the image sleeps in sd_write_data() while the card is busy.
  * Sector 0 is written last, after the read-back of everything else, so
- * a card that holds part of an image has zeros in sector 0.
+ * a card that holds part of an image has zeros in sector 0. In the board
+ * validation build, sd fill writes test data that the sd thread makes
+ * itself in place of an image, and checks it the same way.
  *
  * docs/sd-card.md describes the writer and its tests.
  */
@@ -44,6 +46,7 @@ LOG_MODULE_REGISTER(wallabmc_sd, LOG_LEVEL_INF);
 #include "main.h"
 #include "power.h"
 #include "sd.h"
+#include "test_data.h"
 
 #ifdef CONFIG_SDMMC_STM32
 #include <soc.h>
@@ -138,6 +141,7 @@ struct sd_slot {
 		size_t peek;	/* bytes to read at off for sd_peek() */
 		uint64_t off;
 		bool poke;	/* sd_poke(): the bytes are written, not read */
+		struct test_data fill;	/* sd fill's test data, the image of a write */
 	} job;
 
 	/* What sd_get_status() reads. The sd thread writes each as it goes. */
@@ -486,6 +490,19 @@ static int sd_fill(struct sd_slot *slot, size_t len, const char **error)
 {
 	size_t have = 0;
 	int quiet = 0;		/* seconds without data */
+
+#ifdef CONFIG_APP_BOARD_TEST
+	if (slot->job.fill.kind != TEST_DATA_NONE) {
+		/* sd fill: the image is made here, not brought */
+		if (sd_tick(slot)) {
+			*error = "aborted";
+			return -ECANCELED;
+		}
+		test_data_make(&slot->job.fill, slot->got, slot->buf, len);
+		slot->got += len;
+		return 0;
+	}
+#endif
 
 	while (have < len) {
 		int n;
@@ -931,10 +948,11 @@ static void sd_thread_fn(void *a, void *b, void *c)
  * job is running, -EBUSY if a host power operation is in progress or
  * another borrower has locked out host power, -EPERM if the host is not
  * off, -ENODEV if sd_slot_init() failed.
- * With peek set, the job is what peek asks for, not a probe.
+ * With peek set, the job is what peek asks for, not a probe. With fill
+ * set, the write's image is that test data, and no caller brings it.
  */
 static int sd_start(struct sd_slot *slot, uint64_t size, unsigned int hold,
-		    struct sd_peek *peek)
+		    struct sd_peek *peek, const struct test_data *fill)
 {
 	int ret = 0;
 
@@ -965,10 +983,18 @@ static int sd_start(struct sd_slot *slot, uint64_t size, unsigned int hold,
 	slot->job.off = peek != NULL ? peek->off : 0;
 	slot->job.poke = peek != NULL && peek->poke != NULL;
 	slot->peek = peek;
+	if (fill != NULL) {
+		slot->job.fill = *fill;
+	} else {
+		memset(&slot->job.fill, 0, sizeof(slot->job.fill));
+	}
 
 	slot->got = 0;
-	if (size > 0) {
-		/* Open the pipe again: the job before left it closed */
+	if (size > 0 && fill == NULL) {
+		/*
+		 * Open the pipe again: the job before left it closed. For
+		 * test data it stays closed, and sd_write_data() refuses.
+		 */
 		k_pipe_init(&slot->pipe, NULL, 0);
 	}
 
@@ -995,13 +1021,13 @@ int sd_write_begin(uint64_t size, uint64_t offset)
 		return -EINVAL;
 	}
 	if (offset == 0) {
-		return sd_start(slot, size, 0, NULL);
+		return sd_start(slot, size, 0, NULL, NULL);
 	}
 
 	/* More of the write that is under way, if these are its next bytes */
 	k_mutex_lock(&slot->lock, K_FOREVER);
 	if (atomic_get(&slot->state) == SD_IDLE || slot->job.size != size ||
-	    slot->got != offset) {
+	    slot->job.fill.kind != TEST_DATA_NONE || slot->got != offset) {
 		ret = -EINVAL;
 	}
 	k_mutex_unlock(&slot->lock);
@@ -1133,7 +1159,7 @@ static int sd_peek_run(struct sd_slot *slot, struct sd_peek *peek, const char **
 	}
 
 	k_sem_init(&peek->done, 0, 1);
-	ret = sd_start(slot, 0, 0, peek);
+	ret = sd_start(slot, 0, 0, peek, NULL);
 	if (ret < 0) {
 		*error = sd_start_error(ret);
 		return ret;
@@ -1257,7 +1283,7 @@ static int cmd_sd_probe(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	rc = sd_start(&sd_slots[0], 0, 0, NULL);
+	rc = sd_start(&sd_slots[0], 0, 0, NULL, NULL);
 	if (rc < 0) {
 		shell_error(sh, "sd probe failed: %s (err=%d)",
 			    sd_start_error(rc), rc);
@@ -1309,7 +1335,7 @@ static int cmd_sd_hold(const struct shell *sh, size_t argc, char **argv)
 		return -EINVAL;
 	}
 
-	rc = sd_start(&sd_slots[0], 0, seconds, NULL);
+	rc = sd_start(&sd_slots[0], 0, seconds, NULL, NULL);
 	if (rc < 0) {
 		shell_error(sh, "sd hold failed: %s (err=%d)",
 			    sd_start_error(rc), rc);
@@ -1333,6 +1359,71 @@ static int cmd_sd_hold(const struct shell *sh, size_t argc, char **argv)
 	}
 
 	shell_print(sh, "%s: held for %lu s, sd abort ends it", st.name, seconds);
+
+	return 0;
+}
+
+static int cmd_sd_fill(const struct shell *sh, size_t argc, char **argv)
+{
+	struct test_data fill;
+	struct sd_status st;
+	const char *error;
+	uint64_t size;
+	char *end;
+	int rc;
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	size = strtoull(argv[1], &end, 10);
+	if (!isdigit((unsigned char)argv[1][0]) || *end != '\0' || size == 0) {
+		shell_error(sh, "sd fill failed: the size is a number of bytes above 0 (err=%d)",
+			    -EINVAL);
+		return -EINVAL;
+	}
+	rc = test_data_parse(&fill, size, argv[2], argc > 3 ? argv[3] : NULL, &error);
+	if (rc < 0) {
+		shell_error(sh, "sd fill failed: %s (err=%d)", error, rc);
+		return rc;
+	}
+
+	rc = sd_start(&sd_slots[0], size, 0, NULL, &fill);
+	if (rc < 0) {
+		shell_error(sh, "sd fill failed: %s (err=%d)",
+			    sd_start_error(rc), rc);
+		return rc;
+	}
+
+	/*
+	 * Wait until the card is up and the job writes, or the job has
+	 * ended. The rest takes minutes: sd status follows it.
+	 */
+	for (int i = 0; i < 300; i++) {
+		sd_get_status(&st);
+		if (st.state != SD_STARTING) {
+			break;
+		}
+		k_msleep(100);
+	}
+	if (st.size != size || st.hold || st.peek) {
+		shell_error(sh, "sd fill is over and another job has the slot, "
+			    "see sd status");
+		return -EBUSY;
+	}
+	if (st.result < 0) {
+		shell_error(sh, "sd fill failed: %s (err=%d)", st.error,
+			    st.result);
+		return st.result;
+	}
+	if (st.state == SD_STARTING) {
+		shell_error(sh, "sd fill still starting, see sd status");
+		return -ETIMEDOUT;
+	}
+
+	shell_print(sh, "%s: writing %llu bytes of test data, sd status follows it, "
+		    "sd abort ends it", st.name, size);
 
 	return 0;
 }
@@ -1363,6 +1454,13 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_sd_cmds,
 		      "to measure the board.\n"
 		      "Usage: sd hold [<seconds>]",
 		      cmd_sd_hold, 1, 1),
+	SHELL_CMD_ARG(fill, NULL,
+		      "Write test data that the BMC makes itself, and read it\n"
+		      "back: two hex digits, walking, or random or named with a\n"
+		      "seed. named starts with a header that test-sd.py\n"
+		      "--check-card reads.\n"
+		      "Usage: sd fill <bytes> <pattern> [<seed>]",
+		      cmd_sd_fill, 3, 1),
 #endif
 	SHELL_CMD(abort,  NULL, "Stop the running job.", cmd_sd_abort),
 	SHELL_SUBCMD_SET_END

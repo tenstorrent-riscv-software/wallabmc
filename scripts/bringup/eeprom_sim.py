@@ -8,9 +8,9 @@ then every line that its shell runs.
 
 A fault shows what the checks say about a faulty board: --help names
 them. The board is the BMC's shell with the lines that the script types
-at its start, `vpd show`, `gpio devices`, `power state` and `power
-release`, Zephyr's `eeprom size`, `eeprom read` and `eeprom write`, and
-`i2c scan`, `i2c read` and `i2c speed` for the scan of the EEPROM's bus:
+at its start, `vpd show`, `gpio devices`, `power state`, `config show`,
+`config show -f` and `power release`, Zephyr's `eeprom size`, `eeprom
+read` and `eeprom write`, and `i2c scan`, `i2c read` and `i2c speed` for the scan of the EEPROM's bus:
 no other check of that script finds its commands here. Behind them is a
 model of the bus with the EEPROM and the temperature sensor on it, and of
 Zephyr's AT24 driver, which tries again for 5 ms while the part writes.
@@ -305,6 +305,12 @@ class Board:
                     "gpio@40020000    gpioa\r\n"]
         if words[:2] == ["power", "state"]:
             return ["Host power state: off\r\n"]
+        if words == ["config", "show"]:  # its line about auto power-on, off
+            return ["--- Configuration ---\r\n", "Host auto poweron: 0\r\n",
+                    "---------------------\r\n"]
+        if words == ["config", "show", "-f"]:  # its line about auto power-on, 0 in its flash
+            return ["--- Configuration flash ---\r\n", "host_auto_poweron: 0\r\n",
+                    "---------------------------\r\n"]
         if words[:2] == ["power", "release"]:
             return self.error("no rails are held by the shell")
         if words[0] == "eeprom" and words[1:2] and words[1] in (

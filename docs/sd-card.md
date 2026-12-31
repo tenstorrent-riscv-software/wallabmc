@@ -41,6 +41,7 @@ The BMC shell has the commands that need no image:
 | `sd status` | Shows progress and the last result |
 | `sd probe` | Checks that a card answers, without writing to it |
 | `sd hold [seconds]` | In the board validation build only ([board-test.md](board-test.md)): powers the slot and leaves the card alone, so that the board can be measured. It holds the slot for 60 s, or for the number of seconds given (600 at most) |
+| `sd fill BYTES PATTERN [SEED]` | In the board validation build only: a write whose image the BMC makes itself, so that no image is sent. `PATTERN` is two hex digits for that byte throughout, `walking` for 11 22 44 88 over and over, or `random` or `named` with a decimal `SEED`; `named` is `random` with a header in its first sector that `scripts/bringup/test-sd.py --check-card` reads. It returns once the job writes; `sd status` follows it, with the CRC-32 at the end, as for an image. `test_data()` in `scripts/bringup/test-sd.py` makes the same bytes, which `scripts/bringup/run_test_data_selftest.py` checks |
 | `sd abort` | Stops a job |
 | `hexdump sd OFFSET [BYTES]` | Shows bytes of the card in hex: see [The hexdump command](#the-hexdump-command) |
 | `hexdump write sd OFFSET COUNT DIGITS` | Writes up to 128 bytes to the card: see [The hexdump command](#the-hexdump-command) |
@@ -100,6 +101,7 @@ in `"error"`. `sd status` shows the same.
 | `unstable read` | `hexdump write` read a sector twice before changing it, and the two reads differed. That sector was not written |
 | `sector written, read back failed` | `hexdump write` wrote a sector and could not read it back to check it |
 | `given up` | `hexdump write` had stopped waiting for the card, and its job then wrote nothing more |
+| `slot mux held`, `slot mux not routed` | The BMC could not turn the slot's mux to itself: something else holds it, or setting its select lines failed |
 
 `sd status` and `GET /sd` say that a job has stalled when it has not
 moved for 15 s. The cause is a card that stopped answering. The SD
@@ -368,7 +370,7 @@ enabled.
 | [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` build, which has the board validation build's commands | The jobs that need no card image, on a RAM disk: a probe, a hold, a dump, a write of two bytes, the slot's rail held up with the host in reset, and host power refused meanwhile | yes |
 | [run_qemu_sd.py](../scripts/run_qemu_sd.py) | A `qemu_cortex_m3` build with the Redfish server and without the boot flash writer | The HTTP endpoints over plain HTTP: card images that are sent whole, in pieces, cut, aborted or turned down, HTTP/2, the shell's `sd` commands during an upload, and `sd-write.py` | no |
 | [run_qemu_hexdump.py](../scripts/run_qemu_hexdump.py) | A `qemu_cortex_m3` build with the test disk of `sim/test-devices` | The `hexdump` command: dumps and writes at both ends of a card of 8 GiB, their limits and refusals, reads and writes that fail, a card that stalls, and two shells at once. The same for the boot flash | no |
-| [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card, over HTTPS: the tests of the set `firmware`, which `test-sd.py --list` names | no |
+| [test-sd.py](../scripts/bringup/test-sd.py) `--tty TTY BMC firmware` | A board with a card, and its console. **The card is overwritten** | What the writer does with requests, on hardware and with a real card: the tests of the set `firmware`, `interlock` on the test build alone, which `test-sd.py --list` names | no |
 | [run_sd_selftest.py](../scripts/bringup/run_sd_selftest.py) | No board. pyserial, as the test itself | `test-sd.py` itself, against the simulated board [sd_sim.py](../scripts/bringup/sd_sim.py). It does not run `src/sd.c` | no |
 
 To test a change to `src/sd.c` or `src/sd_http.c` without a board:

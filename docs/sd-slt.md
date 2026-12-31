@@ -26,9 +26,7 @@ To only write an image to a card, see
 
 Do the steps in this order on a board whose slot has never been tried.
 Each step does more than the one before it. Work from this page: the
-bring-up checklist in the
-[hardware reference](../boards/tenstorrent/atlantis_slt_mcu/doc/hardware.rst)
-has them in short. [Words used here](#words-used-here) explains the
+[bring-up notes](../boards/tenstorrent/atlantis_slt_mcu/doc/bringup.rst) point here. [Words used here](#words-used-here) explains the
 words.
 
 | Step | Command | What it does | Writes to the card |
@@ -80,7 +78,7 @@ of the board's.
 | --- | --- |
 | `SD slot S2 card probed` | The probes of step 2. Its reading of DVDD_3V3 after them stays this page's |
 | `SD slot S2 card detect, the card out and in` | The test `detect` of step 3 |
-| `SD slot S2 card written and read back` | The tests `patterns` and `big` of step 3; every image goes with `scripts/sd-write.py`, as that of `client` |
+| `SD slot S2 card written and read back` | The tests `patterns` and `big` of step 3, with data that the BMC makes itself with `sd fill` where the tests send it: the card's last image names itself as `big`'s does, and step 4 reads it the same way |
 
 They need the `test` variant, and the answers to the questions below
 before the first of them. Step 1 with its readings, the test
@@ -214,12 +212,12 @@ prints.
 | --- | --- | --- |
 | The board on its 12 V supply | The LED DS3 (12V Ready) is lit | The [hardware reference](../boards/tenstorrent/atlantis_slt_mcu/doc/hardware.rst) has what 12 V passes on its way, under "What comes up by itself" |
 | The right firmware on the BMC: the `atlantis_slt_mcu` image of this repository | Type `sd status` in the BMC's shell. Its first line is `S2: idle, host off` | Build and flash it: [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md). Or flash the artifact `wallabmc-firmware-atlantis_slt_mcu` of a GitHub Actions run: [Flashing the Atlantis SLT MCU](../boards/tenstorrent/atlantis_slt_mcu/support/README.md) |
-| The first three steps of `power on` working | The `power on` item of the bring-up checklist has been done on this board, and `power on` did not fail at `POWER_5V_EN`, `VCORE_0V8_EN` or `MPM54304_EN`. That item comes before the SD card items | Do that item first. A rail that does not come up there does not come up here |
-| The network: a cable from J20 to a network that gives out addresses by DHCP and that your computer is on, and the BMC's address | The BMC's console prints the address when it gets one: `New lease`, then `Address: a.b.c.d` | If the console prints `No PHY found`, the BMC has no network at all: do the first item of the bring-up checklist. If it prints neither, the console was opened after the BMC got its address, or the network gave it none: the BMC asks a DHCP server. With the host off, type `bmc reboot` in the shell: the BMC prints the lines again when it gets an address |
+| The first three steps of `power on` working | `scripts/bringup/board-test.py --only power` has been run on this board, and `power on` did not fail at `POWER_5V_EN`, `VCORE_0V8_EN` or `MPM54304_EN`. That check comes before the SD card ones | Run it first. A rail that does not come up there does not come up here |
+| The network: a cable from J20 to a network that gives out addresses by DHCP and that your computer is on, and the BMC's address | The BMC's console prints the address when it gets one: `New lease`, then `Address: a.b.c.d` | If the console prints `No PHY found`, the BMC has no network at all: see the network item of the [bring-up notes](../boards/tenstorrent/atlantis_slt_mcu/doc/bringup.rst). If it prints neither, the console was opened after the BMC got its address, or the network gave it none: the BMC asks a DHCP server. With the host off, type `bmc reboot` in the shell: the BMC prints the lines again when it gets an address |
 | The BMC's admin password | The run asks for it. To give it in a file, add `--password-file FILE` | A BMC that was never given a password has the default of the build that first ran on it, a random one unless that build was told another: `CONFIG_DEFAULT_ADMIN_PASSWORD` in the build's `.config`. Where nobody has that, as with the image of a GitHub Actions run, set a password: type `config bmc password NEW` in the BMC's shell, with at most 20 characters for `NEW` |
 | The host off | Type `power state` in the BMC's shell. It answers `Host power state: off` | Type `power off` |
 | A card of 64 MiB or more that may be overwritten, in slot S2 | Not in S1: the BMC cannot reach that slot. Step 1 needs no card | |
-| A computer with Python 3.8 or later and a checkout of this repository | It must reach the BMC's HTTPS port, 443. Give the address with nothing in front of it: with `http://` the test asks port 80, where this firmware only redirects to HTTPS. With `ping` installed, one test also reports ping times. The commands on this page are for Linux | |
+| A computer with Python 3.8 or later, pyserial, and a checkout of this repository | It must reach the BMC's web server: HTTPS on port 443 on the production build, plain HTTP on port 80 on the test build. Give the address with nothing in front of it: the test asks 443, then 80. Either way give `-k`: the production build's certificate is one it made itself, and the test build has none. With `ping` installed, one test also reports ping times. The commands on this page are for Linux | |
 | A meter, and a way to find the MCU's pins of step 1 on the board | For step 1. The meter again at the end of step 2 | |
 | A card reader on a computer where you can use `sudo` | For step 4 | |
 | Somebody at the board | For step 3: one test asks for the card to be taken out and put back | |
@@ -609,8 +607,8 @@ FAIL look                1.5 s  the BMC says: slot power failed
          lines are in test-sd-console.log.
        - They are the first three steps of `power on`, which fails at the same one. The hardware
          reference has the power-good input of each in its table of rails: PWR_GOOD_5V (PG6) for
-         POWER_5V_EN, PG_PH1 (PC7) for VCORE_0V8_EN, MPM54304_GPIO (PF10) for MPM54304_EN. Its
-         bring-up checklist says what to measure for the last two, where the LED DS2 can hold PG_PH1
+         POWER_5V_EN, PG_PH1 (PC7) for VCORE_0V8_EN, MPM54304_GPIO (PF10) for MPM54304_EN. The
+         bring-up notes, bringup.rst beside it, say what to measure for the last two, where the LED DS2 can hold PG_PH1
          too low for the MCU to read, and that the jumper J17 must give the VCORE enable to the MCU.
        - `scripts/bringup/test-sd.py --tty /dev/pts/9 --insecure http://127.0.0.1:8480 probe` tries again:
          each try holds the rails that do come up for up to a second, long enough to measure.
@@ -653,15 +651,16 @@ and `--explain rails` prints one. This page does not repeat them.
 | `image larger than card` | `card-small` |
 | `upload stalled`, `upload ended early` | `upload`. After an HTTP 500: `slow` |
 | `aborted` | `aborted` |
+| `slot mux held`, `slot mux not routed` | `mux` |
 
 The explanations fall into groups:
 
 | Explanations | What they are about |
 | --- | --- |
-| `name`, `unreachable`, `refused`, `redirect`, `login`, `no-service`, `stranger`, `host-on`, `power-busy`, `busy`, `tty`, `standin`, `card-small` | The run could not start, or could not go on. Something to put right. They say nothing about the SD card path |
+| `name`, `unreachable`, `refused`, `redirect`, `certificate`, `login`, `no-service`, `stranger`, `host-on`, `power-busy`, `busy`, `testbuild`, `tty`, `standin`, `card-small` | The run could not start, or could not go on. Something to put right. They say nothing about the SD card path |
 | `rails`, `no-card`, `no-answer`, `no-data`, `card`, `read`, `write`, `verify`, `pattern`, `detect`, `stalled`, `slow` | The slot and the path to it on this board, or the card |
 | `release` | A rail of the host that the BMC could not take down at the end of a job. The BMC reports it in place of the job's own result |
-| `interlock`, `handshake`, `client`, `firmware`, `upload`, `aborted` | The BMC's firmware, its network, or another client |
+| `interlock`, `handshake`, `mux`, `client`, `firmware`, `upload`, `aborted` | The BMC's firmware, its network, or another client |
 | `reset`, `gone` | A BMC that stopped answering: its supply, its network or the firmware |
 | `no-image`, `swapped`, `card-differs` | What `--check-card` finds on a card ([step 4](#step-4-read-the-card-in-another-reader)) |
 | `log` | No explanation fits. The log has what happened |
@@ -945,7 +944,7 @@ simulated board.
 | The rails taken down on a fatal error | The firmware on QEMU, by hand, in an image that is not in this repository |
 | `detect`, and `--check-card` on a card that a board wrote | No board, only the simulated one. `detect` needs a hand on the card, and the runs on the stand-in had `--yes` |
 | Card detect read under power, the mux, the SLT's own traces to the card at 24 MHz | No hardware |
-| The group `sd` of `board-test.py` as it is now: its three checks with a scripted operator that answers, takes the card out and puts it back, and the probe and the write with nobody at the bench | The simulated board. And, on 2026-12-30, the firmware built as a Linux program with an emulated Atlantis SLT around it and a RAM disk as the card, over the program's console with its address beside it and over the shell's websocket, on a bed that is not in this repository |
+| The group `sd` of `board-test.py` as it is now: its three checks with a scripted operator that answers, takes the card out and puts it back, and the probe and the write with nobody at the bench | The simulated board. On 2026-12-30 the firmware built as a Linux program with an emulated Atlantis SLT around it and a RAM disk as the card ran the group's earlier form, which sent its images to the BMC's address, over the program's console and over the shell's websocket, on a bed that is not in this repository: `sd fill` has not run on firmware yet |
 | Anything at all | No Atlantis board |
 
 An SLT has things that the stand-in does not have, and its first run

@@ -23,7 +23,9 @@
  * busy. A sector that already holds its bytes is left alone, a sector
  * is erased only if a bit has to go back to 1, and what was written is
  * read back: the flash driver reports neither a failed erase nor a
- * flash that is write-protected. Only the image's bytes change.
+ * flash that is write-protected. Only the image's bytes change. In the
+ * board validation build, nor fill writes test data that the nor thread
+ * makes itself in place of an image, the same way.
  *
  * docs/nor.md describes the writer and its tests.
  */
@@ -48,6 +50,7 @@ LOG_MODULE_REGISTER(wallabmc_nor, LOG_LEVEL_INF);
 #include "main.h"
 #include "power.h"
 #include "nor.h"
+#include "test_data.h"
 
 #define NOR_SECTOR	CONFIG_APP_NOR_SECTOR_SIZE	/* what the flash erases */
 #define NOR_PAGE	256				/* what it programs */
@@ -117,6 +120,7 @@ struct nor_flash {
 		size_t peek;	/* bytes to read at off for nor_peek() */
 		uint64_t off;
 		bool poke;	/* nor_poke(): the bytes are written, not read */
+		struct test_data fill;	/* nor fill's test data, the image of a write */
 	} job;
 
 	/* What nor_get_status() reads. The nor thread writes each as it goes. */
@@ -502,6 +506,19 @@ static int nor_fill(struct nor_flash *nor, uint8_t *dst, size_t len, const char 
 	size_t have = 0;
 	int quiet = 0;		/* seconds without data */
 
+#ifdef CONFIG_APP_BOARD_TEST
+	if (nor->job.fill.kind != TEST_DATA_NONE) {
+		/* nor fill: the image is made here, not brought */
+		if (nor_tick(nor)) {
+			*error = "aborted";
+			return -ECANCELED;
+		}
+		test_data_make(&nor->job.fill, nor->got, dst, len);
+		nor->got += len;
+		return 0;
+	}
+#endif
+
 	while (have < len) {
 		int n;
 
@@ -841,10 +858,12 @@ static void nor_thread_fn(void *a, void *b, void *c)
  * 0, -EALREADY if a job is running, -EBUSY if a host power operation is
  * in progress or another borrower has locked out host power, -EPERM if
  * the host is not off, -ENODEV if nor_flash_init() failed.
- * With peek set, the job is what peek asks for, not a probe.
+ * With peek set, the job is what peek asks for, not a probe. With fill
+ * set, the write's image is that test data, and no caller brings it.
  */
 static int nor_start(struct nor_flash *nor, uint64_t size, uint64_t offset,
-		     unsigned int hold, struct nor_peek *peek)
+		     unsigned int hold, struct nor_peek *peek,
+		     const struct test_data *fill)
 {
 	int ret = 0;
 
@@ -876,10 +895,18 @@ static int nor_start(struct nor_flash *nor, uint64_t size, uint64_t offset,
 	nor->job.off = peek != NULL ? peek->off : 0;
 	nor->job.poke = peek != NULL && peek->poke != NULL;
 	nor->peek = peek;
+	if (fill != NULL) {
+		nor->job.fill = *fill;
+	} else {
+		memset(&nor->job.fill, 0, sizeof(nor->job.fill));
+	}
 
 	nor->got = 0;
-	if (size > 0) {
-		/* Open the pipe again: the job before left it closed */
+	if (size > 0 && fill == NULL) {
+		/*
+		 * Open the pipe again: the job before left it closed. For
+		 * test data it stays closed, and nor_write_data() refuses.
+		 */
 		k_pipe_init(&nor->pipe, NULL, 0);
 	}
 
@@ -907,13 +934,14 @@ int nor_write_begin(uint64_t size, uint64_t first, uint64_t offset)
 		return -EINVAL;
 	}
 	if (first == 0) {
-		return nor_start(nor, size, offset, 0, NULL);
+		return nor_start(nor, size, offset, 0, NULL, NULL);
 	}
 
 	/* More of the write that is under way, if these are its next bytes */
 	k_mutex_lock(&nor->lock, K_FOREVER);
 	if (atomic_get(&nor->state) == NOR_IDLE || nor->job.size != size ||
-	    nor->job.offset != offset || nor->got != first) {
+	    nor->job.offset != offset || nor->job.fill.kind != TEST_DATA_NONE ||
+	    nor->got != first) {
 		ret = -EINVAL;
 	}
 	k_mutex_unlock(&nor->lock);
@@ -1033,7 +1061,7 @@ static int nor_peek_run(struct nor_flash *nor, struct nor_peek *peek, const char
 	}
 
 	k_sem_init(&peek->done, 0, 1);
-	ret = nor_start(nor, 0, 0, 0, peek);
+	ret = nor_start(nor, 0, 0, 0, peek, NULL);
 	if (ret < 0) {
 		*error = nor_start_error(ret);
 		return ret;
@@ -1164,7 +1192,7 @@ static int cmd_nor_probe(const struct shell *sh, size_t argc, char **argv)
 		return -EAGAIN;
 	}
 
-	rc = nor_start(&nor_flashes[0], 0, 0, 0, NULL);
+	rc = nor_start(&nor_flashes[0], 0, 0, 0, NULL, NULL);
 	if (rc < 0) {
 		shell_error(sh, "nor probe failed: %s (err=%d)",
 			    nor_start_error(rc), rc);
@@ -1216,7 +1244,7 @@ static int cmd_nor_hold(const struct shell *sh, size_t argc, char **argv)
 		return -EINVAL;
 	}
 
-	rc = nor_start(&nor_flashes[0], 0, 0, seconds, NULL);
+	rc = nor_start(&nor_flashes[0], 0, 0, seconds, NULL, NULL);
 	if (rc < 0) {
 		shell_error(sh, "nor hold failed: %s (err=%d)",
 			    nor_start_error(rc), rc);
@@ -1240,6 +1268,73 @@ static int cmd_nor_hold(const struct shell *sh, size_t argc, char **argv)
 	}
 
 	shell_print(sh, "%s: held for %lu s, nor abort ends it", st.name, seconds);
+
+	return 0;
+}
+
+static int cmd_nor_fill(const struct shell *sh, size_t argc, char **argv)
+{
+	struct test_data fill;
+	struct nor_status st;
+	const char *error;
+	uint64_t size;
+	char *end;
+	int rc;
+
+	if (!is_boot_finished()) {
+		shell_error(sh, "must wait for boot to finish");
+		return -EAGAIN;
+	}
+
+	size = strtoull(argv[1], &end, 10);
+	if (!isdigit((unsigned char)argv[1][0]) || *end != '\0' || size == 0) {
+		shell_error(sh, "nor fill failed: the size is a number of bytes above 0 (err=%d)",
+			    -EINVAL);
+		return -EINVAL;
+	}
+	rc = test_data_parse(&fill, size, argv[2], argc > 3 ? argv[3] : NULL, &error);
+	if (rc < 0) {
+		shell_error(sh, "nor fill failed: %s (err=%d)", error, rc);
+		return rc;
+	}
+
+	/* From the start of the flash, as the passes of test-nor.py write */
+	rc = nor_start(&nor_flashes[0], size, 0, 0, NULL, &fill);
+	if (rc < 0) {
+		shell_error(sh, "nor fill failed: %s (err=%d)",
+			    nor_start_error(rc), rc);
+		return rc;
+	}
+
+	/*
+	 * Wait until the flash is taken and the job writes, or the job has
+	 * ended. The rest takes minutes: nor status follows it.
+	 */
+	for (int i = 0; i < 300; i++) {
+		nor_get_status(&st);
+		if (st.state != NOR_STARTING) {
+			break;
+		}
+		k_msleep(100);
+	}
+	if (st.size != size || st.hold || st.peek) {
+		shell_error(sh, "nor fill is over and another job has the flash, "
+			    "see nor status");
+		return -EBUSY;
+	}
+	if (st.result < 0) {
+		/* With how far it got, as nor status says it */
+		shell_error(sh, "nor fill failed: %s (err=%d), after %llu of %llu "
+			    "bytes", st.error, st.result, st.done, st.size);
+		return st.result;
+	}
+	if (st.state == NOR_STARTING) {
+		shell_error(sh, "nor fill still starting, see nor status");
+		return -ETIMEDOUT;
+	}
+
+	shell_print(sh, "%s: writing %llu bytes of test data, nor status follows it, "
+		    "nor abort ends it", st.name, size);
 
 	return 0;
 }
@@ -1269,6 +1364,12 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_nor_cmds,
 		      "to measure the board.\n"
 		      "Usage: nor hold [<seconds>]",
 		      cmd_nor_hold, 1, 1),
+	SHELL_CMD_ARG(fill, NULL,
+		      "Write test data that the BMC makes itself from the start\n"
+		      "of the flash: two hex digits, walking, or random or named\n"
+		      "with a seed.\n"
+		      "Usage: nor fill <bytes> <pattern> [<seed>]",
+		      cmd_nor_fill, 3, 1),
 #endif
 	SHELL_CMD(abort,  NULL, "Stop the running job.", cmd_nor_abort),
 	SHELL_SUBCMD_SET_END

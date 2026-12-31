@@ -53,7 +53,8 @@ RESULT = re.compile(r"(?:^|\] )(PASS|FAIL|SKIP|INFO): ")
 # Every line that the script may run in the BMC's shell for these checks:
 # its start and its end, the two EEPROM checks, the scan of their bus
 KNOWN = re.compile(
-    r"|vpd show|gpio devices|power state|power release|eeprom size eeprom0|"
+    r"|vpd show|gpio devices|power state|config show(?: -f)?|power release|"
+    r"eeprom size eeprom0|"
     r"eeprom read eeprom0 0x[0-9a-f]+ (?:256|4)|eeprom write eeprom0 0x1fffc "
     r"(?:0x57 0x42 0x4d 0x43|0xff 0xff 0xff 0xff)|i2c scan i2c2|i2c speed "
     r"i2c2 [123]|i2c read i2c2 (?:49 0f 2|49 00 2|56 0000 10)")
@@ -369,9 +370,9 @@ def check(case, qemu):
 # that far reads on from where it stopped: the last 4 bytes, behind a
 # write of ff the BMC's read and its own, and the 4 at 0xfffc. A write
 # that is refused has no read of the BMC's behind it.
-# reset=N counts the lines entered, the script's first four among them:
-# the read check's are 5 to 9, the write check's 10 to 20, of which 17 is
-# the write of the marker and 19 the write of ff.
+# reset=N counts the lines entered, the script's first six among them:
+# the read check's are 7 to 11, the write check's 12 to 22, of which 19 is
+# the write of the marker and 21 the write of ff.
 Case = collections.namedtuple(
     "Case", "name what sim test answers status said data holds leaves "
     "writes never stop", defaults=((), {}, {}, 0, None, None))
@@ -505,13 +506,13 @@ CASES = [
          []),
     Case("no-port", "a --tty that is not there", None,
          "--tty /nonexistent --test EEPROM", YES, 2, []),
-    Case("restart", "a BMC that restarts in mid-read", "reset=7", READ,
+    Case("restart", "a BMC that restarts in mid-read", "reset=9", READ,
          NOBODY, 1, ["read FAIL PASS"], ["Booting MCUboot"]),
     Case("restart-write", "a BMC that restarts in place of the write of the "
-         "marker", "reset=17", BOTH, YES, 1, BLANK + ["write INFO FAIL INFO"],
+         "marker", "reset=19", BOTH, YES, 1, BLANK + ["write INFO FAIL INFO"],
          ["write of 57 42 4d 43 at 0x1fffc: *** Booting", NOTHING]),
     Case("restart-marked", "a BMC that restarts while the marker is in: the "
-         "write of ff is made again", "reset=19", BOTH, YES, 1,
+         "write of ff is made again", "reset=21", BOTH, YES, 1,
          BLANK + ["write INFO PASS FAIL INFO"],
          ["write of ff ff ff ff at 0x1fffc: *** Booting",
           "held 57 42 4d 43 and are ff again"], writes=2),
@@ -521,20 +522,20 @@ CASES = [
           "this check removes its own marker first",
           "a line may be left typed"], leaves={SCRATCH: MARK}, writes=1),
     Case("lost", "the console is lost behind a prompt, before a line is "
-         "shown: the old prompt is not taken for the line dropped", "lost=12",
+         "shown: the old prompt is not taken for the line dropped", "lost=14",
          WRITE, YES, 2, ["write INFO FAIL FAIL"],
          ["may hold the marker 57 42 4d 43", "a line may be left typed"],
          leaves={SCRATCH: MARK}, writes=1),
     Case("lost-gate", "the same before anything is written: the run ends, "
-         "and no word of the marker", "lost=5", WRITE, YES, 2, ["write FAIL"],
+         "and no word of the marker", "lost=7", WRITE, YES, 2, ["write FAIL"],
          ["a line may be left typed"]),
     Case("lost-closing", "the same while the check puts the bytes back: it "
-         "still says what they may hold", "drop=2 lost=14", WRITE, YES, 2,
+         "still says what they may hold", "drop=2 lost=16", WRITE, YES, 2,
          ["write INFO PASS FAIL FAIL FAIL"],
          ["may hold the marker 57 42 4d 43", "a line may be left typed"],
          leaves={SCRATCH: MARK}, writes=1),
     Case("drop-closing", "a character lost from the write of ff that puts "
-         "the bytes back: not run either", "reset=14 drop=3", WRITE, YES, 1,
+         "the bytes back: not run either", "reset=16 drop=3", WRITE, YES, 1,
          ["write INFO PASS FAIL FAIL"],
          ["write of ff ff ff ff at 0x1fffc: *** Booting",
           "may hold the marker 57 42 4d 43", "was not run: typed"],
@@ -578,7 +579,7 @@ CASES = [
          READ, NOBODY, 1, ["read PASS FAIL INFO"],
          ["read of 256 bytes at 0x1ff00 gave 0"]),
     Case("late-rows", "a read that is answered too late: its rows are not "
-         "taken for those of the next, which is refused", "late=6 nack=17",
+         "taken for those of the next, which is refused", "late=8 nack=17",
          READ, NOBODY, 1, ["read FAIL FAIL"],
          ["no prompt back", "read of 256 bytes at 0x1ff00 gave 0"]),
     Case("crossed", "a read that is answered with the rows of another: not "
@@ -669,7 +670,7 @@ CASES = [
          stop="wrote "),
     Case("stop-closing", "Ctrl-C while the bytes are put back behind a "
          "failure, the write of ff typed and damaged: the check quits, the "
-         "marker stays, no line is left typed", "reset=19 drop=3", BOTH, YES,
+         "marker stays, no line is left typed", "reset=21 drop=3", BOTH, YES,
          130, BLANK + ["write INFO PASS FAIL"], leaves={SCRATCH: MARK},
          writes=1, stop="lost "),
 ]
