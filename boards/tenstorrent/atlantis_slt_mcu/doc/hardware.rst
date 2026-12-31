@@ -889,80 +889,247 @@ signal is reached at its shifter's pin, a TSSOP at 0.65 mm pitch:
 
 ``scripts/bringup/board-test.py`` names these in its steps.
 
-Jumpers and switches
-====================
+Controls, connectors and test points
+====================================
+
+Everything on the board that a user can set, press, plug into or probe.
+"Fitted" means a jumper is on; pin 1 of a 3-pin header is the end marked
+on the silkscreen. No sheet prints a default unless one is given here.
+
+Jumpers
+-------
 
 .. list-table::
    :header-rows: 1
+   :widths: 15 25 60
 
    * - Ref
      - Function
-     - Notes
-   * - J69
-     - STM32 BOOT0 pull-up
-     - No effect while R591 (0R) straps BOOT0 low; with R591 removed, a
-       jumper selects the ST system bootloader
-   * - J51
-     - PCIe strap
-     - Open = PCIE_STRAP high (10K to DVDD_1V8), shorted = low (1K to
-       GND); sets the x16 PERST# direction in U84 (see SoC reset)
-   * - J80
-     - PCIe strap to SoC GPIO_DATA[3]
-     - Fitted applies PCIE_STRAP to the SoC pin (AC4), open leaves the
-       GPIO to the SoC
-   * - J81
-     - x16 slot PERST# source
-     - Fitted (root port, J51 open) lets SYS_RSTN, and with J47 2-3 the
-       SoC's RST_PCIE_X16, drive the x16 PERST# through U100; open in
-       endpoint mode (J51 shorted)
-   * - J47
-     - Second input of U100
-     - Open = x16 PERST# follows SYS_RSTN alone (R439 pull-up), 2-3 adds
-       the SoC's RST_PCIE_X16, 1-2 holds it asserted
-   * - J42
-     - SoC boot mode / TEST_MODE
-     - Sections 1-4 ground BOOT_MODE0/1/2 and TEST_MODE when ON (4.7K
-       pull-ups to DVDD_1V8), 5-8 not connected; no MCU path (see Boot mode)
+     - Settings
    * - J17
      - VCORE enable source
-     - VCORE_0V8_EN to CNTL, 2-5, the printed default since rev 1.0; the
-       "3-4" of the 0.996-0.999 drawings holds VCORE off
-   * - J67 / J68
-     - PMIC I2C master
-     - 1-2 STM32 I2C5, 2-3 SoC I2C4
+     - 2-5: MCU (VCORE_0V8_EN, PE13) enables VCORE, the printed default.
+       1-4: PMBus CONTROL enables it. 3-6: VCORE held off. The "3-4" of
+       the 0.996-0.999 drawings also holds VCORE off
    * - J13
-     - PG_PH1 to PG_PH2
-     - Fitted joins the two TPS546E25 power goods, so PC6 reads what PC7
-       reads, LED DS2 loads both and the secondary can hold PG_PH1 low
-   * - J57 / J58
-     - QSPI mux IN1 / IN2 straps
-     - 4.7K to 3V3 or GND; MCU outputs override
-   * - J79 / J56
-     - SD mux IN1 / IN2 straps
-     - same
+     - VCORE power goods
+     - Fitted joins PG_PH1 and PG_PH2, so PC6 reads what PC7 reads and
+       either regulator can hold both low
+   * - J18
+     - VCORE alert to J9
+     - Fitted puts the primary's SMB_ALERT on J9 pin 8; no MCU path
+   * - J19
+     - VCORE alerts
+     - Fitted joins the two regulators' SMB_ALERT lines
+   * - J23
+     - VCORE PMBus address strap
+     - 1-2: 22.1K to AGND (0x0D, two-phase primary). 2-3: 174K to VCC
+   * - J67 / J68
+     - PMIC bus master (SCL / SDA)
+     - 1-2: MCU I2C5 (``i2c4``). 2-3: SoC I2C4
    * - J31
      - ATX PS_ON
-     - jumper turns the ATX supply on
+     - Fitted turns the ATX supply on
+   * - J69
+     - MCU BOOT0
+     - No effect while R591 (0R) holds BOOT0 low; with R591 removed,
+       fitted selects the ST system bootloader
+   * - J51
+     - PCIe strap
+     - Open: PCIE_STRAP high (root port). Fitted: low (endpoint). Sets the
+       x16 PERST# direction (see SoC reset)
+   * - J80
+     - PCIe strap to SoC GPIO_DATA[3]
+     - Fitted applies PCIE_STRAP to the SoC pin; open leaves the GPIO free
+   * - J81
+     - x16 PERST# driver
+     - Fitted in root port mode (J51 open); open in endpoint mode
+   * - J47
+     - x16 PERST# source
+     - Open: SYS_RSTN only. 2-3: SYS_RSTN or SoC RST_PCIE_X16. 1-2: held
+       asserted
+   * - J45 / J46
+     - x8 slot PERST# source
+     - J45 2-3: SYS_RSTN or SoC RST_PCIE_X8. J45 1-2 with J46 2-3, or J45
+       open: SYS_RSTN only. J45 1-2 with J46 1-2: held asserted
+   * - J49 / J50
+     - M.2 PERST# source
+     - As J45 / J46, with SoC RST_PCIE_X4
+   * - J32 / J36 / J35
+     - CLKREQ# of the x16 slot / x8 slot / M.2
+     - Fitted grounds CLKREQ#; open leaves its pull-up
+   * - J33 / J34
+     - WAKE# of the x16 / x8 slot
+     - 2-3: high, 1-2: low, open: floating. Not routed to the SoC or MCU
+   * - J76
+     - PCIe lane 8-15 mux select
+     - Open: x16 slot (lanes 8-15). Fitted: x8 slot. The SoC's GPIO4 also
+       drives it if R719 is fitted
+   * - J54 / J55 / J74 / J75
+     - USB ID of U3C0 / OTG0 / U3C1 / OTG1
+     - 1-2: ID low (host, by the OTG convention). 2-3: ID high (device).
+       Open: floating
+   * - J57 / J58
+     - Boot flash mux IN1 / IN2 straps
+     - 4.7K up or down; the MCU's outputs override them
+   * - J79 / J56
+     - SD mux IN1 / IN2 straps
+     - As J57 / J58
+
+Switches
+--------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 60
+
+   * - Ref
+     - Function
+     - Settings
    * - SW2 / SW3 / SW4
-     - JTAG0 / JTAG1 / UART mux selects
-     - One section per SEL line; ON grounds it (0), OFF pulls it up (1).
-       Both ON = FT4232, 1 OFF / 2 ON = MCU, 1 ON / 2 OFF = header, both
-       OFF = no source; WallaBMC drives every line once it runs, as its
-       ``JTAG-RCPU``, ``JTAG-Ascalon`` and ``UART`` muxes, so the switches
-       count only through MCUboot (see Known issues)
-   * - J64
-     - Fan
-     - power only (1 NC, 2 P12V, 3 GND as drawn); has power whenever
-       P12V is up
+     - RCPU JTAG / Ascalon JTAG / host console mux
+     - Section 1 is SEL0, 2 is SEL1; ON grounds the line. Both ON: SoC USB
+       bridge (J71). 1 OFF, 2 ON: MCU. 1 ON, 2 OFF: header (J40 / J73 /
+       J77-J78). Both OFF: nothing. WallaBMC drives the lines once it runs,
+       as its ``JTAG-RCPU``, ``JTAG-Ascalon`` and ``UART`` muxes, so the
+       switches count only until then (see Known issues)
+   * - J42
+     - SoC boot mode
+     - Sections 1-4 ground BOOT_MODE0, BOOT_MODE1, BOOT_MODE2 and TEST_MODE
+       when ON; 5-8 unused. No MCU path (see Boot mode)
+   * - J44
+     - SoC I2S0 inputs
+     - Sections 1-5 ground I2S0_SDI0-3 and I2S0_WS when ON; 6-8 unused.
+       Purpose not given on the sheet
+
+Buttons
+-------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Ref
+     - Function
    * - B1
-     - 12 V eFuse disable
-     - board power cycle
-   * - B2 / B3
-     - MCU user button / MCU reset
-     -
+     - Turns the 12 V eFuse off while held: everything but the USB bridges
+       loses power. The SoC-side bridge (J71) can do the same, through Q12
+   * - B2
+     - MCU user button, PG8. Held 10 s, WallaBMC clears its settings
+   * - B3
+     - MCU reset
+
+Debug and USB ports
+-------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Ref
+     - Function
+   * - J39
+     - USB-C to the MCU's FT4232H: channel A MCU SWD, C MCU console (the
+       third port). See Debug and console
+   * - J71
+     - USB-C to the SoC's FT4232H: A RCPU JTAG, B Ascalon JTAG, C UART0
+       (RCPU console), D UART1 (host console), through SW2-SW4's muxes
+   * - J72
+     - USB-C to the CH9340K: SoC UART3
+   * - J61
+     - MCU SWD: 1 SWCLK, 2 SWDIO, 3 3V3, 4 GND
+   * - J70
+     - MCU console UART8: 1 TX, 2 RX, 3 3V3, 4 GND
+   * - J40 / J73
+     - RCPU / Ascalon JTAG, 5x2 1.27 mm, 3.3 V: 1 3V3, 2 TMS, 4 TCK, 6 TDO,
+       8 TDI, 10 TRST, 3/5/9 GND. Live when SW2 / SW3 select the header
+   * - J77 / J78
+     - SoC UART0 / UART1, 3.3 V: 1 TX, 2 RX, 3 3V3, 4 GND. Live when SW4
+       selects the header
+   * - J9
+     - VCORE PMBus: 6 GND, 7 PMB_CONTROL, 8 SMB_ALERT (with J18), 9 CLK,
+       10 DATA; 1-5 unconnected. The bus is the PMIC bus
+   * - J52
+     - SoC I2C1, UART2, UART4 and I2S1 at 3.3 V
+   * - J53
+     - SoC GPIO9, GPIO11, GPIO12, GPIO13 and SPI0-SPI3 at 3.3 V
+
+Host and power connectors
+-------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Ref
+     - Function
+   * - J30
+     - ATX 24-pin, the board's 12 V input (12 V pins only; PWR_OK unused)
+   * - J43
+     - DC jack, not fitted
+   * - J64
+     - Fan, 12 V whenever P12V is up: 1 NC, 2 P12V, 3 GND. No tach; a PC
+       fan's sense and ground are swapped here
    * - J62
-     - CR1220 for the MCU and SoC RTCs
-     -
+     - CR1220 cell for the board RTC (U13, on the SoC's I2C3) and the MCU's
+       backup domain
+   * - J20
+     - RJ45, MCU Ethernet (WallaBMC)
+   * - J1 / J2
+     - RJ45, SoC GMAC0 / GMAC1
+   * - J5 / J6
+     - PCIe x16 slot 0 / x8 slot 1
+   * - J3
+     - M.2 key M, PCIe x4 (NVMe)
+   * - S1 / S2
+     - microSD: S1 SoC SDIO0; S2 SDIO1 or the MCU, through the SD mux
+   * - J7 / J8
+     - Dual USB-A: USB 2.0 OTG0 / OTG1, USB 3 U3C0 / U3C1
+   * - J4
+     - HDMI
+   * - J41
+     - MIPI DSI LCD, 40-pin FPC
+   * - J37 / J38
+     - CAN0 / CAN1 terminals: 1 CANL, 2 CANH. No termination fitted
+
+Test points
+-----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Ref
+     - Function
+   * - M24-M32
+     - MCU spare pins, in order: PA0, PB15, PB10, PB9, PB5, PD4, PD7, PF5,
+       PG14
+   * - M9-M23
+     - SoC timer TRIG / PWM pins
+   * - M1-M4
+     - SoC DDR0/1 BP_DTO / BP_ATO
+
+LEDs
+----
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Ref
+     - Function
+   * - DS3
+     - 12 V ready
+   * - DS14 / DS15
+     - P3V3 / P5V up
+   * - DS1 / DS2
+     - VCORE PMB_CONTROL / PG_PH1
+   * - DS4
+     - MCU status, PG15; WallaBMC blinks it
+   * - DS16
+     - M.2 activity
+   * - J20 LEDs
+     - MCU Ethernet link and activity, from the PHY
 
 Flash layout
 ============

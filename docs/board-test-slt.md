@@ -4,6 +4,11 @@ How to build and run the SLT's bring-up tests. The details are in
 [board-test.md](board-test.md), [eeprom-slt.md](eeprom-slt.md),
 [sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md).
 
+Quick reference tables for jumpers, switches, ports, etc. are under "Controls,
+connectors and test points" in the
+[hardware reference](../boards/tenstorrent/atlantis_slt_mcu/doc/hardware.rst).
+Lots of other AI slop in there can be safely ignored.
+
 ## What you need
 
 - Python 3 with `pyserial` and `websockets`.
