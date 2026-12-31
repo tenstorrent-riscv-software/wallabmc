@@ -12,13 +12,16 @@ board-test.py against it, its console as --tty, and checks what the script did: 
 the status file keeps, and what the simulated board did and holds
 afterwards. Some cases have an operator at a terminal, who answers the
 script's questions and takes the card out and puts it back; in the others
-nobody is at the bench. Seven cases need no simulated board: they check
+nobody is at the bench. Twelve cases need no simulated board: they check
 the checks' headings, the command line, and the script's own tables
 against the tree: that every explanation a line names is one test-sd.py
 or test-nor.py has, and that what the script looks for in the shell's
-answers is what src/sd.c and src/nor.c print; that the power check
-finds the sequencer's steps in a console's log; that the TJ_MAX trip's
-drive is asked off until that is confirmed; that a log line behind
+answers is what src/sd.c, src/nor.c and src/board_test.c print; that
+the power check finds the sequencer's steps in a console's log; that the
+TJ_MAX trip's drive is asked off until that is confirmed, in the power
+check and on the scope; how the HSE check judges a measurement and what
+the LSE check makes of it; the PMIC registers' decoders; that an I2C
+target whose registering got no answer is unregistered; that a log line behind
 a command's answer is no part of it; and what a shell that is opened
 again must do to be taken. A few of the others are
 about what the script does around every check: a word that comes with
@@ -39,7 +42,9 @@ Python 3.11 or later, as board-test.py does.
 import argparse
 import asyncio
 import concurrent.futures
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pty
@@ -430,6 +435,305 @@ def c_power_trip():
         if (got, n, [line[:len(gone)] for line in said], again) != want:
             raise Bad(f"of the answers {answers}, the trip {'cut by ' + repr(cut) if cut else 'off' if off else 'not off'}: "
                       f"returned {got}, {n} prompts, {said}, the power state read again: {again}")
+
+
+def c_scope_trip():
+    """the scope check's trip has its drive asked off however the trip
+    ended: tripped, the grounding prompt skipped or ended by Ctrl-C, the
+    pin not reading 0, the re-arm skipped; nothing is asked when the
+    pass ends before the grounding"""
+    bt = board_test()
+    scope = next(c for c in bt.ATLANTIS_SLT if isinstance(c, bt.Scope))
+
+    def trip(move="y", ground="y", level=0, rearm="y"):
+        """scope_pass() with the shell, the scope and the trip played: (what it returned or
+        raised, the removal prompts asked, the result lines)"""
+        said, asked = [], []
+
+        async def ask(text, question=False, word=""):
+            if text.startswith(("Take the ground or the 1.8 V off", "The run does not go on")):
+                asked.append(text)
+                return "y"
+            answer = {"Move channel 1": move, "Ground ": ground, "Re-arm the scope, single": rearm}
+            answer = next((a for start, a in answer.items() if text.startswith(start)), "y")
+            if answer is KeyboardInterrupt:
+                raise KeyboardInterrupt
+            return answer
+
+        class Shell:
+            async def get(self, pin):
+                return level
+
+            async def value(self, cmd):
+                return "Host power state: on"
+
+            def take_logs(self):
+                return []
+
+        async def logs(c, cmd):
+            return []
+
+        async def volts(what, net, nominal, tolerance):
+            return nominal
+
+        async def seen(kind, what, question):
+            return True
+
+        async def note(what, when):
+            pass
+
+        async def tripped(c):
+            return True
+        tester = bt.Tester(Shell(), lambda *line: said.append(bt.report_text(*line)), ask)
+        tester.power_logs, tester.scope_volts, tester.seen = logs, volts, seen
+        tester.scope_note, tester.power_trip = note, tripped
+        try:
+            got = asyncio.run(tester.scope_pass(scope, list(scope.probes[:2]), 1))
+        except KeyboardInterrupt:
+            got = KeyboardInterrupt
+        return got, len(asked), said
+
+    for how, want in (({}, (True, 1)), ({"move": "s"}, (False, 0)), ({"ground": "s"}, (False, 1)),
+                      ({"ground": KeyboardInterrupt}, (KeyboardInterrupt, 1)), ({"level": 1}, (False, 1)),
+                      ({"rearm": "s"}, (False, 1))):
+        got, n, said = trip(**how)
+        if (got, n) != want:
+            raise Bad(f"the scope's trip with {how or 'every answer y'} returned {got}, the drive asked off {n} times; "
+                      f"wanted {want}", "\n".join(said))
+
+
+def c_hse():
+    """the hse check judges HSE only where its bound cannot change the
+    verdict, either way; takes HSE's error out of the LSE check's only
+    when it is known well enough, and the LSE check says which; and
+    suggests the console only off it"""
+    bt = board_test()
+    bt.ntp_said = lambda: ""
+    hse = bt.Hse("HSE", 50)
+
+    def measure(ppm, trip, tty=False):
+        """the hse check over 1000 s, each uptime read taking trip s: (its result, hse_ppm)"""
+        said = []
+
+        class Shell:
+            link = bt.TtyLink.__new__(bt.TtyLink) if tty else object()
+        tester = bt.Tester(Shell(), lambda *line: said.append(bt.report_text(*line)), None, hse_wait=1)
+        reads = [(1000.0, 0.0, trip), (1000.0 + 1000 * (1 + ppm * 1e-6), 1000.0, trip)]
+
+        async def uptime_read():
+            return reads.pop(0)
+
+        async def uptime():
+            return 1000.5
+        tester.uptime_read, tester.uptime = uptime_read, uptime
+        with contextlib.redirect_stdout(io.StringIO()):  # its progress lines
+            asyncio.run(tester.hse(hse))
+        return said, tester
+
+    # trip 0.003 s: a bound of 5 ppm; 0.058 s: 60 ppm, past the 50 itself
+    for ppm, trip, want, known in ((10, 0.003, "PASS", True), (-48, 0.003, "SKIP", True), (53, 0.003, "SKIP", True),
+                                   (70, 0.003, "FAIL", True), (0, 0.058, "SKIP", False), (200, 0.058, "FAIL", False)):
+        said, tester = measure(ppm, trip)
+        if len(said) != 1 or not said[0].startswith(want) or (tester.hse_ppm is not None) != known:
+            raise Bad(f"HSE at {ppm:+} ppm with a bound of {(trip + 0.002) * 1000:g}: {said}, "
+                      f"its error {'taken' if tester.hse_ppm is not None else 'not taken'} out of LSE's")
+        if not tester.hse_measured:
+            raise Bad(f"HSE at {ppm:+} ppm is not marked as measured")
+    for tty in (False, True):
+        said, _ = measure(0, 0.058, tty)
+        if ("with --tty" in said[0]) == tty:
+            raise Bad(f"over {'the console' if tty else 'the network'}, the too uncertain result says {said}")
+
+    lse = next(c for c in bt.ATLANTIS_SLT if isinstance(c, bt.Lse))  # 100 ppm
+    # HSE's error, its +/- and whether it was measured; LSE's against HSE; the verdict and its words.
+    # HSE's +/- is LSE's too once taken out: judged only where it cannot change the verdict.
+    for hse_ppm, within, measured, ppm, want, words in (
+            (None, 0.0, False, 0.3, "PASS", "HSE itself was not measured"),
+            (None, 0.0, True, 0.3, "PASS", "not known closely enough"),
+            (2.0, 0.0, True, 0.3, "PASS", "taken out: 2.3 +/- 0.0 ppm fast"),
+            (0.0, 40.0, True, 50.0, "PASS", "Within the 100 ppm limit"),
+            (0.0, 40.0, True, 80.0, "SKIP", "Too near the 100 ppm limit"),
+            (0.0, 40.0, True, -150.0, "FAIL", "Outside the 100 ppm limit")):
+        lines = ["RTC clock: LSI", "LSE: started in 312 ms, drive low",
+                 f"LSE: 32768.010 Hz, {ppm:+.1f} ppm, against HSE, TIM5 at 108000000 Hz"]
+
+        class Shell:
+            async def run(self, cmd, timeout=None):
+                return lines
+        said = []
+        tester = bt.Tester(Shell(), lambda *line: said.append(bt.report_text(*line)), None)
+        tester.hse_ppm, tester.hse_within, tester.hse_measured = hse_ppm, within, measured
+        asyncio.run(tester.lse(lse))
+        if len(said) != 2 or not said[0].startswith("PASS") or words not in said[1] or not said[1].startswith(want):
+            raise Bad(f"LSE at {ppm:+} ppm against HSE, HSE at {hse_ppm} +/- {within} ppm "
+                      f"{'measured' if measured else 'not measured'}: {said}")
+
+
+def c_put_back():
+    """the board not confirmed put back after an I2C loop: asked again
+    until it is, the checks after it running on the wrong connections
+    otherwise; a Ctrl-C at the prompt stops the run with what is left"""
+    bt = board_test()
+    restore = "Take the loop wires off"
+    for answers, raised in ((["s", "s", "y"], None), (["s", KeyboardInterrupt()], KeyboardInterrupt)):
+        said, asked = [], []
+
+        async def ask(text, question=False, word=""):
+            asked.append(text)
+            answer = answers[len(asked) - 1]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        tester = bt.Tester(None, lambda *line: said.append(bt.report_text(*line)), ask)
+        try:
+            asyncio.run(tester.put_back("i2c", "i2c2", restore))
+            got = None
+        except BaseException as e:  # noqa: B036 the KeyboardInterrupt asked for
+            got = type(e)
+        failed = [line for line in said if line.startswith("FAIL")]
+        if got is not raised or len(asked) != len(answers) or bool(failed) != bool(raised) \
+                or not all(restore in text for text in asked):
+            raise Bad(f"put back answered {answers}: raised {got}, asked {asked}, said {said}")
+        if raised and "not confirmed: take the loop wires off" not in failed[0]:
+            raise Bad(f"the Ctrl-C at the put-back prompt says {failed}")
+
+
+def c_loop_put_back():
+    """a SoC GPIO loop through its shifters: the connection asked off
+    again until the operator confirms it, the checks after it running on
+    the wrong connections otherwise; a Ctrl-C at the prompt stops the run
+    with what is left"""
+    bt = board_test()
+    loop = bt.Loop(bt.Pin("PA3", "GPIO2_3V3"), bt.Pin("PA4", "GPIO8_3V3"), ("U67 pin 8", "U67 pin 9"), idle=1)
+    off = "Take the connection between U67 pin 8 and U67 pin 9 off"
+    for answers, raised in ((["y", "s", "s", "y"], None), (["y", KeyboardInterrupt()], KeyboardInterrupt)):
+        said, asked, level = [], [], {}
+
+        async def ask(text, question=False, word=""):
+            asked.append(text)
+            answer = answers[len(asked) - 1]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        class Shell:
+            # The shifters' pull-ups hold an undriven line high; connected, one line follows the other
+            async def conf(self, pin, how):
+                if how.startswith("i"):
+                    level.pop(pin.name, None)
+
+            async def set(self, pin, value):
+                level[pin.name] = value
+
+            async def get(self, pin):
+                others = [v for name, v in level.items() if name != pin.name]
+                return others[0] if len(asked) >= 1 and others else 1
+        tester = bt.Tester(Shell(), lambda *line: said.append(bt.report_text(*line)), ask)
+        try:
+            asyncio.run(tester.loop_shifted(loop, "GPIO2_3V3 and GPIO8_3V3"))
+            got = None
+        except BaseException as e:  # noqa: B036 the KeyboardInterrupt asked for
+            got = type(e)
+        passed = [line for line in said if line.startswith("PASS")]
+        failed = [line for line in said if line.startswith("FAIL")]
+        if got is not raised or len(asked) != len(answers) or len(passed) != 4 or bool(failed) != bool(raised) \
+                or not all(off in text for text in asked[1:]):
+            raise Bad(f"the loop's take-off answered {answers}: raised {got}, asked {asked}, said {said}")
+        if raised and "not confirmed: take the connection between U67 pin 8 and U67 pin 9 off" not in failed[0]:
+            raise Bad(f"the Ctrl-C at the loop's take-off prompt says {failed}")
+
+
+def c_i2c_target():
+    """the I2C target registered: unregistered again when the register
+    command's answer is lost or a Ctrl-C ends it, as it may have been
+    registered, and the error raised; not after a refusal, which may be
+    of a target that something else registered"""
+    bt = board_test()
+
+    def register(answer):
+        sent, said = [], []
+
+        class Shell:
+            async def run(self, cmd, timeout=None):
+                sent.append(cmd)
+                if cmd.startswith("i2c target register"):
+                    if isinstance(answer, BaseException):
+                        raise answer
+                    return answer
+                return ["Successfully unregistered"]
+        tester = bt.Tester(Shell(), lambda *line: said.append(bt.report_text(*line)), None)
+        try:
+            got = asyncio.run(tester.target_register("i2c1", "i2c1_target"))
+        except (bt.CheckError, KeyboardInterrupt, asyncio.CancelledError) as e:
+            got = type(e)
+        return got, [cmd.split()[2] for cmd in sent], said
+
+    for answer, want in ((["Successfully registered"], (True, ["register"])),
+                         (["Failed to register (err=-16)"], (False, ["register"])),
+                         (bt.CheckError("no prompt back"), (bt.CheckError, ["register", "unregister"])),
+                         (KeyboardInterrupt(), (KeyboardInterrupt, ["register", "unregister"])),
+                         (asyncio.CancelledError(), (asyncio.CancelledError, ["register", "unregister"]))):
+        got, sent, said = register(answer)
+        if (got, sent) != want:
+            raise Bad(f"the register answered {answer!r}: {got}, sent {sent}, wanted {want}", "\n".join(said))
+
+
+def c_board_test_lines():
+    """what the script looks for in the test build's answers is what
+    src/board_test.c prints: console loop, send and recv, kernel
+    uptime's answer aside, and clock lse"""
+    bt = board_test()
+    with open(os.path.join(ROOT, "src", "board_test.c")) as f:
+        source = f.read()
+    for form, regex in (
+            ("%s to %s at %lu baud: %lu sent, %lu back, %d wrong%s", bt.UART_LOOP),
+            ("%s at %lu baud: %lu sent, %lu back, %d wrong%s", bt.UART_LOOP),
+            ("%s at %lu baud: %lu sent", bt.UART_SEND),
+            ("%s at %lu baud: waiting", re.compile(r"^\S+ at \d+ baud: waiting\r?$")),
+            ("%s at %lu baud: %lu expected, %lu back, %d wrong%s", bt.UART_RECV),
+            ("RTC clock: %s", bt.LSE_RTC),
+            ("LSE: running already, drive %s", bt.LSE_STARTED),
+            ("LSE: started in %ld ms, drive %s", bt.LSE_STARTED),
+            ("LSE: not started within %lu ms, drive %s", bt.LSE_STUCK),
+            ("LSE: %ld.%03ld Hz, %c%ld.%ld ppm, against HSE, TIM5 at %u Hz", bt.LSE_MEASURED)):
+        if f'"{form}"' not in source:
+            raise Bad(f"src/board_test.c no longer has {form!r}, which board-test.py reads")
+        sample = (form.replace("%ld.%03ld", "32768.010").replace("%c%ld.%ld", "+1.5").replace("%s", "word", 1)
+                  .replace("%s", "").replace("%lu", "1").replace("%ld", "1").replace("%d", "1").replace("%u", "1"))
+        if form.startswith("%s to %s"):
+            sample = sample.replace(" to  at", " to word at")
+        if not regex.match(sample):
+            raise Bad(f"board-test.py does not read {sample!r}, as src/board_test.c prints it")
+    # console recv's bytes that the logger overwrote unread: in the errors, which fail it
+    if '"%s %llu lost", len ? "" : ", errors:"' not in source:
+        raise Bad("src/board_test.c no longer says console recv's lost bytes as board-test.py reads them")
+    for errors in (", errors: 37 lost", ", errors: overrun 37 lost"):
+        m = bt.UART_RECV.match(f"uart1 at 115200 baud: 512 expected, 512 back, 0 wrong{errors}")
+        if not m or m.group(5) != errors:
+            raise Bad(f"board-test.py does not read console recv's lost bytes: {errors!r}")
+
+
+def c_pmic_decoders():
+    """the PMIC registers' decoders: the MPM54304 reference, FB direct and
+    divided by 3, the TPS62868 VOUT of each part, and the TPS546E25's
+    LINEAR11 and VOUT readings"""
+    bt = board_test()
+    ref = bt.mpm54304_ref(3)
+    good, divided = ref(bytes([0x05])), ref(bytes([0x85]))
+    if isinstance(good, bt.Wrong) or "1.800 V out" not in good:
+        raise Bad(f"the MPM54304's 0.600 V reference, FB direct, through a 3:1 divider: {good}")
+    if not isinstance(divided, bt.Wrong) or "5.400 V out" not in str(divided):
+        raise Bad(f"the same with FB divided by 3 first: {divided}")
+    for factor, raw, volts in ((1, 80, 0.8), (2, 100, 1.8)):
+        got = bt.tps62868_vout(factor)(bytes([raw]))
+        if abs(got - volts) > 1e-9:
+            raise Bad(f"TPS62868 VOUT register {raw:#x}, voltage factor {factor}: {got} V, not {volts}")
+    for data, want in ((bytes([0x30, 0xF0]), 12.0), (bytes([0xFF, 0x07]), -1.0), (bytes([0x30]), None)):
+        if bt.linear11(data) != want:
+            raise Bad(f"LINEAR11 {data.hex()} reads {bt.linear11(data)}, not {want}")
+    for data, want in ((bytes([0x80, 0x01]), 0.75), (bytes([0x80, 0xE1]), 0.75)):
+        if bt.tps546_vout(data) != want:
+            raise Bad(f"the TPS546E25's VOUT {data.hex()} reads {bt.tps546_vout(data)}, not {want}")
 
 
 def c_typed_log():
@@ -1014,7 +1318,9 @@ def c_usage():
 
 CASES = [
     ("list", c_list), ("tables", c_tables), ("usage", c_usage), ("power-steps", c_power_steps),
-    ("power-trip", c_power_trip),
+    ("power-trip", c_power_trip), ("scope-trip", c_scope_trip), ("hse", c_hse),
+    ("board-test-lines", c_board_test_lines), ("put-back", c_put_back), ("loop-put-back", c_loop_put_back), ("i2c-target", c_i2c_target),
+    ("pmic-decoders", c_pmic_decoders),
     ("typed-log", c_typed_log), ("reopen", c_reopen),
     ("sd", c_sd), ("sd-auto-on", c_sd_auto_on), ("sd-auto-unsaved", c_sd_auto_unsaved), ("sd-no-storage", c_sd_no_storage), ("sd-operator", c_sd_operator), ("sd-nobody", c_sd_nobody),
     ("sd-declined", c_sd_declined), ("sd-no-word", c_sd_no_word),
