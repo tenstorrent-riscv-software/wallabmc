@@ -27,7 +27,7 @@ MCU overview
   not loaded; the cell carries the backup domain only with the board
   unpowered, and VBAT never floats. Without a cell the MCU RTC loses time
   on every power cycle, and with one as well until it runs from the LSE
-  (see the bring-up checklist). The ADC VBAT channel reads P_VBATL, not
+  (see :doc:`bringup`). The ADC VBAT channel reads P_VBATL, not
   the cell.
 - **BOOT0**: strapped low by R591 (0R), so the MCU always boots from flash
   (MCUboot). The J69 jumper only adds R590 4.7K to P3V3 and does nothing
@@ -60,7 +60,7 @@ The FT4232H U42 on USB-C port J39 provides:
      - UART8 (PE1 TX, PE0 RX), 115200 8N1. Zephyr console and shell.
        As drawn nothing pulls the receive line up on the board, and the
        MCU's own pull-up is off; U42, which drives it, has no supply
-       with the cable out of J39 (see the bring-up checklist).
+       with the cable out of J39 (see :doc:`bringup`).
    * - D
      - unused
      -
@@ -157,7 +157,7 @@ Implemented in WallaBMC
        unused
      - VCORE phases in regulation, high. PG_PH1 gates the step. PG_PH2
        sits at the ~4.4 V LDO with J13 open; PG_PH1 is clamped by
-       LED DS2 to about 2 V (see Known issues)
+       LED DS2 to about 2 V (see :doc:`bringup`)
    * - PF10
      - MPM54304_GPIO
      - ``mpm54304_gpio``, rail ``mpm54304`` (step 3) power good
@@ -402,7 +402,7 @@ U73 ADBUS4 has no series resistor or pull-down. It is DTR# in the
 FT4232H's default UART mode and sits high unless the host actively drives
 it low (a port open with DTR asserted, or an MPSSE layout with that bit
 low), so a USB-C cable on J71 to an idle host can hold the SoC in reset
-no matter what PG5 does. See Known issues.
+no matter what PG5 does. See :doc:`bringup`.
 
 Power
 =====
@@ -526,7 +526,7 @@ the handshakes and the reset release go ahead with no core supply; the
 TPS546E25 datasheet says PG is actively pulled low while CNTL is low with
 VCC present, so the low reading before the enable is a valid check. PG_PH2
 is not used: the TPS546E25 datasheet does not say what the
-secondary device's PG pin does in a stacked pair (see Known issues). If the
+secondary device's PG pin does in a stacked pair (see :doc:`bringup`). If the
 LED DS2 clamp makes PC7 read low while VCORE is fine, step 2 fails with
 ``VCORE_0V8_EN: PG_PH1 not good after 1000 ms`` and backs out; VCORE is up
 for that second, long enough to measure PC7. The fix is to remove or buffer
@@ -575,7 +575,7 @@ the gpio-hogs act and every enable stays low until the application runs.
 over-temperature output, listed as a ``fault`` of the ``power_sequencer``
 node. It comes through U61 (see Level shifters): it floats until DVDD_1V8 is
 up and reads high through the shifter's pull-up whenever the SoC does not
-drive it, presumably in reset too (undocumented, see Known issues), so the
+drive it, presumably in reset too (undocumented, see :doc:`bringup`), so the
 sequencer does not act on its level. After the last step, once SYS_RSTN is
 released, it arms a rising-edge interrupt on PG0 and disarms it again before
 ``power off`` or ``reset`` asserts SYS_RSTN. Every rising edge logs
@@ -763,8 +763,8 @@ initialise the card and leaves the pins alone.
 
 The writer has not run on this board. ``docs/sd-slt.md`` is the
 procedure that validates the path, with
-``scripts/bringup/test-sd.py``: the SD card items of the bring-up
-checklist below are its steps.
+``scripts/bringup/test-sd.py``: the :doc:`bringup` checklist
+points to it.
 
 The ``boot-nor`` node in
 ``boards/tenstorrent/common/atlantis_wallabmc.dtsi`` describes U19 for
@@ -803,8 +803,8 @@ with what else is open about this path.
 
 The writer has not run on this board. ``docs/nor-slt.md`` is the
 procedure that validates the path, with
-``scripts/bringup/test-nor.py``: the boot flash items of the bring-up
-checklist below are its steps.
+``scripts/bringup/test-nor.py``: the :doc:`bringup` checklist
+points to it.
 
 I2C buses
 =========
@@ -992,7 +992,7 @@ Switches
        bridge (J71). 1 OFF, 2 ON: MCU. 1 ON, 2 OFF: header (J40 / J73 /
        J77-J78). Both OFF: nothing. WallaBMC drives the lines once it runs,
        as its ``JTAG-RCPU``, ``JTAG-Ascalon`` and ``UART`` muxes, so the
-       switches count only until then (see Known issues)
+       switches count only until then (see :doc:`bringup`)
    * - J42
      - SoC boot mode
      - Sections 1-4 ground BOOT_MODE0, BOOT_MODE1, BOOT_MODE2 and TEST_MODE
@@ -1165,261 +1165,8 @@ where WallaBMC's part lies nor how large it is to be is settled. Nothing
 protects them either: the boot flash writer takes an image for any
 offset.
 
-Known issues
-============
+Bring-up
+========
 
-None of these is fixed by firmware; the TJ_MAX entries need a
-measurement before the DTS can be settled.
-
-- **PG_PH1 level**: the TPS546E25 PG output is pulled up by
-  R178 10K to the ~4.4 V LDO but also feeds LED DS2 through R185 1K, so
-  when PG releases the node sits at the LED forward voltage plus a little,
-  roughly 2 V (the LED part is unknown). That is between the
-  STM32's design-guaranteed VIH of 1.8 V and its production-tested 2.3 V,
-  so PC7 may read low or be noisy while VCORE is fine.
-  PG_PH2 has no LED and, with J13 open, is unaffected. The sequencer
-  lists ``pg_ph1`` as
-  ``power-good`` on step 2 so that a VCORE that never starts stops the
-  power on; a bad reading therefore fails step 2 with ``VCORE_0V8_EN:
-  PG_PH1 not good after 1000 ms`` and backs the rails out. VCORE is up
-  for that second, long enough to measure PC7. The fix is to buffer the
-  LED or remove DS2. Until then replace ``power-good`` on
-  ``vcore_0v8`` with a ``settle-ms`` in
-  ``boards/tenstorrent/common/atlantis_wallabmc.dtsi``, which
-  leaves VCORE ungated. With J13 fitted the secondary's power good can
-  fail the step as well: open J13 before either.
-- **PG_PH2 in the stacked pair**: the TPS546E25 datasheet does not say
-  what the secondary device's PG pin does when two are stacked (over PMBus
-  a secondary always reports power good), so ``pg_ph2`` is
-  not used. If PC6 is measured to follow VCORE with J13 open, add
-  it to ``power-good`` so both phases gate the step.
-- **SoC held in reset by the USB bridge**: U73 ADBUS4 drives
-  the reset OR directly and is DTR#, high unless the host drives it low.
-  A J71 cable to a host that has not asserted DTR, or any port close,
-  asserts SoC reset. The fix is a pull-down and series resistor, an
-  inverted sense, or an EEPROM/host configuration that keeps ADBUS4 low.
-- **Mux selects driven by the MCU**: the board's documentation has two
-  views of the six select lines. It lists the control of the JTAG and
-  UART muxes among the MCU's tasks. Its pin descriptions make the JTAG
-  selects (PA5/PA6, PA11/PA12) inputs: the MCU is to read where SW2 and
-  SW3 stand, never to drive the lines, and to drive its JTAG pins only
-  while the switch selects the MCU. Of the UART selects (PD14/PD15) it
-  says in one place that the MCU drives them, though not against SW4,
-  and in another that it only reads them. WallaBMC reads none of the
-  six lines and drives all of them whenever it runs, which puts 6.6 mA
-  into a switch section that is ON wherever a line is driven high.
-  Whether the firmware is to go on driving the selects is not settled.
-  Until it is, the settings given under "Host console UART mux" and
-  "JTAG" stand, SW4 all OFF and SW2 and SW3 all ON: with them a JTAG
-  select is driven high into a closed section only while its mux is on
-  ``BMC`` or ``Header``, and no UART select ever is.
-- **BOOT0 recovery**: R591 0R
-  straps BOOT0 low whether or not J69 is fitted, so the ST system
-  bootloader needs R591 removed; SWD (FT4232 channel A or J61) remains
-  the recovery path. The board's documentation gives J69 as the way into
-  the system bootloader, which it cannot be while R591 is fitted. With
-  R591 removed and no jumper, nothing on the board holds BOOT0 low. Ask
-  hardware whether J69 should go or R591 should become a pull-down about
-  ten times R590.
-- **TJ_MAX polarity**: nothing documents the SoC's TJ_MAX pin.
-  The sequencer assumes it is driven high while the junction is at its
-  maximum temperature and low otherwise. ``TJ_MAX_3V3 asserted at reset
-  release`` on every ``power on`` means the SoC had not started driving the
-  pin when SYS_RSTN was released (U61's pull-up) or the alarm is
-  active low; in the second case the host would be powered off when the
-  alarm clears, not when it starts, and ``tj_max`` in
-  ``atlantis_mcu.dtsi`` needs ``GPIO_ACTIVE_LOW``. Measure PG0 with the
-  SoC running.
-- **TJ_MAX while the SoC is reset behind the BMC's back**:
-  when U73 ADBUS4 resets the SoC with the host on (see above), a SoC
-  that stops driving TJ_MAX lets U61's pull-up raise PG0, which the
-  sequencer would take as a trip. Measure PG0 with the SoC held in reset
-  by DTR#; if it rises, a J71 event ends in a power off until the reset
-  path is fixed.
-
-Bring-up checklist
-==================
-
-#. Read the PHY ID at MDIO addresses 0 and 1 and fix ``reg`` on
-   ``eth_phy`` if needed.
-#. Confirm SW2/SW3/SW4 positions, J42 sections 1-4, the J17 jumper, J67/J68,
-   and the PCIe jumpers J51/J80/J81 (no default is printed; root-port mode,
-   which the SYS_RSTN step below expects, is J51 open, J80 fitted, J81
-   fitted).
-#. Before a fan goes on J64, find the header's ground pin with a meter,
-   by continuity with the board unpowered: as drawn it is pin 3 and pin
-   1 is not connected, where the usual three-pin fan plug has ground on
-   pin 1 and its tachometer on pin 3. Plug a fan in only once its ground
-   lead meets that pin.
-#. Enable ``clk_lse`` and switch ``rtc`` to ``STM32_SRC_LSE RTC_SEL(1)``
-   on a test build. If Y13 does not start, the STM32 clock driver spins
-   waiting for it and neither MCUboot nor the app prints anything; raise
-   ``driving-capability`` on ``clk_lse`` in that case. Make it the default
-   once it boots. The RTC's clock is chosen once for as long as the
-   backup domain has power: a board that has run from the LSI takes Y13
-   for the RTC only after it has been without 12 V and without a cell,
-   so a cell that is in J62 comes out for that. ``devmem 0x40023870``
-   in the BMC's shell reads RCC_BDCR: its third hexadecimal digit from
-   the right is ``1`` once the RTC runs from Y13 and ``2`` on the LSI.
-#. Fit a CR1220 in J62 if the RTC should keep time, and only now: a
-   cell keeps the RTC running only once its clock is Y13. On the LSI the
-   RTC is not guaranteed to run while P3V3 is off, and a cell fitted
-   earlier keeps it on the LSI.
-#. Check the FT4232 channel A SWD path programs the MCU; J61 is the
-   fallback.
-#. With the BMC running, the cable out of J39 and nothing else on J70,
-   look at the console's receive line at J70 pin 2 with a scope. U42
-   has no supply then, while the transmit pin, PE1, idles high into it
-   through 33R, and nothing pulls the line up, so it rests wherever
-   U42's pin leaves it: write that level down. If the line does not
-   rest, the shell takes the noise as typing: try ``bias-pull-up`` on
-   ``uart8_rx_pe0`` in ``atlantis_mcu.dtsi`` and measure again, since
-   the MCU's pull-up, about 40K, may not lift the line to a high level,
-   2.3 V or more, against that pin. The board's documentation asks for
-   this pull-up.
-#. Run ``power on`` and watch the console: ``System Power State changed
-   to: ON`` means all eleven steps passed; ``Power on failed at <ENABLE>,
-   powering off`` names the first rail whose power good did not rise
-   (``<PG> not good``) or was already high (``<PG> still good``). The
-   per-step ``<ENABLE> on`` lines are at debug level.
-   ``scripts/bringup/board-test.py --only power`` on the board-test build
-   does this, reads the pins and the PMICs at each stage and asks for
-   TJ_MAX to be driven at the SoC side (``docs/board-test.md``).
-#. Watch both consoles through a ``power on``: the boot ROM and HILT
-   banners on the RCPU console (TCP port 23, ``nc <bmc> 23``, or the web
-   terminal) at 9600 baud, then the OpenSBI/Linux banner on the host
-   console (TCP port 22). Garbage on the RCPU console means the part is
-   fused for 115200: ``config bmc console RCPU 115200`` in the BMC shell.
-#. With the host running, read PG0 (TJ_MAX_3V3): it must be low and
-   ``power on`` must not have logged ``TJ_MAX_3V3 asserted at reset
-   release``; if it did, see Known issues. If the SoC can be made to
-   raise TJ_MAX, check the BMC logs ``TJ_MAX_3V3 asserted, powering off``
-   followed by ``System Power State changed to: OFF``. Also read PG0 with
-   the SoC held in reset through J71 (Known issues). If the host powers
-   off on its own with ``TJ_MAX_3V3 asserted`` in the log and the SoC
-   was not hot, drop ``fault`` from ``power_sequencer`` in
-   ``boards/atlantis_slt_mcu.overlay`` until the cause is found.
-#. Measure PG_PH1 at PC7 and PG_PH2 at PC6 with VCORE on and J13 open
-   (fitted, it joins the two). PG_PH1 is
-   required: if PC7 stays low, step 2 fails with ``VCORE_0V8_EN: PG_PH1
-   not good after 1000 ms`` after holding VCORE up for 1 s, long enough
-   to measure. Fix DS2, or replace ``power-good`` on ``vcore_0v8``
-   with a ``settle-ms`` in
-   ``boards/tenstorrent/common/atlantis_wallabmc.dtsi``, which
-   leaves VCORE ungated. PG_PH2 is not read; add it to ``power-good`` if
-   PC6 follows VCORE.
-#. Check MPM54304_GPIO (PF10) reads low before MPM54304_EN and high
-   after it. The MPM54304 datasheet says the GPIO pin in PG mode is
-   pulled low while EN is low or in UVLO, so step 3 failing with
-   ``MPM54304_EN: MPM54304_GPIO still good after 1000 ms`` means U53 has
-   no input or the fitted MTP does not configure the GPIO pin as PG;
-   ``not good`` means the rails never came up.
-#. Scope SYS_RSTN_3V3 (PG5) across ``power on`` and ``power off``: it must
-   stay high until OTP_PWRRDY has risen and go high again before the
-   enables drop.
-   With J81 fitted and J51 open the x16 slot PERST# must follow it.
-#. Measure SYS_RSTN with a USB-C cable on J71 to an idle host (Known
-   issues).
-#. With the host on, measure the handshakes at the SoC side across
-   R866 (PWR1_GD), R867 (PWR2_GD) and R871 (OTP_PWRRDY): about 1.65 V
-   by the dividers, not 3.3 V (see Level shifters).
-#. SD card slot S2: this item and the four after it. ``docs/sd-slt.md``
-   has them as steps, with what the commands need, what they print and
-   what to do when one fails; ``<bmc>`` is the BMC's address. Before
-   the first job of the SD card writer, ask whether the SoC may be held
-   with P5V, VCORE_0V8 and the outputs of the MPM54304 up and in
-   reset, and for how long: a probe holds it so for about a second,
-   and the longest job of the validation, which writes 64 MiB and reads
-   it back, took 118 s on a NUCLEO-F756ZG stand-in, with its card at
-   12 MHz, and has not been timed on this board.
-   Check in the datasheet of U20, a TS3A27518E, that its signal pins
-   may be at 3.3 V while it has no supply: after the first probe or
-   write that card detect lets through, the MCU's pull-ups are on CMD,
-   CLK and D0 to D3.
-#. With the host off and the board validation build on the BMC, run
-   ``scripts/bringup/test-sd.py -k --tty <tty> <bmc> hold``, with the
-   BMC's console for ``<tty>``:
-   the BMC brings up steps 1 to 3 with SYS_RSTN asserted, turns the mux
-   and leaves the card alone for a minute, or with ``hold:300`` for
-   five. Measure meanwhile: 3.3 V at S2, PE8 low, PG3 and PG4 high, PG5
-   high, and PA9 low with a card in the slot and high without, which
-   the run reports as the BMC reads it. Nothing has tried a card
-   pushed into the slot while it is held: to be careful, run it once
-   with a card and once without. If card detect reads the other way
-   round, ``sdio1_det`` in ``atlantis_mcu.dtsi`` needs
-   ``GPIO_ACTIVE_HIGH``. Before and after: PE8, PG3 and PG4 low, and
-   DVDD_3V3 at 0 V.
-#. With a card of 64 MiB or more in slot S2 that may be overwritten,
-   run ``scripts/bringup/test-sd.py -k --tty <tty> <bmc> probe``: the BMC
-   also initialises the card and reads one sector, four times, and the
-   run says what to look at when that fails. Nothing is written.
-   Afterwards, with the host off, measure DVDD_3V3 again: it must be
-   at 0 V. If it is not, the MCU's pull-ups feed the rail through U20.
-#. Run ``scripts/bringup/test-sd.py -k --tty <tty> <bmc>``: it overwrites
-   the card, with data patterns and a 64 MiB image at the slot's 24
-   MHz, and has the card taken out and put back. Then read the card in
-   a card reader on a computer with ``scripts/bringup/test-sd.py
-   --check-card /dev/sdX``, as root and with the card's device for
-   ``/dev/sdX``: data lines swapped between the MCU and the slot show
-   only there.
-#. Write an image with ``scripts/sd-write.py``, as "Writing an SD card"
-   in the README says, and have the SoC read it from slot S2: the only
-   proof that the mux gives the slot back. Which J42 setting boots from
-   SD, and from which slot, is not documented here.
-#. Boot flash U19: this item and the four after it. ``docs/nor-slt.md``
-   has them as steps, with what the commands need, what they print and
-   what to do when one fails; ``<bmc>`` is the BMC's address. Before
-   the first job of the boot flash writer, measure 3.3 V at pin 8 of
-   U21, a TS3A27518E, with the host off: its supply is P3V3, as that
-   of U19 is, and the writer takes the flash only then. With the board
-   unpowered and its USB cables out, check with an ohmmeter that the
-   write-protect and reset pins of U19 are not tied straight to a rail,
-   at pins 9 and 10 of U21: PF7 and PF6 reach them through U21, and
-   from the first probe or write on the QUADSPI drives PF7 low and PF6
-   high. Have the SoC's boot images at hand: the validation erases the
-   flash, and nothing reads it first.
-#. With the host off and the board validation build on the BMC, reset
-   the BMC and run ``scripts/bringup/test-nor.py -k --tty <tty> <bmc>
-   hold``, with the BMC's console for ``<tty>``: the BMC turns the mux
-   and leaves the flash alone for a minute, or with ``hold:300`` for
-   five. Measure meanwhile: PE5 low, PE6 and PE7 high, and the chip
-   select high at PB6 and at U19, where R212 and R139, one at each,
-   hold it with the MCU's pull-up before the first probe. Before and
-   after: PE5, PE6 and PE7 low.
-#. Reset the BMC again and run ``scripts/bringup/test-nor.py -k --tty
-   <tty> <bmc> probe``: the BMC also starts its flash driver and reads
-   the ID of U19, four times, and the run says what to look at when
-   that fails. The first probe after a boot is the one to watch: do
-   this three times. Nothing is written.
-#. Run ``scripts/bringup/test-nor.py -k --tty <tty> <bmc>``: it overwrites
-   the whole flash, with zeroes, with data that differs in every page
-   and with ``ff``, and leaves it blank. Then run it with ``unique``
-   behind the address, take the board's power away with B1 and give it
-   back, and run it with ``reread``: the flash must have kept the data.
-   With ``erase`` it leaves the flash blank again.
-#. Write the SoC's boot images with ``scripts/nor-write.py``, as
-   "Writing the boot flash" in the README says, and have the SoC boot
-   from them: the only proof that the mux gives the flash back. Which
-   J42 setting boots from the flash, and where in the flash each image
-   goes, is not documented here.
-#. Check the identity EEPROM with ``scripts/bringup/board-test.py
-   --test "I2C bus i2c2" --test EEPROM`` on the board validation
-   build. ``docs/eeprom-slt.md`` is the procedure: a scan of its bus,
-   a read at both of the part's addresses and, on a yes, a write of
-   its last four bytes, which are left blank.
-
-Feature work
-============
-
-#. Monitor the power-good inputs while the host is on and act on a loss
-   (power off, or at least report it); today they are read only during
-   ``power on``.
-#. Timed power-off order if the SoC turns out to need one (none is
-   specified); today the enables drop in reverse order with only the
-   100 ms P5V off delay.
-#. Persist the host power state across BMC reboots so the host can be
-   brought back after a BMC reset, which powers it off.
-#. TMP117 and EEPROM support on ``i2c2`` (board temperature, identity).
-#. PMBus telemetry over ``i2c4`` when J67/J68 give the bus to the MCU.
-#. RTC on the LSE crystal once Y13 is verified.
-#. Report the fault inputs and the last trip in the shell and Redfish.
+The checklist, the open hardware issues and the feature work are in
+:doc:`bringup`.

@@ -275,7 +275,7 @@ PASS: input PC13 reads 1 while B1 is held.
 
 What it does not cover: the rails' voltages, which the `power` group
 sees only through the power goods and the PMICs' status registers (the
-bring-up checklist in the board's `doc/hardware.rst` has the meter
+bring-up checklist in the board's `doc/bringup.rst` has the meter
 steps); what the `sd` and `nor` groups leave to
 [sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md) and their tests:
 the slot and the flash held for a meter, with the readings of their

@@ -4,8 +4,9 @@ The STM32F746ZGT6 BMC on the Tenstorrent Atlantis SLT board. The board
 definition, pin map and bring-up notes are in
 [tenstorrent/atlantis_slt_mcu/doc](tenstorrent/atlantis_slt_mcu/doc/index.rst).
 The port has so far run only on a
-NUCLEO-F756ZG stand-in, not on an Atlantis board; see Known issues and the
-bring-up checklist in the hardware reference.
+NUCLEO-F756ZG stand-in, not on an Atlantis board; see
+[bringup.rst](tenstorrent/atlantis_slt_mcu/doc/bringup.rst) for the
+bring-up checklist and known issues.
 
 ### BMC serial console
 
@@ -48,9 +49,9 @@ On a new board, validate the slot before the first write:
 [docs/sd-slt.md](../docs/sd-slt.md) is the procedure, with
 `scripts/bringup/test-sd.py`, which overwrites the card. It starts
 with questions to ask, since nothing in this repository says how
-long the SoC may be held in that state. Its steps are also the SD card
-items of the bring-up checklist in the
-[hardware reference](tenstorrent/atlantis_slt_mcu/doc/hardware.rst).
+long the SoC may be held in that state. The
+[bring-up checklist](tenstorrent/atlantis_slt_mcu/doc/bringup.rst)
+points to it.
 
 ### Boot flash
 
@@ -68,9 +69,9 @@ On a new board, validate the boot flash path before the first write:
 [docs/nor-slt.md](../docs/nor-slt.md) is the procedure, with
 `scripts/bringup/test-nor.py`, which overwrites the whole flash. It
 starts with questions to ask, since nothing in this repository says
-how the SoC boots from the flash. Its steps are also the
-boot flash items of the bring-up checklist in the
-[hardware reference](tenstorrent/atlantis_slt_mcu/doc/hardware.rst).
+how the SoC boots from the flash. The
+[bring-up checklist](tenstorrent/atlantis_slt_mcu/doc/bringup.rst)
+points to it.
 
 ### Building
 ```

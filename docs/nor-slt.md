@@ -32,9 +32,7 @@ README.
 
 Do the steps in this order on a board whose boot flash the BMC has
 never written. Each step does more than the one before it. Work from
-this page: the bring-up checklist in the
-[hardware reference](../boards/tenstorrent/atlantis_slt_mcu/doc/hardware.rst)
-has them in short. [Words used here](#words-used-here) explains the
+this page: the [bring-up notes](../boards/tenstorrent/atlantis_slt_mcu/doc/bringup.rst) point here. [Words used here](#words-used-here) explains the
 words.
 
 | Step | Command | What it does | Writes to the flash |
@@ -228,7 +226,7 @@ prints.
 | --- | --- | --- |
 | The board on its 12 V supply | The LED DS3 (12V Ready) is lit | The [hardware reference](../boards/tenstorrent/atlantis_slt_mcu/doc/hardware.rst) has what 12 V passes on its way, under "What comes up by itself" |
 | The right firmware on the BMC: the `atlantis_slt_mcu` image of this repository, or its `test` variant, `atlantis_slt_mcu/stm32f746xx/test`, which step 1 and step 3's `interlock` need | Type `nor status` in the BMC's shell. Its first line is `boot-flash: idle, host off` | Build and flash it: [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md). Or flash the artifact `wallabmc-firmware-atlantis_slt_mcu` of a GitHub Actions run: [Flashing the Atlantis SLT MCU](../boards/tenstorrent/atlantis_slt_mcu/support/README.md) |
-| The network: a cable from J20 to a network that gives out addresses by DHCP and that your computer is on, and the BMC's address | The BMC's console prints the address when it gets one: `New lease`, then `Address: a.b.c.d` | If the console prints `No PHY found`, the BMC has no network at all: do the first item of the bring-up checklist. If it prints neither, the console was opened after the BMC got its address, or the network gave it none: the BMC asks a DHCP server. With the host off, type `bmc reboot` in the shell: the BMC prints the lines again when it gets an address |
+| The network: a cable from J20 to a network that gives out addresses by DHCP and that your computer is on, and the BMC's address | The BMC's console prints the address when it gets one: `New lease`, then `Address: a.b.c.d` | If the console prints `No PHY found`, the BMC has no network at all: see the network item of the [bring-up notes](../boards/tenstorrent/atlantis_slt_mcu/doc/bringup.rst). If it prints neither, the console was opened after the BMC got its address, or the network gave it none: the BMC asks a DHCP server. With the host off, type `bmc reboot` in the shell: the BMC prints the lines again when it gets an address |
 | The BMC's admin password | The run asks for it. To give it in a file, add `--password-file FILE` | A BMC that was never given a password has the default of the build that first ran on it, a random one unless that build was told another: `CONFIG_DEFAULT_ADMIN_PASSWORD` in the build's `.config`. Where nobody has that, as with the image of a GitHub Actions run, set a password: type `config bmc password NEW` in the BMC's shell, with at most 20 characters for `NEW` |
 | The host off | Type `power state` in the BMC's shell. It answers `Host power state: off` | Type `power off` |
 | Auto power-on disabled. Steps 1 and 2 reset the BMC and step 4 takes the board's power away, and a BMC that starts with auto power-on enabled powers the host on, whatever the flash holds | Type `config show` in the BMC's shell. It says `Host auto poweron: 0`. The first look of a run also says when it is enabled | Type `config host auto_poweron disable` |

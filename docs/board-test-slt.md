@@ -39,7 +39,7 @@ from the network (without USB-C connected). STM32 SWD debugging is not possible.
 Without the J39 cable nothing pulls up the BMC console's receive line, and the
 shell may take noise on it as typing. Until that has been measured on a board
 (the bring-up checklist in
-[hardware.rst](../boards/tenstorrent/atlantis_slt_mcu/doc/hardware.rst)), keep
+[bringup.rst](../boards/tenstorrent/atlantis_slt_mcu/doc/bringup.rst)), keep
 J39 connected.
 
 ## Attach and setup
