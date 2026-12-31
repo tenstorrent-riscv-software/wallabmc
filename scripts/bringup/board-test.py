@@ -35,7 +35,7 @@ failed. The results are kept across runs in --status FILE, status.json unless
 said, one board's, its BMC's UUID checked: the run starts with where the
 campaign stands and a menu, every check again, those that have never
 passed, those of them not skipped last time, or checks picked from a list,
-Enter repeating the last run or its picks; --all and --test PATTERN answer it from the
+Enter repeating the last run or its picks, q or Esc quitting; --all and --test PATTERN answer it from the
 command line, --batch takes the never-passed ones. The end, or Ctrl-C,
 asks whether to keep the run's results and for a note on it, and a second
 Ctrl-C quits with the file untouched. --list shows the runs and where each
@@ -63,6 +63,7 @@ import os
 import re
 import signal
 import socket
+import select
 import ssl
 import subprocess
 import sys
@@ -4835,9 +4836,10 @@ def prompt_ctrl_c():
 
 
 async def read_key(prompt):
-    """A key pressed at the prompt, echoed: "" for Enter, else the character. A line, as input()
-    gives it, when stdin is not a terminal. Ctrl-C and Ctrl-D raise as input() would. The key
-    is read on the event loop, not a thread, so nothing is left to wait for at exit."""
+    """A key pressed at the prompt, echoed: "" for Enter, "\x1b" for Esc, else the character, or
+    the whole sequence that a key such as an arrow sends, which starts with Esc too. A line, as
+    input() gives it, when stdin is not a terminal. Ctrl-C and Ctrl-D raise as input() would.
+    The key is read on the event loop, not a thread, so nothing is left to wait for at exit."""
     if not sys.stdin.isatty():
         return await asyncio.to_thread(input, prompt)
     # A key typed before the prompt is up is not its answer. Dropped before the prompt is printed:
@@ -4857,6 +4859,9 @@ async def read_key(prompt):
     try:
         await ready
         key = os.read(fd, 1).decode(errors="replace")
+        # The rest of an arrow's or other key's sequence follows at once; Esc alone has none
+        while key.startswith("\x1b") and select.select([fd], [], [], 0.05)[0]:
+            key += os.read(fd, 16).decode(errors="replace")
     finally:
         loop.remove_reader(fd)
         termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
@@ -5098,7 +5103,7 @@ async def main():
 async def choose(campaign, checks, args):
     """What this run does: the menu's answer, or the command line's with --all or --test, or the
     never-passed checks with --batch or no terminal. Returns the mode's word, the titles when
-    picked, and the checks chosen, none when nothing stands to run."""
+    picked, and the checks chosen, none when nothing stands to run or the menu was quit."""
     last = campaign.runs[-1] if campaign.runs else None
     default = next((k for k, (word, _, _) in MODES.items() if last and word == last["mode"]), "2")
     again = [check for check in checks if title(check) in (last or {}).get("picked", [])]  # last time's picks
@@ -5116,6 +5121,7 @@ async def choose(campaign, checks, args):
             print("  0  show where each check stands")
             for k, (_, what, _) in MODES.items():
                 print(f"  {k}  {what}")
+            print("  q  quit, running nothing (or Esc)")
             if again:
                 print(f"  Enter [run the same {len(again)} check{'s' if len(again) != 1 else ''} as last time]")
             else:
@@ -5124,6 +5130,8 @@ async def choose(campaign, checks, args):
             if key == "0":
                 print("\n".join(standing_lines(campaign, checks)))
                 continue
+            if key.strip().lower() in ("q", "\x1b"):
+                return None, None, []
             if key == "" and again:
                 return "picked", [title(check) for check in again], again
             key = key or default

@@ -277,7 +277,8 @@ to do: `0` shows each check's standing, `1` runs every check again, `2`
 the checks that have never passed, `3` those of them not skipped last
 time, so a skipped hands-on check is not asked for again, `4` lists
 every check numbered and takes numbers and ranges, as `3 5 8-10`, and
-Enter repeats what the last run did, the same picks when it picked. `--all` and `--test PATTERN`
+Enter repeats what the last run did, the same picks when it picked;
+`q` or Esc quits, running nothing. `--all` and `--test PATTERN`
 answer from the command line, as `--test "console Host"` is the four
 Host console checks, and `--batch`, or no terminal, takes the
 never-passed ones.
