@@ -2171,8 +2171,8 @@ ADVICE = {
              "Ethernet PHY run whenever it does.",
              "The cable on J20 and the link LEDs there; `ping {host}`.",
              LEASE + " `No PHY found` there means the Ethernet PHY U25 did not answer at the "
-             "MDIO address the devicetree gives, and the BMC has no network: the first item "
-             "of the bring-up checklist."],
+             "MDIO address the devicetree gives, and the BMC has no network: Troubleshooting "
+             "in docs/board-test-slt.md."],
         nucleo=["The Nucleo's USB power and its Ethernet cable; `ping {host}`.", LEASE],
         see="docs/nor-slt.md, Before you start"),
     "refused": dict(
@@ -2391,7 +2391,8 @@ ADVICE = {
         means="A flash answers, and it is not one that the BMC writes: the last byte of its "
               "ID is not the size that the BMC's flash driver has for it, as a power of two "
               "(18 for 16 MiB), or the driver does not report sectors of the size that the "
-              "firmware was built for, 4 KiB (CONFIG_APP_NOR_SECTOR_SIZE).",
+              "firmware was built for, 4 KiB (CONFIG_APP_NOR_SECTOR_SIZE), nor, for the SPI NOR "
+              "driver, which erases 4 KiB whatever it reports, pages of a multiple of it.",
         slt=["The ID in the result line against the marking of the part: the flash of an "
              "Atlantis SLT answers c2 20 18.",
              "The BMC's console ({console}) has what the flash driver gave, in the line "

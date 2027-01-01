@@ -36,6 +36,11 @@ Board set-up
    check expects: J51 open, J80 and J81 fitted.
 #. Before fitting a fan on J64, check its pinout with a meter: as drawn
    pin 1 is NC, 2 is 12 V and 3 is ground, unlike a usual fan plug.
+#. Before WallaBMC first runs, reset the MCU's backup domain: 12 V and the
+   cell in J62 off together until P_VBATL reads 0 V. A factory test or
+   another image may have chosen the RTC's clock, started the LSE or set
+   its bypass, which ``clock lse`` then misreads. This also clears the
+   SoC-side S35390A RTC. Leave the cell out until the RTC step.
 #. Flash the test build over SWD (FT4232 channel A on J39, J61 as the
    fallback).
 
@@ -43,11 +48,18 @@ Without a SoC
 =============
 
 #. Network: a link and an address prove the PHY's MDIO address (1, per
-   SNLS647I rev I). ``No PHY found`` in the log means it is 0: change
-   ``reg`` on ``eth_phy``.
-#. ``board-test.py --skip eeprom,sd,nor``: pins, muxes, switches, I2C
+   SNLS647I rev I). Otherwise read the boot log: ``No PHY found at address
+   1`` means it is 0, so change ``reg`` on ``eth_phy`` ("Troubleshooting" in
+   ``docs/board-test-slt.md``).
+#. ``board-test.py --skip eeprom,sd,nor``, with this computer's clock
+   NTP-synchronised: first the ``clock`` group, HSE (Y12) against this
+   computer's clock over up to five minutes, then ``clock lse`` starts Y13
+   with a timeout and measures it, the RTC left on the LSI (``clock lse
+   high`` tries the highest drive). Then pins, muxes, switches, I2C
    buses, JTAG and UART loops, MCU reset, and the power sequence with the
-   PMICs read at each stage and TJ_MAX tripped from the SoC side.
+   PMICs read at each stage and TJ_MAX tripped from the SoC side. With
+   ``--ftdi``, ``--far-tty`` and ``--far-i2c`` it also tests the SoC side of
+   the links with no SoC (quick start, step 1).
 #. ``board-test.py --only eeprom,sd,nor``: the identity EEPROM's last four
    bytes, slot S2 and the whole boot flash are overwritten. Answer "Questions
    to ask first" in ``docs/sd-slt.md`` and ``docs/nor-slt.md`` before the
@@ -70,12 +82,13 @@ Without a SoC
      rest high, try ``bias-pull-up`` on ``uart8_rx_pe0``. Until then keep
      J39 connected.
 
-#. RTC on the LSE: enable ``clk_lse`` and set ``rtc`` to ``STM32_SRC_LSE
-   RTC_SEL(1)`` in a test build. If Y13 does not start the boot hangs
-   silently: raise ``driving-capability``. ``devmem 0x40023870`` (RCC_BDCR):
-   third hex digit from the right is ``1`` on the LSE, ``2`` on the LSI. The
-   RTC source changes only after 12 V and the cell are both removed. Fit a
-   CR1220 in J62 only once the RTC runs from Y13.
+#. RTC on the LSE: once the ``clock`` group passes, enable ``clk_lse`` and
+   set ``rtc`` to ``STM32_SRC_LSE RTC_SEL(1)`` in a test build. If Y13 does
+   not start the boot hangs silently: raise ``driving-capability``.
+   ``devmem 0x40023870`` (RCC_BDCR): third hex digit from the right is ``1``
+   on the LSE, ``2`` on the LSI. The RTC source changes only after 12 V and
+   the cell are both removed. Fit a CR1220 in J62 only once the RTC runs
+   from Y13.
 
 With a SoC
 ==========

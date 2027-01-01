@@ -79,7 +79,9 @@ and `PASS` (BMC's admin password):
 scripts/bringup/board-test.py --status slt-7.json -p PASS -k BMC
 ```
 
-The steps below use `--tty TTY`; `-p PASS -k BMC` works in its place.
+The steps below use `--tty TTY`; `-p PASS -k BMC` works in its place. A run
+over the network shows that the BMC's Ethernet works; if it gets no network,
+see [Troubleshooting](#troubleshooting).
 
 **1. Non-destructive tests.**
 
@@ -89,6 +91,19 @@ scripts/bringup/board-test.py --status slt-7.json --tty TTY --skip eeprom,sd,nor
 
 This skips the tests of the EEPROM, the SD card and the NOR flash, which can be
 long-running and overwrite data on those devices.
+
+It starts by measuring the BMC's 8 MHz clock against this computer's, which
+takes up to five minutes; run it with this computer's clock NTP-synchronised.
+
+Optional, to test the SoC side of the links with no SoC (needs
+`pyftdi`; the options are in [board-test.md](board-test.md)):
+
+- `--ftdi U73A=URL --ftdi U73B=URL` lets the script drive the SoC-side
+  USB bridge's lines itself.
+- `--far-tty BMC/Host=DEV` puts a 1.8 V serial adapter at the Host
+  console's pads, for both directions.
+- `--far-i2c i2c1=URL` puts a 1.8 V FTDI I2C master at U67, for the
+  SoC I2C link.
 
 **2. EEPROM, SD card, NOR flash.**
 
@@ -116,3 +131,14 @@ For holding the slot or the flash for a meter, and for the full SD and flash
 validation in one run, use `scripts/bringup/test-sd.py` and
 `scripts/bringup/test-nor.py` as [sd-slt.md](sd-slt.md) and
 [nor-slt.md](nor-slt.md) describe.
+
+## Troubleshooting
+
+**No network.** The BMC's boot log on the console names the PHY address it
+uses. `PHY (1) ID ...` is the PHY answering; `PHY (1) is down` after it is no
+link: check the cable on J20. `No PHY found at address 1` is nothing answering:
+older revisions of the DP83826E datasheet give its default address as 0. Set
+`reg = <0x00>` on `eth_phy` (and name it `ethernet-phy@0`) in
+`boards/tenstorrent/common/atlantis_mcu.dtsi`, then build and flash again. If
+nothing answers at 0 either, check the PHY's supply, its reset (PE3) and its
+MDIO lines (PA2 and PC1).

@@ -53,7 +53,11 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
   the bit-bang does and reads it back on TDO, and `console loop`, which
   sends a pattern out of a host console's UART at any baud rate and
   reads it back on that UART or on another, each through a jumper or a
-  wire at the far end of the link. The writers' `sd hold` and `nor
+  wire at the far end of the link; `console send` and `console recv`
+  send the same pattern to, and await it from, a tty at the far end,
+  one direction at a time; `clock lse`, which starts the LSE crystal
+  with a timeout, the RTC's clock left as it is, and measures it
+  against HSE. The writers' `sd hold` and `nor
   hold`, which keep the slot powered or the flash's mux at the BMC for
   a meter, are this build's too: the first step of the bring-up
   procedures [sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md), and
@@ -63,7 +67,14 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
   the `sd` and `nor` groups use.
 - The Atlantis boards: the `i2c` shell, with the PMIC bus controller
   `i2c4` enabled, which on the EVB reaches its bus only after the
-  R930-R933 rework its `doc/hardware.rst` describes. `BootFlash` and `SD` are not held-only here, so that
+  R930-R933 rework its `doc/hardware.rst` describes (the PMIC reads are
+  bring-up checks: which side masters that bus in production is not
+  decided, the EVB giving it to the SoC, so the BMC's sensors do not
+  use it), and an EEPROM the
+  BMC can answer as on the SoC link `i2c1`, 256 bytes at 0x50, for an
+  I2C master at the far end of the link to write and read through: the
+  `i2c` group registers it for its far-end check and unregisters it
+  after, the bus being the BMC's to drive otherwise. `BootFlash` and `SD` are not held-only here, so that
   the `mux` check can route them by hand; the hogs and the default
   route stay the board's, and the SoC boots from NOR under the test
   image as under the production one. The host power sequencer logs
@@ -71,7 +82,8 @@ and `boards/tenstorrent/common/atlantis_test.dtsi`:
 - The Atlantis SLT: the driver of the identity EEPROM and the `eeprom`
   shell, for the `eeprom` checks: [eeprom-slt.md](eeprom-slt.md) is
   their page.
-- The Nucleo boards: the `i2c` shell, for the Arduino header's `i2c1`.
+- The Nucleo boards: the `i2c` shell, for the Arduino header's `i2c1`,
+  and the same EEPROM on it, for a master on D14 and D15.
 
 The shells drive pins behind the firmware's back. A pin reconfigured by
 `gpio conf` loses the polarity and pull its driver gave it until that
@@ -87,6 +99,9 @@ scripts/bringup/board-test.py --only i2c,mux --insecure http://192.168.1.5
 scripts/bringup/board-test.py --batch --insecure http://192.168.1.5
 scripts/bringup/board-test.py --tty /dev/ttyUSB2
 scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only uart --far-tty USB/Host=/dev/ttyUSB7 --far-tty USB/RCPU=/dev/ttyUSB6
+scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only uart --far-tty BMC/Host=/dev/ttyACM0
+scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only external,jtag --ftdi U73A=ftdi://ftdi:4232h:FT1ABCDE/1 --ftdi U73B=ftdi://ftdi:4232h:FT1ABCDE/2
+scripts/bringup/board-test.py --tty /dev/ttyUSB2 --test "from its far end" --far-i2c i2c1=ftdi://ftdi:232h/1
 scripts/bringup/board-test.py --status slt-7.json --insecure http://192.168.1.5
 scripts/bringup/board-test.py --tty /dev/ttyUSB2 --only sd,nor
 scripts/bringup/board-test.py --batch --overwrite sd,nor --tty /dev/ttyUSB2
@@ -123,26 +138,49 @@ names a tty on the machine running the script at the far end of a console's mux 
 `USB/Host=/dev/ttyUSB7`: the SoC-side bridge on J71 makes four, its
 channels C and D, the third and fourth, carrying the RCPU and Host
 consoles, and a 3.3 V USB serial cable on J77 or J78 is the header
-route's.
+route's. `BMC/Host=/dev/ttyACM0` is a tty at the console's own far
+end, its shifter's 1.8 V pins, with the mux on the BMC: a J-Link's
+VCOM port with VTref on DVDD_1V8, or a 1.8 V serial cable, which the
+BMC sends to and receives from. `--ftdi NAME=URL` names a USB bridge
+channel on the machine running the script with its pyftdi URL,
+`U73A=ftdi://ftdi:4232h:SERIAL/1` for channel A of the SoC-side bridge
+with that serial number, `/2` for channel B, `U42A` for the MCU-side
+bridge's: the script then drives the channel's lines itself, in
+pyftdi's bitbang mode with the chosen bit an output and no other, where
+the prompts would ask for a one-liner, and reads TDO on it for the
+`jtag` group. `--far-i2c i2c1=URL` names an I2C master on the machine
+running the script at the far end of the SoC link, an FTDI in pyftdi's
+I2C mode: AD0 to SCL, AD1 and AD2 to SDA, and AD7 to SCL as well, for
+the clock stretching the STM32 does while its interrupt takes a byte,
+at the link's own level, 1.8 V through U67 on the SLT, which an FT232H
+gives with its VCCIO at 1.8 V. A check whose far end is a device named
+this way runs without an operator, under `--batch` too, when nothing
+else needs hands. `--scope-channels N` says how many channels the
+oscilloscope has for the rails check, four unless said: the reference
+rail and N-1 others a pass. `--hse-minutes N` makes the clock group's
+HSE measurement N minutes long in place of about five, a calibration
+where the MCU's timing is in doubt: 100 minutes resolve about 1 ppm for
+each 6 ms of the uptime read's round trip, which the result says.
 
 The checks come in groups, `--only` and `--skip` taking a comma
 separated list of them:
 
 | Group | What it does | Hands |
 | --- | --- | --- |
+| `clock` | First in a run. Measures HSE, the 8 MHz clock that the core, the timers, the UARTs and the BMC's uptime run from, as the drift of `kernel uptime` against this computer's clock over up to five minutes, or as long as `--hse-minutes` says, each end read several times and the quickest read kept, and expects it within 50 ppm, reporting the measurement's own uncertainty; a result past 50 ppm by less than that, or with an uncertainty of more than 50 ppm, as over a slow network, is skipped. This computer's clock is as good as NTP keeps it, which the result says. Then starts the LSE crystal with `clock lse`, which leaves the RTC's clock as it is, and reports how long it took, then measures it against HSE through TIM5's input capture, HSE's own error taken out once measured, to within 100 ppm. A crystal that does not start is reported, where the firmware's clock driver would wait forever for it at boot: this is the check to pass before the RTC moves to LSE. | None |
 | `read` | Reads each input and compares it with what an idle board shows: ID straps, power goods with the host off, the alert line, the button released. With the rails held (see below), the lines that come from the SoC's side: TJ_MAX, which the shifter's pull-up holds high with no SoC, is judged; the others are reported. | The button, when asked |
 | `sensor` | Reads the MCU's die temperature with `sensors show` and expects a bench's range. | None |
 | `mux` | Routes each mux to every route it has and has the operator read its select lines with a meter where they reach the mux, the chip's select pins on the SLT, the active-low enables inverted, and the Arduino pins on a Nucleo, then puts the chosen route back; with nobody at the bench the lines are read back as the firmware sees them, which only says the MCU drives its own pins. The SLT's UART mux is not here: the `uart` checks drive it to each endpoint. A mux a subsystem holds is skipped, and the SD slot's, whose part runs on a host rail, is checked with the first three rails held (`power hold MPM54304_EN`, the host in reset), so the host stays off; see below. | A meter |
 | `switch` | Makes a DIP switch's select lines inputs and reads them while the operator sets the sections all ON, all OFF and one at a time, then drives them again and reapplies the route. | The switch |
-| `drive` | Drives an output high and low, asking each time whether the other end shows it: the spare pins at their test points, the SoC reset at the slot's PERST#, which it inverts, a Nucleo's LED. Asks whether the SLT's status LED DS4 blinks as the firmware drives it, and, with the reset released, for SYS_RSTN to be asserted from the SoC-side bridge's DTR# line and seen low at the socket. | A meter |
-| `loop` | With two pins connected, drives one and reads the other, both ways. | A connection |
-| `external` | Reads an input, asks for it to be driven from the far end, a USB bridge's spare line, with pyftdi, and reads it again. | A computer on the bridge's USB |
-| `i2c` | Scans each bus and compares the addresses that answer with the devices the schematic puts there, then reads them: the TMP117's device ID and temperature, the EEPROM's first bytes, and on the PMIC bus, when the jumpers put the MCU on it, the MPM54304's vendor ID, MTP code and status, with no buck good with the host off, and the TPS62868s' fault flags. Then scans and reads again at 100 kHz, 400 kHz and 1 MHz, the speeds the STM32 takes: a device lost at or below the devicetree's speed fails, above it is reported, the devices not all being rated for it. The devicetree's speed is put back. Then takes the TMP117's high limit to 0 °C, which must assert its alert line within a conversion, and puts it back, which must clear it. | The jumpers, when asked |
+| `drive` | Drives an output high and low, asking each time whether the other end shows it: the spare pins at their test points, the SoC reset at the slot's PERST#, which it inverts, a Nucleo's LED. Asks whether the SLT's status LED DS4 blinks as the firmware drives it, and, with the reset released, for SYS_RSTN to be asserted from the SoC-side bridge's DTR# line, by the operator with pyftdi or by the script when `--ftdi U73A=URL` names the channel, and seen low at the socket. | A meter |
+| `loop` | With two pins connected, drives one and reads the other, both ways. The SLT's four SoC GPIOs are looped in pairs on their shifters' SoC side, GPIO2 to GPIO8 at U67 and GPIO11 to GPIO12 at U61, with the rails held: through two shifter channels, both directions of each; not connected, the shifter's pull-ups hold the other line high with one driven low, and the connection is taken off at the end. | A connection |
+| `external` | Reads an input, asks for it to be driven from the far end, a USB bridge's spare line, with pyftdi, and reads it again; with the channel named by `--ftdi` it drives the line itself, and reads the input once more with the line released. | A computer on the bridge's USB |
+| `i2c` | Scans each bus and compares the addresses that answer with the devices the schematic puts there, then reads them: the TMP117's device ID and temperature, the EEPROM's first bytes, and on the PMIC bus, when the jumpers put the MCU on it, the MPM54304's vendor ID, MTP code and status, with no buck good with the host off, the TPS62868s' fault flags, and the VCORE pair's PMBus STATUS_BYTE, the TPS546E25 stack at 0x0D and its secondary at 0x1D, with no fault and the stack off; then the MPM54304's set-up, its four bucks enabled in its register, the switching frequency, its GPIO pin set as the power good the sequencer reads, the MTP revision, and each buck's current limit and reference, which must be 0.600 V on FB, the -0001 part's, with the output its divider makes of that; and the VCORE pair's identities, IC_DEVICE_ID (TI TPS546E25), MFR_ID, IC_DEVICE_REV, PMBUS_REVISION, VOUT_MODE (exponent -9) and their places in the stack, PHASE and STACK_CONFIG. Then scans and reads again at 100 kHz, 400 kHz and 1 MHz, the speeds the STM32 takes: a device lost at or below the devicetree's speed fails, above it is reported, the devices not all being rated for it. The devicetree's speed is put back. Then takes the TMP117's high limit to 0 °C, which must assert its alert line within a conversion, and puts it back, which must clear it. Then, with an I2C master on the machine running the script at the SoC side of the link's shifter, named with `--far-i2c i2c1=URL`, makes the BMC a 256-byte EEPROM on the link, `i2c target register`, and from the master scans the bus, which must find the BMC at 0x50 and nothing else, writes 16 bytes to it and reads them back, twice over and from an offset, at 100 kHz and at 400 kHz, then unregisters it: both lines, both directions, through the shifter. On the SLT, with nothing off the board, the SoC link is wired on U67's SoC side to the SoC's I2C4, and J67 and J68 moved to 2-3, which put the SoC's I2C4 on the PMIC bus: with the rails held, the MCU's I2C1 must find the MPM54304 and the VCORE pair there, and read the MPM54304's identity, through both of the SoC's I2C paths and with the pull-ups the SoC will have, U67's own; the jumpers go back to 1-2 at the end. Then the same link the other way, the BMC the target as the host-control protocol has it: with the same two wires and J67 and J68 each wired pin 1 to pin 3, the jumper off, the MCU's I2C5 reaches the SoC link through U67, and with the BMC's EEPROM target registered on `i2c1`, `i2c4` must find it at 0x50 and nothing else, and write 16 bytes to it and read them back, twice over and from an offset, at 100 kHz; then the target is unregistered and the jumpers go back. | The jumpers, when asked; two wires at U67, and two at J67 and J68; a 1.8 V I2C master at U67, with `--far-i2c` |
 | `eeprom` | Asks the firmware's driver for the SLT's identity EEPROM, `eeprom0`, and its size, then reads its first and its last 256 bytes with `eeprom read`, twice each: the two ends are at the part's two bus addresses, and two reads of the same bytes must agree. Says what the part holds at its start, and does not judge it. Then asks whether its last 4 bytes may be written, and on a `y` writes a marker there, reads it back, makes them `ff` again and reads that back, each line of it typed with its Enter held until the shell shows the line as it was typed; anything else that those bytes hold is left alone, and `--batch` skips the write before a line of it is typed. [eeprom-slt.md](eeprom-slt.md) has what each result means, and the circuit. | The answer |
-| `jtag` | With a chain's output connected to TDO at their shifters' 1.8 V pins, one line at a time, has `jtag loop` drive a pattern as the bit-bang does and read it back, and reports the rate. Then, with TDI left on TDO and the chain's mux on `USB`, asks for TDI to be driven from the SoC-side bridge with pyftdi, as the table's comment shows, and whether TDO followed: the bridge's half of the mux. | A connection, moved four times, the bridge on J71 then driving through the last |
-| `uart` | With a host console's UART looped at its shifter's 1.8 V pins, TX connected to RX, has `console loop` send 4 KiB, as 16 patterns of 256 bytes, and read it back at each baud rate from 9600 or 115200 to 6 Mbaud: the devicetree's rate must work, the rest say where the path gives out, and a closing line says the highest rate it held. Then, with the same loop and the `UART` mux on `USB` and on `Header`, sends 4 KiB out of a tty on the machine running the script, the SoC-side bridge's channel or a serial cable on the header, and reads it back there at each rate up to 3 Mbaud: the halves of the mux a loopback through the BMC never crosses. Then, with the mux put on `BMC`, nothing must come back: the mux switches. Each tty is named with `--far-tty`; without it the operator opens the tty in a terminal, with local echo off, and says whether typed characters come back, on the route and then off it. Last, with the two consoles connected to each other, TX to the other's RX, sends from each and reads back on the other at each rate: a receiver against the other transmitter's clock, which a loopback never is, so a baud rate off on one UART shows. | A connection, with the bridge on J71 and a serial cable, then two connections |
+| `jtag` | With a chain's output connected to TDO at their shifters' 1.8 V pins, one line at a time, has `jtag loop` drive a pattern as the bit-bang does and read it back, and reports the rate. Through the same connection, with the chain's mux on `USB`, the SoC-side bridge's half of the mux: with its channel named by `--ftdi U73A=URL` or `U73B=URL`, the script drives the line from the bridge in pyftdi's bitbang mode and reads TDO there, high and low, for each of the four lines; without it, with TDI left on TDO, asks for TDI to be driven from the bridge with the one-liner in the table's comment, and whether TDO followed. | A connection, moved four times, the bridge on J71 driving through each, or the operator through the last |
+| `uart` | With a host console's UART looped at its shifter's 1.8 V pins, TX connected to RX, has `console loop` send 4 KiB, as 16 patterns of 256 bytes, and read it back at each baud rate from 9600 or 115200 to 6 Mbaud: the devicetree's rate must work, the rest say where the path gives out, and a closing line says the highest rate it held. Then, with a tty on the machine running the script at the same pins in place of the loop, named with `--far-tty BMC/Host=DEV`, has `console send` send the 4 KiB to it and `console recv` await the 4 KiB sent from it, at each rate up to 3 Mbaud, each direction on its own, with a closing line each. Then, with the loop again and the `UART` mux on `USB` and on `Header`, sends 4 KiB out of a tty on the machine running the script, the SoC-side bridge's channel or a serial cable on the header, and reads it back there at each rate up to 3 Mbaud: the halves of the mux a loopback through the BMC never crosses. Then, with the mux put on `BMC`, nothing must come back: the mux switches. Each tty is named with `--far-tty`; without it the operator opens the tty in a terminal, with local echo off, and says whether typed characters come back, on the route and then off it. Last, with the two consoles connected to each other, TX to the other's RX, sends from each and reads back on the other at each rate: a receiver against the other transmitter's clock, which a loopback never is, so a baud rate off on one UART shows. | A connection, then a 1.8 V tty at the same pins, then the connection again with the bridge on J71 and a serial cable, then two connections |
 | `reset` | Has the operator press the MCU's reset button while it watches the uptime: the shell must go away, and come back, over the console or the network alike, with an uptime shorter than the wait. Runs after the rest, the shell being lost and found again, and only with auto power-on off in the BMC's configuration, since a BMC that boots with it on powers the host on. | The button |
-| `power` | Reads the host reset, the power goods and the handshakes with the host off, then runs `power on`: the sequencer's step log must name every rail in order, and is timed; the pins are read again, and the PMICs' status registers, the MPM54304's power good a buck and the TPS62868s' fault flags; the operator measures the handshakes across their divider resistors beside the socket (R866, R867, R871 on the SLT) and PG_PH1 at the MCU; the operator grounds TJ_MAX at its SoC side, where the shifter's pull-up holds it high with no SoC, and then drives it high, the rising edge of which must power the host off, or `power off` runs; the pins and PMICs are read once more, and the host is powered off at the end whichever stage fails. Needs 12 V, J17 at 2-5 and the socket empty, or a SoC meant to run. | The confirmation, the PMIC jumpers, a 1.8 V drive on TJ_MAX |
+| `power` | Reads the host reset, the power goods and the handshakes with the host off, then runs `power on`: the sequencer's step log must name every rail in order, and is timed; the pins are read again, and the PMICs' status registers, the MPM54304's power good a buck, the TPS62868s' fault flags and the TPS546E25s' STATUS_BYTE, the stack regulating with the host on and off with it off, and the PMICs' readings: each TPS546E25's input voltage, output voltage, current and controller die temperature, U22's target from VOUT_COMMAND, the inputs judged against 12 V and the output and target against 0.8 V, to 5 %, and the dies against 0 to 85 °C (the output under 0.1 V with the host off, only reported if not, an unloaded output being slow to fall; the currents reported), and the TPS628681's and TPS628682's VOUT registers with the host on, register 1 against the start-up voltages their VSET resistors set, 0.80 V and 1.80 V (reported, not failed, if not: the datasheet does not say the register reads them back); the operator measures the handshakes across their divider resistors beside the socket (R866, R867, R871 on the SLT) and PG_PH1 at the MCU; the operator grounds TJ_MAX at its SoC side, where the shifter's pull-up holds it high with no SoC, and then drives it high, the rising edge of which must power the host off, or `power off` runs; the pins and PMICs are read once more, and the host is powered off at the end whichever stage fails. Needs 12 V, J17 at 2-5 and the socket empty, or a SoC meant to run. Then puts the rails themselves on an oscilloscope, the SLT's twelve, where the regulators' outputs can be reached: P5V, the first up and the last down, on channel 1 as the trigger in every pass, and the others on the scope's remaining channels, `--scope-channels` of them in all, a pass at a time. Each pass powers the host on, single shot on P5V rising, and asks for each rail's settled voltage, judged against its nominal to 5 %, and whether the rails rose in the sequencer's order with no dip or overshoot; powers off on P5V falling, and asks whether every rail fell, P5V last; and powers on again for the trip, channel 1 moved to TJ_MAX's far side as the trigger, which the operator grounds and drives high, and asks whether the rails fell within milliseconds of the edge. Whatever the operator notes of the timing is kept with the results, and the enables' own times from the log are printed beside them. | The confirmation, the PMIC jumpers, a 1.8 V drive on TJ_MAX; a scope, its probes moved a pass at a time |
 | `sd` | Through the BMC's card writer, with a card in slot S2. Probes the card three times with `sd probe` in the shell: each time the BMC brings the slot's rails up with the host in reset, reads card detect, turns the mux, initialises the card and reads its first sector. Has the card taken out and put back: with it out the job must stop at card detect, with it back the card must initialise again. Writes a megabyte of each of six data patterns and then 64 MiB that name themselves, each made and written by the BMC with `sd fill` and read back by it, its CRC32 held against the script's own copy of the data; `scripts/bringup/test-sd.py --check-card` compares that card in another reader. **Everything on the card is overwritten**: the check asks for the word `yes` first. | A card that may be overwritten, taken out and put back; `yes` |
 | `nor` | Through the BMC's boot flash writer. Probes the flash three times with `nor probe`: the mux turns to the BMC, and the flash must answer as the board's part each time. Then four passes over every sector with `nor fill`, the BMC making the data, each read back by the BMC and its CRC32 held against the script's own copy: `00`; data that differs in every page; the same data again, when nothing must have to be written; and `ff`, which leaves the flash blank. The check ends at the first sector that does not read back. **The whole boot flash is overwritten**, and nothing saves it first: the check asks for the word `yes`. | `yes` |
 
@@ -176,9 +214,7 @@ job. A check that finds a job in its writer, a hold typed in the shell
 or a write from elsewhere, asks it to stop and says so: do not run these
 groups on a BMC through which somebody is writing. The first check of a
 group to run asks whether the BMC may start its jobs, and a `y` or an
-`n` holds for the group in that run: a board's first probe waits for the
-answers to "Questions to ask first" of the group's page, which each
-heading names. Each group's check that writes then asks for the word
+`n` holds for the group in that run. Each group's check that writes then asks for the word
 `yes`, typed out at a terminal, where every other question takes one
 key. `--overwrite sd,nor` says both on the command line, and `--batch`
 runs neither group without it.
@@ -239,8 +275,9 @@ to do: `0` shows each check's standing, `1` runs every check again, `2`
 the checks that have never passed, `3` those of them not skipped last
 time, so a skipped hands-on check is not asked for again, `4` lists
 every check numbered and takes numbers and ranges, as `3 5 8-10`, and
-Enter repeats what the last run did, the same picks when it picked. `--all` and `--test PATTERN`
-answer from the command line, as `--test "console Host"` is the three
+Enter repeats what the last run did, the same picks when it picked;
+`q` or Esc quits, running nothing. `--all` and `--test PATTERN`
+answer from the command line, as `--test "console Host"` is the four
 Host console checks, and `--batch`, or no terminal, takes the
 never-passed ones.
 
@@ -273,11 +310,13 @@ PASS: input PC13 reads 1 while B1 is held.
 --------------------------------------------------------------------------------
 ```
 
-What it does not cover: the rails' voltages, which the `power` group
-sees only through the power goods and the PMICs' status registers (the
-bring-up checklist in the board's `doc/bringup.rst` has the meter
-steps); what the `sd` and `nor` groups leave to
-[sd-slt.md](sd-slt.md) and [nor-slt.md](nor-slt.md) and their tests:
+What it does not cover: the rails' voltages and ramps by any means but
+the operator's reading of a scope and the VCORE stack's own
+measurements, the `power` group's view of the rest being the power
+goods and the PMICs' status and set-point registers (the bring-up
+checklist in the board's `doc/bringup.rst` has the meter steps); what
+the `sd` and `nor` groups leave to [sd-slt.md](sd-slt.md) and
+[nor-slt.md](nor-slt.md) and their tests:
 the slot and the flash held for a meter, with the readings of their
 first step, the meter after the card's probes, the flash probed after
 each of three resets of the BMC, the scope during the flash's tests
@@ -310,6 +349,7 @@ The same commands from the BMC shell, for a look at one thing:
 ```
 gpio devices                       # the ports and their labels
 sensors show                       # the MCU's die temperature
+clock lse                          # start LSE if it is off, time it, measure it against HSE
 kernel uptime                      # milliseconds since the BMC booted
 gpio conf gpiod 10 i               # PD10 an input, no pull
 gpio get gpiod 10
@@ -320,6 +360,8 @@ i2c read i2c2 49 0f 2              # TMP117 device ID, two bytes
 i2c speed i2c2 3                   # 1 MHz; 1 is 100 kHz, 2 is 400 kHz (the devicetree's for I2C6)
 i2c write i2c2 49 02 00 00         # TMP117 high limit to 0 C: PD3 asserts within a second
 i2c write i2c2 49 02 60 00         # and back to 192 C; i2c read i2c2 49 01 2 clears the flags
+i2c target register i2c1_target    # the BMC answers at 0x50 on i2c1 as a 256-byte EEPROM, for a master at the far end
+i2c target unregister i2c1_target  # and is the bus's controller again
 nor hold 300                       # the flash's mux at the BMC for five minutes, for a meter: nor-slt.md's first step
 sd probe                           # slot S2's rails up with the host in reset, the card initialised, its first sector read
 nor probe                          # the flash's mux at the BMC, its ID and size read; sd status and nor status say more
@@ -328,10 +370,16 @@ nor fill 16777216 random 1         # the whole flash, data of its own in every p
 jtag loop Ascalon tdi 1000         # TDI jumpered to TDO: bits, wrong ones, time
 console loop Host 3000000 256 Host 16   # TX jumpered to RX: 16 x 256 bytes sent and back at 3 Mbaud
 console loop Host 115200 64 RCPU   # Host TX connected to RCPU RX: read back on the RCPU console
+console send Host 115200 256 16    # 16 x 256 bytes out of the Host console, for a tty at its far end to read
+console recv Host 115200 256 16    # and awaited from that tty, 2 s and their wire time: back, wrong, errors
 power hold MPM54304_EN             # steps 1 to 3 up, the host in reset: DVDD_1V8 and DVDD_3V3 for the links and the SD slot
 power release                      # and down again
 power on                           # the step log follows, at debug level
 i2c read i2c4 68 12 1              # MPM54304 status: a power good a buck in the top nibble
+i2c read i2c4 0d 78 1              # TPS546E25 STATUS_BYTE: 0x40 is off, the bits below it faults
+i2c read i2c4 0d 8b 2              # READ_VOUT, low byte first: the word / 512 is volts
+i2c read i2c4 0d 8d 2              # READ_TEMPERATURE_1, LINEAR11: the low 11 bits / 4 is degrees C
+i2c read i2c4 0d ad 7              # IC_DEVICE_ID, a block: 06, then 54 49 ("TI") 54 6e 25 00
 gpio get gpiog 0                   # TJ_MAX_3V3
 ```
 

@@ -17,12 +17,17 @@ console UART:
 
 The checks are in groups. Those the MCU can do by itself run unattended:
 the levels of its inputs, the select lines of each mux read back on every
-route, a scan of each I2C bus and a read of the devices on it. The rest
+route, a scan of each I2C bus and a read of the devices on it, the
+HSE crystal measured against this computer's clock and the LSE crystal
+against HSE. The rest
 need hands, or a word: a DIP switch section to flip while the MCU reads
 its line, a pin the MCU drives while a meter is on its test point, a
 jumper between two pins, a line driven from the USB bridge. Each of those
 says what to do and waits for Enter, or asks what is seen and takes y or
-n, as pressed; s skips one, and --batch skips them all.
+n, as pressed; s skips one, and --batch skips them all. A check whose far
+end is a device on this machine, a tty at a console's far end given with
+--far-tty, a USB bridge's channel given with --ftdi or an I2C master
+given with --far-i2c, runs by itself once the device is named.
 
 Every check starts with a line saying what it tests, and each of its steps
 ends with a PASS, FAIL, SKIP or INFO line; the exit status is 1 when any
@@ -30,7 +35,7 @@ failed. The results are kept across runs in --status FILE, status.json unless
 said, one board's, its BMC's UUID checked: the run starts with where the
 campaign stands and a menu, every check again, those that have never
 passed, those of them not skipped last time, or checks picked from a list,
-Enter repeating the last run or its picks; --all and --test PATTERN answer it from the
+Enter repeating the last run or its picks, q or Esc quitting; --all and --test PATTERN answer it from the
 command line, --batch takes the never-passed ones. The end, or Ctrl-C,
 asks whether to keep the run's results and for a note on it, and a second
 Ctrl-C quits with the file untouched. --list shows the runs and where each
@@ -52,14 +57,18 @@ import asyncio
 import codecs
 import getpass
 import importlib.util
+import inspect
 import json
 import os
 import re
 import signal
 import socket
+import select
 import ssl
+import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import zlib
@@ -93,11 +102,26 @@ POWER_TIMEOUT = 30  # eleven steps of up to a second each, and their settling
 # What "jtag loop" and "console loop" print
 JTAG_LOOP = re.compile(r"^\S+ \S+: (\d+) bits, (\d+) wrong(?:, first at bit (\d+))?, (\d+) us$")
 UART_LOOP = re.compile(r"^\S+ (?:to \S+ )?at (\d+) baud: (\d+) sent, (\d+) back, (\d+) wrong(, errors:.*)?$")
+UART_SEND = re.compile(r"^\S+ at (\d+) baud: (\d+) sent$")  # what "console send" prints
+UART_RECV = re.compile(r"^\S+ at (\d+) baud: (\d+) expected, (\d+) back, (\d+) wrong(, errors:.*)?$")  # and "console recv"
 HEXDUMP = re.compile(r"^[0-9A-Fa-f]{8}: ((?:[0-9a-f]{2}\s+)+)\|")  # shell_hexdump_line
 UART_LOOP_BYTES = 256  # what a console loop sends at each rate, console loop's most
 UART_LOOP_PASSES = 16  # and how many times over
+# The pattern the console commands send and expect, src/board_test.c's: byte i is 0x55 ^ (i * 29)
+UART_PATTERN = bytes((0x55 ^ (i * 29)) & 0xFF for i in range(UART_LOOP_BYTES)) * UART_LOOP_PASSES
 SENSOR = re.compile(r"^Sensor (\S+): (-?\d+\.\d+) °C$")  # what "sensors show" prints
+# What "clock lse" prints, src/board_test.c's
+LSE_RTC = re.compile(r"^RTC clock: (\S+)$")
+LSE_STARTED = re.compile(r"^LSE: (?:started in (\d+) ms|running already), drive (\S+)$")
+LSE_STUCK = re.compile(r"^LSE: not started within (\d+) ms, drive (\S+)$")
+LSE_MEASURED = re.compile(r"^LSE: (\d+\.\d+) Hz, ([+-]\d+\.\d) ppm, against HSE, TIM5 at (\d+) Hz$")
 UPTIME = re.compile(r"^Uptime: (\d+) ms$")  # what "kernel uptime" prints
+# The HSE check: the uptime read this many times at each end, the quickest read kept; the wait
+# between the ends, as long as the reads need for an uncertainty of HSE_TARGET ppm, within HSE_WAIT s
+HSE_READS = 8
+HSE_TARGET = 20
+HSE_WAIT = (60, 300)
+HSE_POLL = 60  # s between uptime reads while it waits: a reset is caught, and the link kept busy
 AUTO_POWERON = re.compile(r"^Host auto poweron: (\d+)$")  # a line of "config show"
 SAVED_POWERON = re.compile(r"^host_auto_poweron: (.*)$")  # its line of "config show -f"
 RESET_WAIT = 15  # seconds for the operator to press the reset button once asked
@@ -126,6 +150,13 @@ SD_PATTERNS = (("zeros", "00", 0), ("ones", "ff", 0), ("0f", "0f", 0), ("5a", "5
 FILL_FAILED = re.compile(r"failed: (.+?) \(err=-?\d+\)(?:, (after \d+ of \d+ bytes))?")
 
 
+def step_gaps(logs):
+    """The sequencer's steps from its log, (enable, ms after the first), in order; nothing when
+    the debug level's lines, "rail_on: P5V on", are not there."""
+    steps = [(t, m.group(1)) for t, msg in logs for m in [re.match(r"^(?:\w+: )?(\S+) on$", msg)] if m]
+    return [(name, round((t - steps[0][0]) * 1000)) for t, name in steps]
+
+
 def log_entry(line):
     """A log line as (seconds into the day, module, message), or None for anything else."""
     m = LOGSTAMP.match(line)
@@ -135,8 +166,9 @@ def log_entry(line):
     return h * 3600 + mi * 60 + s + ms / 1000 + us / 1e6, m.group("module"), m.group("msg")
 
 
-KINDS = ("read", "sensor", "mux", "switch", "drive", "loop", "external", "i2c", "eeprom", "jtag", "uart", "power",
-         "sd", "nor", "reset")
+KINDS = ("clock", "read", "sensor", "mux", "switch", "drive", "loop", "external", "i2c", "eeprom", "jtag", "uart",
+         "power", "sd", "nor", "reset")
+SCOPE_CHANNELS = 4  # an oscilloscope's channels, unless --scope-channels says
 
 
 class CheckError(Exception):
@@ -200,6 +232,30 @@ class Sensor:
 
 
 @dataclass
+class Hse:
+    """The HSE crystal, which clocks the core, every timer, the UARTs and the BMC's uptime, measured
+    as the uptime's drift against this computer's clock over minutes, judged to within ppm, the
+    crystal's tolerance with room. Every frequency the BMC measures, LSE's too, is against HSE:
+    this goes first. This computer's clock is as good as NTP keeps it, a few ppm."""
+
+    name: str
+    ppm: float
+
+
+@dataclass
+class Lse:
+    """The LSE crystal started with the test build's clock lse, which leaves the RTC's clock as it
+    is, and its frequency measured against HSE, judged to within ppm: the two crystals'
+    tolerances together, wide enough that a pass says the oscillator works, not that it is
+    trimmed. The RTC can be moved to LSE once this passes."""
+
+    name: str  # the crystal
+    ppm: float
+    drive: str = "low"  # the drive level to start it at, the reset value
+    timeout: int = 5000  # ms for it to start; the STM32F7 datasheet's tSU(LSE) is 2 s typical
+
+
+@dataclass
 class MuxLines:
     """A mux's select lines on each route, each read by the operator with a meter where it reaches
     the mux, its chip's select pin, or a header pin on a Nucleo: the line must carry the bit of
@@ -249,11 +305,18 @@ class Watch:
 
 @dataclass
 class Loop:
-    """Two pins the operator connects: one drives, the other reads, then the other way."""
+    """Two pins the operator connects: one drives, the other reads, then the other way. With idle,
+    the pins reach the connection through level shifters whose pull-ups hold both lines at idle
+    while nothing drives them, stronger than the MCU's pulls: not connected, the other line must
+    stay at idle with one driven away from it; connected, it must follow with no pull; then the
+    connection is taken off."""
 
     a: Pin
     b: Pin
     ends: tuple  # where each is reached, (a's, b's)
+    idle: int | None = None  # the level shifters' pull-ups hold the lines at, where they do
+    via: str = ""  # the shifter between the pins and the connection, for the title
+    rails: str = ""
 
 
 @dataclass
@@ -263,7 +326,9 @@ class External:
     pin: Pin
     bridge: str  # whose line it is: the SoC-side or the STM32-side USB bridge
     where: str  # the line: the bridge's channel and bit, and its USB connector
-    how: str  # how to drive that: the bit in pyftdi
+    how: str  # how to drive that: the bit in pyftdi, for the operator
+    channel: str = ""  # the channel as --ftdi names it, and the line's bit: given, the script drives it
+    bit: int = -1
 
 
 @dataclass
@@ -285,6 +350,68 @@ class I2cBus:
 
 
 I2C_SPEEDS = ((1, "100 kHz"), (2, "400 kHz"), (3, "1 MHz"))  # the STM32 takes no more
+
+
+@dataclass
+class I2cFar:
+    """An I2C bus with a master on this machine at its far end, pyftdi's, and the BMC answering on
+    it as the test build's EEPROM target: the target registered, the master scans the bus, which
+    must find the target and nothing else, writes a pattern to it and reads it back, twice over
+    with different bytes so that a stale answer shows, and from an offset, at each speed; then
+    the target is unregistered, the bus the BMC's again. The devicetree's speed must work, the
+    rest are reported. The master is given with --far-i2c bus=URL, an FTDI in pyftdi's I2C mode,
+    AD0 SCL, AD1 and AD2 SDA, AD7 to SCL for the clock stretching the STM32 does, at the bus's
+    own level, 1.8 V through U67 on the SLT; without it the check is skipped."""
+
+    bus: str  # devicetree node label
+    name: str
+    target: str  # the EEPROM target's node label, as i2c target register takes it
+    addr: int  # its address
+    where: str  # where the master connects, and at what level
+    speeds: tuple = ((100000, "100 kHz"), (400000, "400 kHz"))
+    speed: int = 100000  # the devicetree's
+    rails: str = ""
+
+
+@dataclass
+class I2cLoop:
+    """An I2C bus of the MCU joined at its far end to another bus, one with devices on it, so
+    that the MCU finds and reads them from this end with no master or device off the board. The
+    operator makes the connection, the bus is scanned and probed as I2cBus does at the
+    devicetree's speed alone, then the operator puts the board back. On the SLT the SoC link,
+    I2C2, is wired on U67's SoC side to the SoC's own I2C4, which J67 and J68 at 2-3 put on the
+    PMIC bus: both of the SoC's I2C paths through U67, two shifter channels in series each way,
+    and the PMIC bus with the pull-ups the SoC will have on it, U67's own."""
+
+    scan: I2cBus  # the bus from this end: what must answer there, and what is read
+    setup: str  # the connection, said as a step
+    restore: str  # what puts the board back, said as a step
+    rails: str = ""
+
+
+@dataclass
+class I2cLoopTarget:
+    """An I2C bus of the MCU joined at its far end to another of its buses, on which the BMC
+    answers as the test build's EEPROM target, so that the BMC is both the master and the target
+    of the link with nothing off the board. The operator makes the connection, the target is
+    registered, and the master's bus is scanned, which must find the target and nothing else; 16
+    bytes are written to it, in two writes of 8, within the 15 the i2c shell takes in one, and read
+    back, twice over with different bytes so that a stale answer shows, and the last 8 from their
+    offset; at the devicetree's speed alone. Then the target is unregistered and the operator
+    puts the board back. On the SLT the MCU's I2C5, i2c4, reaches U67's I2C4 channels with J67
+    and J68 each wired pin 1 to pin 3, the jumper off and the PMIC bus left out, and the wires
+    of I2cLoop join those to I2C2, the SoC link, where the BMC answers on i2c1: the link in the
+    direction the host-control protocol uses, the BMC the target, through both of the SoC's I2C
+    paths."""
+
+    bus: str  # the master's bus, devicetree node label
+    name: str
+    target_bus: str  # the target's
+    target: str  # the EEPROM target's node label, as i2c target register takes it
+    addr: int  # its address
+    setup: str  # the connection, said as a step
+    restore: str  # what puts the board back, said as a step
+    rails: str = ""
 
 
 @dataclass
@@ -343,6 +470,23 @@ EEPROM_BLANK = b"\xff" * len(EEPROM_MARK)  # and what it leaves there
 
 
 @dataclass
+class JtagUsb:
+    """A JTAG chain's USB route: the mux on USB, so that the USB bridge sees its own line back on TDO
+    through the connection the loop has, driven over its USB with pyftdi in bitbang mode, as the
+    external checks drive lines, the chosen bit an output and no other. With the bridge's channel
+    named by --ftdi the script drives each line and reads TDO itself; without it the operator
+    drives TDI, the last line, with the one-liner in the table's comment, and says whether TDO
+    followed. The bridge's half of the mux, which a loop through the BMC never crosses."""
+
+    mux: str
+    channel: str  # the bridge's channel as --ftdi names it
+    bits: dict  # the lines' bits on the channel, as jtag loop names them, tdo among them
+    where: str  # the channel and its USB connector, for the result lines
+    how: str  # the channel and bits, for the operator's pyftdi one-liner
+    route: str = "USB"
+
+
+@dataclass
 class JtagLoop:
     """A JTAG chain looped at its far end: each output connected to TDO in turn, and a pattern the
     bit-bang drives read back through "jtag loop", as fast as the GPIOs go."""
@@ -352,21 +496,7 @@ class JtagLoop:
     tdo: str  # the far end of TDO
     bits: int = 1000
     rails: str = ""  # the rail to hold the power sequence up to, the host off, for what this needs
-
-
-@dataclass
-class JtagPath:
-    """A JTAG chain's USB route: the mux on USB and the chain's TDI connected to TDO at the far end,
-    so that the USB bridge sees its own bit back, driven over its USB with pyftdi in bitbang mode
-    as the external checks are, the operator saying whether TDO followed. The bridge's half of the
-    mux, which a loop through the BMC never crosses."""
-
-    chain: str
-    mux: str
-    link: tuple  # the far ends of TDI and TDO, connected
-    how: str  # the bridge's channel and bits, for the pyftdi one-liner in the table's comment
-    route: str = "USB"
-    rails: str = ""  # the rail to hold the power sequence up to, the host off, for what this needs
+    usb: JtagUsb | None = None  # the chain's USB route, tested through the same connections
 
 
 @dataclass
@@ -430,6 +560,23 @@ class UartPath:
 
 
 @dataclass
+class UartFar:
+    """A host console's UART with a tty on this machine at its far end, the shifter's 1.8 V pins,
+    the mux on the BMC's route: the pattern sent out of the console by "console send" and read at
+    the tty, then written at the tty and awaited by "console recv", at each baud rate, each
+    direction on its own, which a loopback never is. The tty is given with --far-tty BMC/console=DEV:
+    a J-Link's VCOM with its VTref on DVDD_1V8, or a 1.8 V USB serial cable; without it the check
+    is skipped, there being no one to read the far end."""
+
+    console: str
+    port: str  # what the tty is and where it connects: its RX to the console's TX, TX to RX, ground
+    baud: int  # the devicetree's rate, which must work
+    bauds: tuple = (115200, 460800, 921600, 1500000, 3000000)  # the rates termios names, to 3 Mbaud
+    route: str = "BMC"  # the mux's route to the BMC, the key's first half
+    rails: str = ""  # the rail to hold the power sequence up to, the host off, for what this needs
+
+
+@dataclass
 class Bench:
     """Something done and measured at the bench, the MCU out of it: what to do, then whether what
     should follow is seen. With pin, an output of the firmware's set to level first and put back."""
@@ -440,17 +587,22 @@ class Bench:
     pin: Pin | None = None
     level: int = 0
     rails: str = ""
+    channel: str = ""  # a USB bridge channel's line, as --ftdi names the channel, the script drives to drive
+    bit: int = -1  # in place of the operator doing what do says
+    drive: int = 1
 
 
 @dataclass
 class Pmic:
     """The PMICs to read at each stage of the power sequence: (what, address, register, judge,
     required), the judge taking the register byte and whether the host is on. One that does not
-    answer fails the stage when required, and is reported otherwise."""
+    answer fails the stage when required, and is reported otherwise. Then their readings, the
+    telemetry, a Gauge each."""
 
     bus: str
     need: str  # what must be so for the MCU to reach them
     reads: list
+    telemetry: list = field(default_factory=list)
 
 
 @dataclass
@@ -471,6 +623,31 @@ class Power:
     pmic: Pmic | None = None
     module: str = "wallabmc_power"  # the sequencer's log module
     measure: list = field(default_factory=list)  # (what, where, want) for a meter with the host on
+
+
+@dataclass
+class Scope:
+    """The host rails on an oscilloscope through power on, power off and the thermal trip, for the
+    timing and voltages the MCU sees only as power goods. The first rail is the reference, on
+    channel 1 in every pass and the trigger; the others take the scope's other channels,
+    --scope-channels of them in all, a pass at a time. Each pass powers the host on, single shot on
+    the reference rising, the operator reading each rail's settled voltage, judged against its
+    nominal to within tolerance, and saying whether the rails rose in the sequencer's order, each
+    once, with no dip or overshoot; powers off on the reference falling, the operator saying
+    whether every rail fell, the reference last, 100 ms after the rest; and powers on again for
+    the trip, the operator moving channel 1 to the fault's far side as the trigger, grounding it
+    and driving it high, and saying whether the rails on the other channels fell within a few
+    milliseconds of the edge. What the operator notes of the timing is kept with the results. It
+    starts, as the power check does, only from the host off with the idle pins as they should be,
+    read by the board's power check."""
+
+    name: str
+    probes: list  # (net, nominal volts, where to probe), the first the reference
+    fault: Pin
+    trip: str  # the fault's far side, grounded then driven high, and the trip pass's trigger
+    order: str  # the rails' order up, as the sequencer enables them, for the question
+    module: str = "wallabmc_power"  # the sequencer's log module
+    tolerance: float = 0.05  # of the nominal, each way
 
 
 @dataclass
@@ -593,6 +770,25 @@ def tps62868_status(byte, on=None):
     return not flags, "flags: " + ", ".join(flags) if flags else "no fault flags"
 
 
+def tps546_status(byte, on=None):
+    """STATUS_BYTE 0x78 of a TPS546E25, PMBus: OFF (0x40) while it is not regulating, judged
+    against the host being on when on is given; the fault bits, which latch until CLEAR_FAULTS,
+    fail it. NONE OF THE ABOVE (0x01) says STATUS_WORD's high byte has more, power good among
+    it, so it is reported and not judged."""
+    flags = [what for what, bit in (("VOUT overvoltage", 0x20), ("IOUT overcurrent", 0x10), ("VIN undervoltage", 0x08),
+                                    ("temperature", 0x04), ("communication fault", 0x02)) if byte & bit]
+    off = bool(byte & 0x40)
+    said = ["off" if off else "regulating"] + flags + [what for what, bit in (("busy", 0x80), ("more in STATUS_WORD", 0x01))
+                                                         if byte & bit]
+    return not flags and (on is None or off != on), f"STATUS_BYTE 0x{byte:02x}: " + ", ".join(said)
+
+
+def tps546_secondary(byte, on=None):
+    """A stacked secondary's STATUS_BYTE: its faults judged, not OFF, which the datasheet does not
+    say a secondary keeps."""
+    return tps546_status(byte)
+
+
 class Wrong(str):
     """What a probe check says when the register is readable but not as it should be."""
 
@@ -606,6 +802,182 @@ def judged(judge, on=False):
         ok, text = judge(data[0], on)
         return text if ok else Wrong(text)
     return check
+
+# The PMICs' identities and set-up, read once with the host off in the i2c group, and their readings,
+# in the power group beside the status registers. Every read here is of a register that reading leaves
+# alone: the TPS62868s' STATUS, cleared by a read, is the status check's, and their CONTROL register
+# is write-only, so neither is read here. The TPS546E25 datasheet is SLVSHH4A, the TPS62868x's SLVSFS3B
+# and the MPM54304's Rev. 1.0.
+
+
+def smbus_block(data, count):
+    """An SMBus block read's bytes, read as count + 1 bytes: the count the device sends first, then
+    the bytes, or None when the count is not count."""
+    return data[1:1 + count] if len(data) > count and data[0] == count else None
+
+
+def linear11(data):
+    """A PMBus LINEAR11 word, low byte first: a 5-bit exponent over an 11-bit mantissa, both two's
+    complement."""
+    if len(data) != 2:
+        return None
+    word = data[0] | data[1] << 8
+    exp, man = word >> 11, word & 0x7FF
+    return (man - 0x800 if man & 0x400 else man) * 2.0 ** (exp - 32 if exp & 0x10 else exp)
+
+
+def tps546_vout(data):
+    """A TPS546E25 output voltage word: ULINEAR16 at VOUT_MODE's fixed exponent of -9, bits 12:0."""
+    return (data[0] | data[1] << 8 & 0x1F00) / 512 if len(data) == 2 else None
+
+
+def tps546_device_id(data):
+    """IC_DEVICE_ID 0xAD, a 6-byte block: "TI", then the part number's six digits as hex, 54 6E 25,
+    then an extension. The datasheet's own default, 5449546E2500h, is printed in the other order to its
+    block convention, so the reversed bytes are taken too, and said."""
+    got = smbus_block(data, 6)
+    if got is None:
+        return None
+    for order, b in (("", got), (", sent the other way round", got[::-1])):
+        if b[:2] == b"TI" and b[2:5] == b"\x54\x6e\x25":
+            return f"TI TPS546E25, extension 0x{b[5]:02x}{order}"
+    return Wrong(f"IC_DEVICE_ID {got.hex(' ')}, not TI 54 6E 25")
+
+
+def tps546_mfr_id(data):
+    """MFR_ID 0x99, a 2-byte block: "TI"."""
+    got = smbus_block(data, 2)
+    return "TI" if got == b"TI" else (Wrong(f"MFR_ID {got.hex(' ')}") if got else None)
+
+
+def tps546_device_rev(data):
+    """IC_DEVICE_REV 0xAE, a 1-byte block: the power stage's version in bits 6:4, the device's
+    revision below."""
+    got = smbus_block(data, 1)
+    return f"device revision {got[0] & 0xF}, power stage version {got[0] >> 4 & 7}" if got else None
+
+
+def pmbus_revision(data):
+    """PMBUS_REVISION 0x98: 0x55, PMBus 1.5 parts I and II."""
+    if len(data) != 1:
+        return None
+    return "PMBus 1.5" if data[0] == 0x55 else Wrong(f"PMBUS_REVISION 0x{data[0]:02x}, not 0x55 (1.5)")
+
+
+def tps546_vout_mode(data):
+    """VOUT_MODE 0x20, fixed at 0x97: relative, linear, exponent -9, which the voltage words are
+    decoded with."""
+    if len(data) != 1:
+        return None
+    return ("0x97: LINEAR16, exponent -9" if data[0] == 0x97
+            else Wrong(f"VOUT_MODE 0x{data[0]:02x}, not 0x97: the voltages read here are decoded at exponent -9"))
+
+
+def tps546_phase(position):
+    """PHASE 0x04: the device's stack position in bits 1:0, 0 the primary, from the MSEL1 strap."""
+    def check(data):
+        if len(data) != 1:
+            return None
+        said = f"stack position {data[0] & 3}" + (" (the primary)" if data[0] & 3 == 0 else "")
+        return said if data[0] & 3 == position else Wrong(f"{said}, not {position}")
+    return check
+
+
+def tps546_stack(position):
+    """STACK_CONFIG 0xD6: the stack's size and this device's position, from the straps, for a pair.
+    The datasheet's figure puts STACK_NUMBER (01b, two devices) in bits 3:2 and the position in 1:0
+    and its table the other way round, so either is taken; the pin-strapped copy is in bits 7:4."""
+    want = {(position << 2) | 1, (1 << 2) | position}
+    def check(data):
+        if len(data) != 1:
+            return None
+        said = f"0x{data[0]:02x}"
+        return (f"{said}: a two-device stack" if data[0] & 0xF in want
+                else Wrong(f"{said}: not a two-device stack with this device at position {position}"))
+    return check
+
+
+def mpm54304_enables(data):
+    """Register 0x0C: EN1 to EN4 in bits 7:4, each buck's enable beside the EN pin's."""
+    if len(data) != 1:
+        return None
+    off = [f"buck {n}" for n, bit in enumerate((0x80, 0x40, 0x20, 0x10), 1) if not data[0] & bit]
+    return "all four bucks enabled" if not off else Wrong(f"0x{data[0]:02x}: {', '.join(off)} disabled in the register")
+
+
+def mpm54304_freq(data):
+    """Register 0x0D: the bucks' switching frequency in bits 7:6, and the I2C address bits below."""
+    if len(data) != 1:
+        return None
+    return f"{(533, 800, 1060, 1600)[data[0] >> 6]} kHz, address bits A5:A1 {data[0] & 0x1F:05b}"
+
+
+def mpm54304_gpio(data):
+    """Register 0x0E: the GPIO pin's function in bits 7:6, 01 power good, which MPM54304_GPIO is
+    read as by the power sequencer."""
+    if len(data) != 1:
+        return None
+    use = ("an address pin", "power good", "a GPIO output", "SYNCOUT")[data[0] >> 6]
+    return (f"GPIO is {use}" if data[0] >> 6 == 1
+            else Wrong(f"GPIO is {use}, not power good: the sequencer's MPM54304_GPIO power good cannot work"))
+
+
+def mpm54304_mtp_rev(data):
+    """Register 0x10, the MTP revision the factory or the customer stored."""
+    return f"MTP revision 0x{data[0]:02x}" if len(data) == 1 else None
+
+
+def mpm54304_limit(buck):
+    """Register 0x01, 0x04, 0x07 or 0x0A: the buck's forced PWM (bit 6) and valley current limit
+    (bits 5:4); 4.2 A and 5 A are not there for bucks 3 and 4."""
+    def check(data):
+        if len(data) != 1:
+            return None
+        code = data[0] >> 4 & 3
+        said = f"{('2', '3', '4.2', '5')[code]} A valley limit, {'forced PWM' if data[0] & 0x40 else 'auto PFM/PWM'}"
+        return Wrong(f"{said}: not a valid limit for buck {buck}") if buck > 2 and code > 1 else said
+    return check
+
+
+def mpm54304_ref(ratio):
+    """Register 0x02, 0x05, 0x08 or 0x0B: the buck's reference, 550 mV and 10 mV a step in bits
+    6:0, and in bit 7 whether FB is divided by 3 first. The -0001 part sets each output by its
+    external divider against FB at 0.6 V, so 0.600 V and FB direct are wanted; ratio is the
+    divider's, 1 + top / bottom, which gives the output."""
+    def check(data):
+        if len(data) != 1:
+            return None
+        ref = 0.55 + (data[0] & 0x7F) * 0.01
+        fb = ref * (3 if data[0] & 0x80 else 1)
+        said = f"reference {ref:.3f} V{', FB divided' if data[0] & 0x80 else ''}, {fb * ratio:.3f} V out through the divider"
+        return said if data[0] == 0x05 else Wrong(f"{said}: not 0.600 V on FB, the -0001 part's")
+    return check
+
+
+def tps62868_vout(factor):
+    """VOUT register 1 or 2: the voltage factor (1 for the x1A part, 2 for x2A) times 400 mV and 5 mV a
+    step."""
+    return lambda data: factor * (0.4 + 0.005 * data[0]) if len(data) == 1 else None
+
+
+@dataclass
+class Gauge:
+    """A PMIC's reading over the bus in the power group, decoded to a number of unit and judged
+    against a range with the host on and with it off; a range of None reports the reading without
+    judging it. A device that does not answer fails when required. soft maps a stage to why a reading
+    outside its range is reported there without failing, for what the datasheet leaves open."""
+
+    what: str
+    addr: int
+    reg: str
+    count: int
+    decode: object  # bytes -> float or None
+    unit: str
+    on: tuple | None = None  # (low, high) with the host on
+    off: tuple | None = None  # (low, high) with it off
+    stages: tuple = ("on", "off")  # the stages it is read in: the TPS62868s answer only enabled
+    required: bool = False
+    soft: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -846,25 +1218,41 @@ class Shell:
             raise LinkLost(f"the shell that came back is not that of the BMC with UUID {self.uuid}: "
                            f"vpd show there says {' / '.join(vpd) or 'nothing'}")
 
-    async def run(self, cmd, timeout=CMD_TIMEOUT):
+    async def run(self, cmd, timeout=CMD_TIMEOUT, meanwhile=None, ready=None, flush=True):
         """Send cmd and return its output lines: without the echo, the prompt, the log lines that
-        share the channel, and the escape sequences. None sends nothing and waits for a prompt."""
+        share the channel, and the escape sequences. None sends nothing and waits for a prompt.
+        flush False leaves out the wait for the shell to go quiet first, for a caller that has had
+        it already and times the command.
+        meanwhile is awaited once the command has gone, before its answer is read: what the far
+        end does while the command runs; with ready, a pattern, once the command has printed a line
+        that matches it, and not at all if it never does."""
         if cmd is not None:
-            await self.flush()
+            if flush:
+                await self.flush()
             await self.link.send(cmd + "\n")
+        if meanwhile is not None and ready is None:
+            await meanwhile
+            meanwhile = None
         text = ""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        while True:
-            try:
-                text += await self.link.recv(deadline - loop.time())
-            except asyncio.TimeoutError:
-                tail = ANSI.sub("", text)[-120:]
-                raise CheckError(f"{cmd!r}: no prompt back within {timeout} s: {tail!r}") from None
-            clean = ANSI.sub("", text).replace("\x07", "")
-            m = PROMPT.search(clean)
-            if m and (not cmd or cmd in clean[:m.start()]):  # before the echo it is one reprinted after a log line
-                break
+        try:
+            while True:
+                try:
+                    text += await self.link.recv(deadline - loop.time())
+                except asyncio.TimeoutError:
+                    tail = ANSI.sub("", text)[-120:]
+                    raise CheckError(f"{cmd!r}: no prompt back within {timeout} s: {tail!r}") from None
+                clean = ANSI.sub("", text).replace("\x07", "")
+                if meanwhile is not None and re.search(ready, clean, re.M):
+                    await meanwhile
+                    meanwhile = None
+                m = PROMPT.search(clean)
+                if m and (not cmd or cmd in clean[:m.start()]):  # before the echo it is one reprinted after a log line
+                    break
+        finally:
+            if meanwhile is not None:
+                meanwhile.close()  # never started: the command did not get that far
         lines = []
         for line in clean[:m.start()].replace("\r", "").split("\n"):
             # A prompt at the start of a line is one the shell reprinted after a log line, with the
@@ -1046,70 +1434,167 @@ class Shell:
             raise CheckError(f"mux {name} {route}: {line}")
 
 
+class FarTty:
+    """A tty on this machine at the far end of a console, raw at a baud rate: what arrives is kept
+    for read(), and write() sends. Opened for one rate and closed after it, the tty's own settings
+    put back for whatever uses it next. A CheckError for a tty that cannot be opened, goes away,
+    or a rate termios does not name."""
+
+    def __init__(self, dev, baud):
+        self.dev = dev
+        self.baud = baud
+        self.fd = None
+        self.was = None
+        self.got = bytearray()
+        self.gone = None  # how the tty went, once it has
+
+    async def __aenter__(self):
+        speed = getattr(termios, f"B{self.baud}", None)
+        if speed is None:
+            raise CheckError(f"{self.baud} baud is not a rate the tty takes")
+        try:
+            self.fd = os.open(self.dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            raise CheckError(f"{self.dev}: {os_error_text(e)}") from None
+        try:
+            self.was = termios.tcgetattr(self.fd)
+            tty.setraw(self.fd)
+            attrs = termios.tcgetattr(self.fd)
+            attrs[2] = (attrs[2] & ~(termios.CRTSCTS | termios.CSTOPB)) | termios.CLOCAL | termios.CREAD
+            attrs[4] = attrs[5] = speed
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            termios.tcflush(self.fd, termios.TCIOFLUSH)
+        except (OSError, termios.error) as e:
+            await self.__aexit__()
+            raise CheckError(f"{self.dev}: {os_error_text(e)}") from None
+        asyncio.get_running_loop().add_reader(self.fd, self._readable)
+        return self
+
+    async def __aexit__(self, *exc):
+        loop = asyncio.get_running_loop()
+        loop.remove_reader(self.fd)
+        if self.was is not None:
+            try:
+                termios.tcsetattr(self.fd, termios.TCSANOW, self.was)
+            except (OSError, termios.error):
+                pass
+        os.close(self.fd)
+        self.fd = None
+
+    def _readable(self):
+        try:
+            data = os.read(self.fd, 4096)
+        except BlockingIOError:
+            return
+        except OSError as e:  # the tty gone
+            data, self.gone = b"", os_error_text(e)
+        if not data:  # hung up: the descriptor stays readable
+            self.gone = self.gone or "hung up"
+            asyncio.get_running_loop().remove_reader(self.fd)
+            return
+        self.got.extend(data)
+
+    async def write(self, data, deadline):
+        """Send data, by the loop time deadline: a CheckError when the tty took only part of it."""
+        loop = asyncio.get_running_loop()
+        left = data
+        while left and loop.time() < deadline:
+            try:
+                left = left[os.write(self.fd, left):]
+            except BlockingIOError:
+                await asyncio.sleep(0.01)
+            except OSError as e:
+                raise CheckError(f"{self.dev}: {os_error_text(e)}") from None
+        if left:
+            raise CheckError(f"{self.dev} took {len(data) - len(left)} of {len(data)} bytes")
+
+    async def read(self, n, deadline):
+        """What has arrived, once n bytes have, or at the loop time deadline: all of it, the
+        bytes beyond n included."""
+        loop = asyncio.get_running_loop()
+        while len(self.got) < n and loop.time() < deadline and not self.gone:
+            await asyncio.sleep(0.02)
+        if self.gone:
+            raise CheckError(f"{self.dev}: {self.gone}")
+        return bytes(self.got)
+
+
+def pyftdi_freezes():
+    """A CheckError unless pyftdi's close() takes freeze, which leaves the port as it is: an older
+    pyftdi resets the channel as it closes, back to its EEPROM's mode, a UART's, which drives its
+    lines."""
+    from pyftdi.ftdi import Ftdi
+    if "freeze" not in inspect.signature(Ftdi.close).parameters:
+        raise CheckError("this pyftdi's close() resets the channel, back to its EEPROM's mode, which drives its "
+                         "lines: a pyftdi whose close() takes freeze is needed")
+
+
+class FtdiPins:
+    """A USB bridge channel's lines in pyftdi's bitbang mode, as the tables' one-liners drive them:
+    the bits made outputs are driven by write(), and no other, so that a channel's other lines, a
+    reset or an eFuse's disable among them, stay inputs; read() is the levels of them all. close()
+    leaves every line an input. A CheckError for a channel that cannot be opened, or without the
+    pyftdi package."""
+
+    def __init__(self, url, outputs=0):
+        try:
+            from pyftdi.gpio import GpioAsyncController
+        except ImportError:
+            raise CheckError("the pyftdi package is needed to drive a USB bridge from here") from None
+        pyftdi_freezes()
+        self.url = url
+        self.gpio = GpioAsyncController()
+        try:
+            self.gpio.configure(url, direction=outputs)
+        except Exception as e:  # no such device, a bad URL, the channel in use
+            raise CheckError(f"{url}: {e}") from None
+
+    def outputs(self, mask, outputs):
+        """The lines in mask made outputs where outputs has their bit, and inputs where not."""
+        try:
+            self.gpio.set_direction(mask, outputs)
+        except Exception as e:
+            raise CheckError(f"{self.url}: {e}") from None
+
+    def write(self, value):
+        try:
+            self.gpio.write(value)
+        except Exception as e:
+            raise CheckError(f"{self.url}: {e}") from None
+
+    def read(self):
+        """The channel's eight lines as a byte, inputs and outputs alike."""
+        try:
+            return self.gpio.read(peek=True)
+        except Exception as e:
+            raise CheckError(f"{self.url}: {e}") from None
+
+    def close(self):
+        """Every line an input, and left so: pyftdi's reset of the port on close would put the
+        channel back in its EEPROM's mode, a UART's, which drives TXD, RTS# and DTR#, and DTR# of
+        the SoC-side bridge's channel A is SYS_RSTN."""
+        try:
+            self.gpio.set_direction(0xff, 0)
+        except Exception:  # the channel gone: nothing is driven from it now
+            pass
+        self.gpio.close(freeze=True)
+
+
+def wrong_bytes(got, pattern):
+    """How many of got differ from pattern, those beyond its end included."""
+    return sum(a != b for a, b in zip(got, pattern)) + max(0, len(got) - len(pattern))
+
+
 async def tty_loopback(dev, baud, pattern):
     """Send pattern out of a tty on this machine, raw at baud, and read back what comes while it goes:
     (bytes back, bytes wrong), the wrong ones counted against the pattern, and any beyond it. A
     CheckError for a tty that cannot be opened, goes away or does not take the whole pattern, or a
     rate termios does not name: nothing back from such a tty says nothing of the far end."""
-    speed = getattr(termios, f"B{baud}", None)
-    if speed is None:
-        raise CheckError(f"{baud} baud is not a rate the tty takes")
-    try:
-        fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    except OSError as e:
-        raise CheckError(f"{dev}: {os_error_text(e)}") from None
-    loop = asyncio.get_running_loop()
-    got = bytearray()
-    was = None
-    gone = None  # how the tty went while the pattern was out
-
-    def readable():
-        nonlocal gone
-        try:
-            data = os.read(fd, 4096)
-        except BlockingIOError:
-            return
-        except OSError as e:  # the tty gone
-            data, gone = b"", os_error_text(e)
-        if not data:  # hung up: the descriptor stays readable
-            gone = gone or "hung up"
-            loop.remove_reader(fd)
-            return
-        got.extend(data)
-    try:
-        was = termios.tcgetattr(fd)
-        tty.setraw(fd)
-        attrs = termios.tcgetattr(fd)
-        attrs[2] = (attrs[2] & ~(termios.CRTSCTS | termios.CSTOPB)) | termios.CLOCAL | termios.CREAD
-        attrs[4] = attrs[5] = speed
-        termios.tcsetattr(fd, termios.TCSANOW, attrs)
-        termios.tcflush(fd, termios.TCIOFLUSH)
-        loop.add_reader(fd, readable)
-        deadline = loop.time() + 2 + 4 * len(pattern) * 10 / baud  # the wire time, four times over
-        data = pattern
-        while data and loop.time() < deadline:
-            try:
-                data = data[os.write(fd, data):]
-            except BlockingIOError:
-                await asyncio.sleep(0.01)
-        while len(got) < len(pattern) and loop.time() < deadline:
-            await asyncio.sleep(0.05)
-        if gone:
-            raise CheckError(f"{dev}: {gone}")
-        if data:
-            raise CheckError(f"{dev} took {len(pattern) - len(data)} of {len(pattern)} bytes")
-    except (OSError, termios.error) as e:
-        raise CheckError(f"{dev}: {os_error_text(e)}") from None
-    finally:
-        loop.remove_reader(fd)
-        if was is not None:
-            try:
-                termios.tcsetattr(fd, termios.TCSANOW, was)  # as it was, for whatever uses it next
-            except (OSError, termios.error):
-                pass
-        os.close(fd)
-    wrong = sum(a != b for a, b in zip(got, pattern)) + max(0, len(got) - len(pattern))
-    return len(got), wrong
+    async with FarTty(dev, baud) as far:
+        deadline = asyncio.get_running_loop().time() + 2 + 4 * len(pattern) * 10 / baud  # the wire time, four times over
+        await far.write(pattern, deadline)
+        got = await far.read(len(pattern), deadline)
+    return len(got), wrong_bytes(got, pattern)
 
 
 # ---------------------------------------------------------------------------
@@ -1143,22 +1628,22 @@ def explained(cmd, words, step=""):
     return f" (scripts/bringup/test-{cmd}.py --explain {key})" if key else f' (docs/{cmd}-slt.md, "When a test fails")'
 
 
-# The question a writer's first job of a run waits for, and what a no to it leaves the rest of its group
-# as. "Those answers" are the ones to "Questions to ask first" in docs/sd-slt.md and docs/nor-slt.md,
-# which each check's heading names: a board's first probe needs them
-MAY = {"sd": ("May the BMC power slot {name} and probe the card in it: a card is in, and those answers allow it?",
-              "not until a card is in slot {name} and those answers allow a job"),
-       "nor": ("May the BMC take the boot flash: those answers allow it, and no SoC has run since the board got "
-               "its power?", "not until those answers allow a job, and the board's power was cycled if a SoC "
-               "has run")}
+# The question a writer's first job of a run waits for, and what a no to it leaves the rest of its group as
+MAY = {"sd": ("May the BMC power slot {name} and probe the card in it?", "the BMC may not use slot {name}"),
+       "nor": ("May the BMC take the boot flash?", "the BMC may not take the boot flash")}
 
 
 class Tester:
-    def __init__(self, shell, report, ask, far_ttys=None, overwrite=()):
+    def __init__(self, shell, report, ask, far_ttys=None, ftdis=None, far_i2c=None, ask_line=None,
+                 scope_channels=SCOPE_CHANNELS, overwrite=(), hse_wait=None):
         self.sh = shell
         self.report = report
         self.ask = ask  # async (text, question, word) -> "y", "n" or "s" to skip; None when running --batch
+        self.ask_line = ask_line  # async (prompt) -> what the operator typed; None when running --batch
+        self.scope_channels = scope_channels
         self.far_ttys = far_ttys or {}  # "route/console" -> the tty on this machine at that route's far end
+        self.ftdis = ftdis or {}  # a USB bridge channel's name, as the tables have it -> its pyftdi URL
+        self.far_i2c = far_i2c or {}  # an I2C bus's label -> the pyftdi URL of a master at its far end
         self.rails_up = None  # the rail the power sequence is held up to, with the host off
         # A hold or a release went out without an answer seen: release again. True until start() has
         # released what a run that was killed left behind
@@ -1169,6 +1654,10 @@ class Tester:
         self.off = {}  # group -> why the rest of its checks are skipped in this run
         self.unfit = {}  # group -> why its check that writes is not run: this run's probe check did not pass
         self.down = False  # fill() has lost the shell: it waits for the shell to come back, or gave up
+        self.hse_ppm = None  # HSE's error in ppm, once the hse check has measured it closely enough in this run
+        self.hse_measured = False  # whether the hse check measured it at all
+        self.hse_within = 0.0  # the +/- ppm of hse_ppm
+        self.hse_wait = hse_wait  # s the hse check waits, from --hse-minutes; None for as long as HSE_TARGET needs
 
     async def start(self):
         """Rails a run that was killed left held, released before the idle readings, which the host
@@ -1231,6 +1720,15 @@ class Tester:
         except CheckError as e:
             self.report("FAIL", kind, what, f"{doing}: {e}")
 
+    def unattended(self, check):
+        """Whether a check that is otherwise all hands runs with nobody at the bench: its far end
+        is a device on this machine, named on the command line, and so is taken as set up."""
+        if isinstance(check, (UartPath, UartFar)):
+            return f"{check.route}/{check.console}" in self.far_ttys
+        if isinstance(check, External):
+            return check.channel in self.ftdis
+        return False
+
     async def hands(self, kind, what, text):
         """Ask the operator to do something; a SKIP result when they, or --batch, decline: the
         operator's s says nothing of why, --batch is nobody at the bench."""
@@ -1285,6 +1783,106 @@ class Tester:
             self.report("PASS", "sensor", c.name, f"reads {value:g} C, between {c.low:g} and {c.high:g}")
         else:
             self.report("FAIL", "sensor", c.name, f"reads {value:g} C, outside {c.low:g} to {c.high:g}")
+
+    async def uptime_read(self):
+        """The BMC's uptime against this computer's clock: of HSE_READS reads, the one with the
+        quickest round trip, as (uptime in s, this computer's time at the middle of the read, the
+        round trip in s)."""
+        best = None
+        for _ in range(HSE_READS):
+            await self.sh.flush()  # its 20 ms of quiet outside the time: the round trip is the command's
+            before = time.monotonic()
+            up = await self.uptime(flush=False)
+            after = time.monotonic()
+            if best is None or after - before < best[2]:
+                best = (up, (before + after) / 2, after - before)
+        return best
+
+    async def hse(self, c):
+        """The uptime read twice, minutes apart, against this computer's clock, which NTP disciplines:
+        the uptime's drift is HSE's error. The uptime was read at some instant within the read's round
+        trip, and is in whole ms, so each end is known to half its round trip and 1 ms."""
+        up0, t0, trip0 = await self.uptime_read()
+        wait = round(self.hse_wait or min(max((trip0 + 0.002) / (HSE_TARGET * 1e-6), HSE_WAIT[0]), HSE_WAIT[1]))
+        print(f"  .. measuring {c.name} against this computer's clock: {wait} s", flush=True)
+        done, last = 0, up0
+        while done < wait:
+            step = min(HSE_POLL, wait - done)
+            await asyncio.sleep(step)
+            done += step
+            up = await self.uptime()
+            if up <= last:
+                raise CheckError(f"the BMC's uptime went from {last:.3f} s to {up:.3f} s: it reset during the measurement")
+            last = up
+            if wait > 600 and done % 600 == 0 and done < wait:
+                print(f"  .. {done // 60} of {wait // 60} minutes", flush=True)
+        up1, t1, trip1 = await self.uptime_read()
+        took = t1 - t0
+        if up1 <= up0:
+            raise CheckError(f"the BMC's uptime went from {up0:.3f} s to {up1:.3f} s: it reset during the measurement")
+        ppm = ((up1 - up0) / took - 1) * 1e6
+        within = ((trip0 + trip1) / 2 + 0.002) / took * 1e6
+        ntp = await asyncio.to_thread(ntp_said)
+        said = (f"runs {ppm_num(abs(ppm))} +/- {ppm_num(within)} ppm {'slow' if ppm < 0 else 'fast'}, measured over a "
+                f"{took:.0f} second interval against this computer's clock. {ntp}")
+        slow = (". The reads are quicker on the console, with --tty"
+                if min(trip0, trip1) > 0.01 and not isinstance(self.sh.link, TtyLink) else "")
+        self.hse_measured = True
+        if within <= c.ppm:  # known well enough to take out of what is measured against it
+            self.hse_ppm, self.hse_within = ppm, within
+        # Judged only where the uncertainty cannot change the verdict, either way
+        if abs(ppm) - within > c.ppm:
+            self.report("FAIL", "clock", c.name, f"{said}Outside the {c.ppm:g} ppm limit: check the crystal or its "
+                        "load capacitors. This clock runs Zephyr's time systems")
+        elif abs(ppm) + within <= c.ppm:
+            self.report("PASS", "clock", c.name, f"{said}Within the {c.ppm:g} ppm limit")
+        elif within > c.ppm:
+            self.report("SKIP", "clock", c.name, f"{said}Too uncertain to judge against the {c.ppm:g} ppm limit{slow}")
+        else:
+            self.report("SKIP", "clock", c.name, f"{said}Too near the {c.ppm:g} ppm limit to judge{slow}")
+
+    async def lse(self, c):
+        """Start the crystal and measure it, each reported on its own, with the RTC's clock."""
+        cmd = f"clock lse {c.drive} {c.timeout}"
+        out = await self.sh.run(cmd, timeout=CMD_TIMEOUT + c.timeout / 1000)
+        rtc = next((m.group(1) for line in out for m in [LSE_RTC.match(line)] if m), None)
+        started = next((m for line in out for m in [LSE_STARTED.match(line)] if m), None)
+        stuck = next((m for line in out for m in [LSE_STUCK.match(line)] if m), None)
+        measured = next((m for line in out for m in [LSE_MEASURED.match(line)] if m), None)
+        if rtc is None or not (started or stuck):
+            raise CheckError(f"{cmd}: {' / '.join(out) or 'no answer'} (the test build has the clock command)")
+        on = f"; the RTC runs from {rtc}" + ("" if rtc == "LSE" else ", until the devicetree moves it to LSE")
+        if stuck:
+            self.report("FAIL", "clock", c.name, f"does not start within {stuck.group(1)} ms at drive {stuck.group(2)}: "
+                        f"the crystal, its load capacitors, or its traces; clock lse high tries the highest drive{on}")
+            return
+        if started.group(1) is None:
+            self.report("PASS", "clock", c.name, f"runs already, at drive {started.group(2)}{on}")
+        else:
+            self.report("PASS", "clock", c.name, f"starts in {started.group(1)} ms at drive {started.group(2)}{on}")
+        if measured is None:
+            self.report("FAIL", "clock", c.name, f"not measured: {' / '.join(out[-1:])}")
+            return
+        hz, ppm = measured.group(1), float(measured.group(2))
+        said = f"runs at {hz} Hz, {ppm_off(ppm)} against HSE. "
+        within = 0.0  # what HSE's own error, taken out, leaves uncertain
+        if self.hse_ppm is not None:  # HSE's own error taken out: the crystal's against true time
+            ppm = (1 + ppm * 1e-6) * (1 + self.hse_ppm * 1e-6) * 1e6 - 1e6
+            within = self.hse_within
+            said += (f"With HSE's own error, measured in this run, taken out: {ppm_num(abs(ppm))} +/- "
+                     f"{ppm_num(within)} ppm {'slow' if ppm < 0 else 'fast'}. ")
+        elif self.hse_measured:
+            said += "HSE's own error was not known closely enough in this run to take out. "
+        else:
+            said += "HSE itself was not measured in this run. "
+        # Judged, as HSE is, only where HSE's uncertainty cannot change the verdict
+        if abs(ppm) - within > c.ppm:
+            self.report("FAIL", "clock", c.name, f"{said}Outside the {c.ppm:g} ppm limit: check the crystal or its "
+                        "load capacitors")
+        elif abs(ppm) + within <= c.ppm:
+            self.report("PASS", "clock", c.name, f"{said}Within the {c.ppm:g} ppm limit")
+        else:
+            self.report("SKIP", "clock", c.name, f"{said}Too near the {c.ppm:g} ppm limit to judge")
 
     async def mux_lines(self, c):
         """Route the mux everywhere it goes, and have the select lines read at the mux, or read
@@ -1416,18 +2014,27 @@ class Tester:
         if self.ask is None:
             self.report("SKIP", "drive", c.name, "needs hands")
             return
-        was = None
+        url = self.ftdis.get(c.channel)
+        was = pins = None
         try:
             if c.pin is not None:
                 was = await self.sh.get(c.pin)
                 await self.sh.set(c.pin, c.level)
-            if not await self.hands("drive", c.name, f"{c.do}, then press Enter"):
-                return
+            if url is not None:  # the script does what do says, the line driven for as long as the question takes
+                pins = FtdiPins(url, 1 << c.bit)
+                pins.write(c.drive << c.bit)
+                did = f"{c.channel} bit {c.bit} driven {'high' if c.drive else 'low'} from here"
+            else:
+                if not await self.hands("drive", c.name, f"{c.do}, then press Enter"):
+                    return
+                did = c.do
             seen = await self.seen("drive", c.name, c.question)
             if seen is None:
                 return
-            self.report("PASS" if seen else "FAIL", "drive", c.name, f"{c.do}: {'yes' if seen else 'no'}, {c.question}")
+            self.report("PASS" if seen else "FAIL", "drive", c.name, f"{did}: {'yes' if seen else 'no'}, {c.question}")
         finally:
+            if pins is not None:
+                pins.close()
             if was is not None:
                 await self.tidy("drive", c.name, f"{c.pin.name} not put back to {was}", self.sh.set(c.pin, was))
 
@@ -1454,6 +2061,9 @@ class Tester:
         the other, high and low, each direction reported on its own."""
         what = f"{c.a.name} and {c.b.name}"
         if not await self.hands("loop", what, f"With {c.ends[0]} and {c.ends[1]} not connected, press Enter"):
+            return
+        if c.idle is not None:
+            await self.loop_shifted(c, what)
             return
         for src, dst in ((c.a, c.b), (c.b, c.a)):
             got = []
@@ -1487,8 +2097,67 @@ class Tester:
             else:
                 self.report("FAIL", "loop", dst.name, f"reads {got[0]} with {src.name} high and {got[1]} with it low")
 
+    async def loop_shifted(self, c, what):
+        """Loop through level shifters, whose pull-ups the MCU's pulls cannot beat: a line held at
+        idle by them, the other driven away from idle, then both ways connected, then released."""
+        away = 1 - c.idle
+        for src, dst in ((c.a, c.b), (c.b, c.a)):
+            try:
+                await self.sh.conf(dst, "i")
+                await self.sh.conf(src, "o")
+                await self.sh.set(src, away)
+                got = await self.sh.get(dst)
+            finally:
+                await self.pins_input(src, dst)
+            if got == c.idle:
+                self.report("PASS", "loop", dst.name, f"stays {c.idle} with {src.name} at {away}, not connected")
+            else:
+                self.report("FAIL", "loop", dst.name, f"reads {got} with {src.name} at {away}, not connected: shorted?")
+        if not await self.hands("loop", what, f"{connect(c.ends)}, then press Enter"):
+            return
+        try:
+            for src, dst in ((c.a, c.b), (c.b, c.a)):
+                got = []
+                try:
+                    await self.sh.conf(dst, "i")
+                    await self.sh.conf(src, "o")
+                    for level in (1, 0):
+                        await self.sh.set(src, level)
+                        got.append(await self.sh.get(dst))
+                finally:
+                    await self.pins_input(src, dst)
+                if got == [1, 0]:
+                    self.report("PASS", "loop", dst.name, f"follows {src.name} high and low{c.via and ' ' + c.via}")
+                else:
+                    self.report("FAIL", "loop", dst.name, f"reads {got[0]} with {src.name} high and {got[1]} with it "
+                                f"low{c.via and ' ' + c.via}")
+        finally:
+            # Not left on for the checks that follow; the operator's word for it, nothing to read it by
+            await self.put_back("loop", what, f"Take the connection between {c.ends[0]} and {c.ends[1]} off")
+
+    async def put_back(self, kind, what, restore):
+        """Have the operator put the board back after a check, asked again until it is: the checks
+        after it would run on the wrong connections. A Ctrl-C at the prompt, stdin closed, or a SIGINT
+        from elsewhere stops the run with a failure that says what is left. Run from a finally: no
+        return from here, which would swallow an exception on its way out."""
+        text = f"{restore}, then press Enter"
+        while True:
+            try:
+                if await self.ask(text) == "y":
+                    break
+            except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
+                # A second Ctrl-C, stdin closed, a SIGINT from elsewhere: quitting, with what is left said
+                self.report("FAIL", kind, what, f"not confirmed: {restore[0].lower() + restore[1:]}")
+                raise
+            text = (f"The run does not go on until the board is put back: {restore}, then press Enter, "
+                    "or Ctrl-C to stop the run")
+
     async def external(self, c):
         await self.sh.conf(c.pin, "i")
+        url = self.ftdis.get(c.channel)
+        if url is not None:
+            await self.external_driven(c, url)
+            return
         if not await self.hands("external", c.pin.name, f"With {c.where} undriven, press Enter"):
             return
         before = await self.sh.get(c.pin)
@@ -1501,6 +2170,32 @@ class Tester:
             self.report("PASS", "external", c.pin.name, f"reads {after} driven {drive} from {c.where}")
         else:
             self.report("FAIL", "external", c.pin.name, f"still reads {before} driven {drive} from {c.where}")
+
+    async def external_driven(self, c, url):
+        """The line driven from here, through the bridge's channel on its USB: the pin read with
+        every line of the channel an input, with the line driven the other way, and with it an
+        input again."""
+        pins = FtdiPins(url)  # every line an input
+        try:
+            before = await self.sh.get(c.pin)
+            self.report("INFO", "external", c.pin.name, f"reads {before} with {c.where} undriven")
+            level = 1 - before
+            drive = "high" if level else "low"
+            pins.outputs(1 << c.bit, 1 << c.bit)
+            pins.write(level << c.bit)
+            after = await self.sh.get(c.pin)
+            if after != before:
+                self.report("PASS", "external", c.pin.name, f"reads {after} driven {drive} from {c.where}")
+            else:
+                self.report("FAIL", "external", c.pin.name, f"still reads {before} driven {drive} from {c.where}")
+            pins.outputs(1 << c.bit, 0)
+            back = await self.sh.get(c.pin)
+            if back == before:
+                self.report("PASS", "external", c.pin.name, f"reads {back} again with {c.where} released")
+            else:
+                self.report("FAIL", "external", c.pin.name, f"reads {back} with {c.where} released, not {before} as before")
+        finally:
+            pins.close()
 
     async def i2c(self, c):
         """Each device expected on the bus reported as answering or not, whatever else answers
@@ -1552,6 +2247,188 @@ class Tester:
             finally:
                 await self.tidy("i2c", c.bus, f"speed not put back to {c.speed}",
                                 self.sh.ok(f"i2c speed {c.bus} {c.speed}"))
+
+    async def i2c_loop(self, c):
+        """The connection made, the bus scanned and probed from this end, the board put back."""
+        bus = c.scan.bus
+        if not await self.hands("i2c", bus, f"{c.setup}, then press Enter"):
+            return
+        try:
+            await self.i2c(c.scan)
+        finally:
+            await self.put_back("i2c", bus, c.restore)
+
+    async def i2c_loop_target(self, c):
+        """The connection made and the target registered, the target scanned for, written and
+        read from the master's bus, then the target unregistered and the board put back."""
+        if not await self.hands("i2c", c.bus, f"{c.setup}, then press Enter"):
+            return
+        try:
+            if not await self.target_register(c.bus, c.target):
+                return
+            try:
+                await self.i2c_into_target(c)
+            finally:
+                await self.target_unregister(c.bus, c.target, c.addr, c.target_bus)
+        finally:
+            await self.put_back("i2c", c.bus, c.restore)
+
+    async def i2c_into_target(self, c):
+        """The scan for the target, and the writes to it and reads from it, from the master's bus."""
+        found = await self.i2c_scan(c.bus)
+        if found is None:
+            return
+        target = f"0x{c.addr:02x}, the BMC's target on {c.target_bus},"
+        names = ", ".join(f"0x{a:02x}" for a in sorted(found - {c.addr}))
+        if found == {c.addr}:
+            self.report("PASS", "i2c", c.bus, f"finds {target} and nothing else")
+        elif c.addr in found:
+            self.report("FAIL", "i2c", c.bus, f"finds {target} and {names} too")
+        else:
+            self.report("FAIL", "i2c", c.bus, f"does not find {target[:-1]}: "
+                        f"{names + ' answer' if names else 'nothing answers'}")
+            return
+        for seed in (0x5A, 0xA5):
+            data = bytes((seed ^ (i * 29)) & 0xFF for i in range(16))
+            try:
+                for offset in (0, 8):
+                    await self.sh.ok(f"i2c write {c.bus} {c.addr:02x} {offset:02x} "
+                                     + " ".join(f"{byte:02x}" for byte in data[offset:offset + 8]))
+                back = await self.sh.hexdump(f"i2c read {c.bus} {c.addr:02x} 00 {len(data):x}")
+                part = await self.sh.hexdump(f"i2c read {c.bus} {c.addr:02x} 08 {len(data) - 8:x}")
+            except CheckError as e:
+                self.report("FAIL", "i2c", c.bus, f"the BMC's target stops answering: {e}")
+                return
+            if back != data or part != data[8:]:
+                self.report("FAIL", "i2c", c.bus, f"wrote {readable(data)} at 0 to the BMC's target, read back "
+                            f"{readable(back)}, and {readable(part)} from 8")
+                return
+        self.report("PASS", "i2c", c.bus, f"16 bytes written to the BMC's target on {c.target_bus} and read back, "
+                    "twice over, and the last 8 from offset 8")
+
+    async def i2c_far(self, c):
+        """The BMC a target on the bus while a master at the far end scans it and writes and
+        reads it, at each speed."""
+        url = self.far_i2c.get(c.bus)
+        if url is None:
+            self.report("SKIP", "i2c", c.bus, f"needs --far-i2c {c.bus}=URL, {c.where}")
+            return
+        # With nobody at the bench, the master is taken as connected
+        if self.ask is not None and not await self.hands("i2c", c.bus, f"With {c.where}, {READY[0].lower() + READY[1:]}"):
+            return
+        if not await self.target_register(c.bus, c.target):
+            return
+        stop = threading.Event()
+        try:
+            for hz, name in c.speeds:
+                status = "FAIL" if hz <= c.speed else "INFO"
+                task = asyncio.ensure_future(asyncio.to_thread(self.i2c_far_speed, c, url, hz, name, status, stop))
+                try:
+                    await asyncio.shield(task)
+                except CheckError as e:
+                    self.report(status, "i2c", c.bus, f"at {name}, from the far master: {e}")
+                except asyncio.CancelledError:
+                    # Ctrl-C: the thread told to stop and waited for, however long its transfer
+                    # takes, the FTDI closed before the target is unregistered and the rails go
+                    # down; a second Ctrl-C ends the wait, to quit
+                    stop.set()
+                    await asyncio.wait([task])
+                    raise
+        finally:
+            await self.target_unregister(c.bus, c.target, c.addr, c.bus)
+
+    async def target_register(self, what, target):
+        """The BMC made the test build's EEPROM target: False with a result line when not."""
+        try:
+            out = await self.sh.run(f"i2c target register {target}")
+        except LinkLost:
+            raise
+        except (CheckError, KeyboardInterrupt, asyncio.CancelledError):
+            # No answer, or a Ctrl-C while it ran: the BMC may have registered the target all the
+            # same, and would answer on the bus in the checks after. Unregistered, a refusal of
+            # that saying only that it was not; never after a refusal of the register, which may
+            # be of a target that something else registered
+            try:
+                await self.sh.run(f"i2c target unregister {target}")
+            except CheckError:
+                pass
+            raise
+        if not any("Successfully registered" in line for line in out):
+            self.report("FAIL", "i2c", what, f"the BMC's target {target} not registered: {' / '.join(out) or 'no answer'}")
+            return False
+        return True
+
+    async def target_unregister(self, what, target, addr, bus):
+        """The target unregistered, the bus the BMC's to drive again, a result line when not."""
+        out = await self.sh.run(f"i2c target unregister {target}")
+        if not any("Successfully unregistered" in line for line in out):
+            self.report("FAIL", "i2c", what, f"the BMC's target {target} not unregistered, so the BMC answers at "
+                        f"0x{addr:02x} on {bus} until it reboots: {' / '.join(out) or 'no answer'}")
+
+    def i2c_far_speed(self, c, url, hz, name, status, stop):
+        """One speed from the far master: a scan, and the writes and reads; blocking USB I/O, run
+        off the event loop, which sets stop to have it end early. A CheckError for a master that
+        cannot be opened, for no pyftdi, or for a stop."""
+        try:
+            from pyftdi.i2c import I2cController, I2cNackError
+        except ImportError:
+            raise CheckError("the pyftdi package is needed for a master at the far end") from None
+        pyftdi_freezes()
+        master = I2cController()
+        try:
+            # The STM32 stretches the clock while its interrupt takes a byte: the master must wait
+            master.configure(url, frequency=hz, clockstretching=True)
+        except Exception as e:  # no such device, a bad URL, the channel in use
+            raise CheckError(f"{url}: {e}") from None
+        try:
+            found = []
+            for addr in range(0x08, 0x78):
+                if stop.is_set():
+                    raise CheckError("stopped")
+                if master.poll(addr, write=True):
+                    found.append(addr)
+            names = ", ".join(f"0x{a:02x}" for a in found if a != c.addr)
+            if found == [c.addr]:
+                self.report("PASS", "i2c", c.bus, f"at {name}, the far master finds 0x{c.addr:02x}, the BMC's target, "
+                            "and nothing else")
+            elif c.addr in found:
+                self.report(status, "i2c", c.bus, f"at {name}, the far master finds 0x{c.addr:02x}, the BMC's target, "
+                            f"and {names} too")
+            else:
+                self.report(status, "i2c", c.bus, f"at {name}, the far master does not find 0x{c.addr:02x}, the BMC's "
+                            f"target: {names + ' answer' if names else 'nothing answers'}")
+                return
+            port = master.get_port(c.addr)
+            for seed in (0x5A, 0xA5):
+                if stop.is_set():
+                    raise CheckError("stopped")
+                data = bytes((seed ^ (i * 29)) & 0xFF for i in range(16))
+                try:
+                    port.write_to(0, data)
+                    back = port.read_from(0, len(data))
+                    part = port.read_from(8, len(data) - 8)
+                except I2cNackError as e:
+                    self.report(status, "i2c", c.bus, f"at {name}, the BMC's target stops acknowledging the far master: {e}")
+                    return
+                if back != data or part != data[8:]:
+                    self.report(status, "i2c", c.bus, f"at {name}, wrote {readable(data)} at 0 from the far master, read "
+                                f"back {readable(back)}, and {readable(part)} from 8")
+                    return
+            self.report("PASS", "i2c", c.bus, f"at {name}, 16 bytes written to the BMC's target from the far master and "
+                        "read back, twice over, and the last 8 from offset 8")
+        except Exception as e:  # the FTDI gone, an I/O error
+            if isinstance(e, CheckError):
+                raise
+            raise CheckError(str(e)) from None
+        finally:
+            # Released and left so: pyftdi's reset of the port on close would put the FT232H back in
+            # its EEPROM's mode, a UART's, which drives AD0 and AD2, SCL and SDA here, high
+            try:
+                from pyftdi.ftdi import Ftdi
+                master.ftdi.set_bitmode(0, Ftdi.BitMode.BITBANG)  # every line an input
+            except Exception:  # the FTDI gone: nothing is driven from it now
+                pass
+            master.close(freeze=True)
 
     async def i2c_alert(self, c):
         """The alert armed, seen, disarmed and cleared, each end reported on its own."""
@@ -1862,50 +2739,91 @@ class Tester:
     # The links to the host, looped at their far end
 
     async def jtag(self, c):
+        """Each line in turn connected to TDO at the far end, the BMC's loop through it, and then,
+        with the chain's mux on USB, the bridge's: the line driven from here when --ftdi names the
+        channel, or TDI alone by the operator's one-liner."""
+        usb, url, chosen = c.usb, None, None
+        if usb is not None:
+            url = self.ftdis.get(usb.channel)
+            found = await self.sh.mux(usb.mux)
+            if found is None:
+                self.report("SKIP", "jtag", f"{c.chain} by {usb.route}", f"has no {usb.mux} mux on this build")
+                usb = None
+            elif found[1]:
+                self.report("SKIP", "jtag", f"{c.chain} by {usb.route}", f"{usb.mux} is held by {found[1]}")
+                usb = None
+            else:
+                chosen = found[0]
         on = None  # the line connected to TDO
-        for line, pin, far in c.lines:
-            what = f"{c.chain} {line}"
-            if not await self.hands("jtag", what, f"{connect((far, c.tdo))}, then press Enter" if on is None else
-                                    f"Disconnect {on} and connect {far} to {c.tdo}, then press Enter"):
-                continue
-            on = far
-            out = await self.sh.run(f"jtag loop {c.chain} {line} {c.bits}")
-            m = next((m for m in map(JTAG_LOOP.match, out) if m), None)
-            if m is None:
-                self.report("FAIL", "jtag", c.chain, f"{line}: {' / '.join(out) if out else 'no answer'}")
-                continue
-            bits, wrong, first, us = (int(x) if x is not None else None for x in m.groups())
-            rate = f" at {bits / us:.2g} Mbit/s" if us else ""
-            if wrong:
-                self.report("FAIL", "jtag", c.chain, f"{line}, {pin.name} to TDO: {wrong} of {bits} bits wrong, "
-                            f"the first bit {first}{rate}")
-            else:
-                self.report("PASS", "jtag", c.chain, f"{line}, {pin.name} to TDO: {bits} bits back{rate}")
-
-    async def jtag_path(self, c):
-        what = f"{c.chain} by {c.route}"
-        found = await self.sh.mux(c.mux)
-        if found is None:
-            self.report("SKIP", "jtag", what, f"has no {c.mux} mux on this build")
-            return
-        chosen, holder = found
-        if holder:
-            self.report("SKIP", "jtag", what, f"{c.mux} is held by {holder}")
-            return
-        if not await self.hands("jtag", what, READY):
-            return
-        try:  # the route change too: a reply lost, or Ctrl-C, after the BMC made it
-            await self.sh.route(c.mux, c.route)
-            seen = await self.seen("jtag", what, f"Drive TDI high, then low, from {c.how}: does TDO read 1, then 0?")
-            if seen is None:
-                return
-            if seen:
-                self.report("PASS", "jtag", what, f"TDO follows TDI driven from {c.how}")
-            else:
-                self.report("FAIL", "jtag", what, f"TDO does not follow TDI driven from {c.how}")
+        routed = False  # the mux put on the USB route, once, for the bridge's half
+        try:
+            for line, pin, far in c.lines:
+                what = f"{c.chain} {line}"
+                if not await self.hands("jtag", what, f"{connect((far, c.tdo))}, then press Enter" if on is None else
+                                        f"Disconnect {on} and connect {far} to {c.tdo}, then press Enter"):
+                    continue
+                on = far
+                out = await self.sh.run(f"jtag loop {c.chain} {line} {c.bits}")
+                m = next((m for m in map(JTAG_LOOP.match, out) if m), None)
+                if m is None:
+                    self.report("FAIL", "jtag", c.chain, f"{line}: {' / '.join(out) if out else 'no answer'}")
+                else:
+                    bits, wrong, first, us = (int(x) if x is not None else None for x in m.groups())
+                    rate = f" at {bits / us:.2g} Mbit/s" if us else ""
+                    if wrong:
+                        self.report("FAIL", "jtag", c.chain, f"{line}, {pin.name} to TDO: {wrong} of {bits} bits wrong, "
+                                    f"the first bit {first}{rate}")
+                    else:
+                        self.report("PASS", "jtag", c.chain, f"{line}, {pin.name} to TDO: {bits} bits back{rate}")
+                if usb is None or line not in usb.bits:
+                    continue
+                # The route change too: a reply lost, or Ctrl-C, after the BMC made it. jtag loop
+                # holds the mux on the BMC's route while it runs, whatever it is left on here
+                if not routed:
+                    routed = True  # first: the BMC may have made the route though no reply comes
+                    await self.sh.route(usb.mux, usb.route)
+                if url is not None:
+                    await self.jtag_usb_line(c, usb, url, line)
+                elif line == "tdi":
+                    await self.jtag_usb_hand(c, usb)
         finally:
-            if chosen:
-                await self.tidy("jtag", what, f"{c.mux} not put back on {chosen}", self.sh.route(c.mux, chosen))
+            if routed and chosen:
+                await self.tidy("jtag", c.chain, f"{usb.mux} not put back on {chosen}", self.sh.route(usb.mux, chosen))
+
+    async def jtag_usb_line(self, c, usb, url, line):
+        """The line driven high and low from the bridge's channel, TDO read there."""
+        what = f"{c.chain} {line} by {usb.route}"
+        bit, tdo = usb.bits[line], usb.bits["tdo"]
+        try:
+            pins = FtdiPins(url, 1 << bit)
+        except CheckError as e:
+            self.report("FAIL", "jtag", what, f"from {usb.where}: {e}")
+            return
+        got = []
+        try:
+            for level in (1, 0):
+                pins.write(level << bit)
+                got.append(pins.read() >> tdo & 1)
+        except CheckError as e:
+            self.report("FAIL", "jtag", what, f"from {usb.where}: {e}")
+            return
+        finally:
+            pins.close()
+        if got == [1, 0]:
+            self.report("PASS", "jtag", what, f"from {usb.where}: TDO follows it high and low")
+        else:
+            self.report("FAIL", "jtag", what, f"from {usb.where}: TDO reads {got[0]} with it high and {got[1]} with it low")
+
+    async def jtag_usb_hand(self, c, usb):
+        """TDI driven from the bridge by the operator, who says whether TDO followed."""
+        what = f"{c.chain} tdi by {usb.route}"
+        seen = await self.seen("jtag", what, f"Drive TDI high, then low, from {usb.how}: does TDO read 1, then 0?")
+        if seen is None:
+            return
+        if seen:
+            self.report("PASS", "jtag", what, f"TDO follows TDI driven from {usb.where}")
+        else:
+            self.report("FAIL", "jtag", what, f"TDO does not follow TDI driven from {usb.where}")
 
     async def uart(self, c):
         if not await self.hands("uart", c.console, READY):
@@ -1948,8 +2866,8 @@ class Tester:
         if holder:
             self.report("SKIP", "uart", what, f"{c.mux} is held by {holder}")
             return
-        if dev is not None:
-            ready = await self.hands("uart", what, f"With {dev} free, {READY[0].lower() + READY[1:]}")
+        if dev is not None:  # with nobody at the bench, the tty is taken as set up
+            ready = self.ask is None or await self.hands("uart", what, f"With {dev} free, {READY[0].lower() + READY[1:]}")
         else:
             ready = await self.hands("uart", what, f"Plug in {c.port}, and open that tty in a terminal at {c.baud} baud "
                                      f"with local echo off (screen DEV {c.baud}), then press Enter")
@@ -2005,6 +2923,98 @@ class Tester:
             self.report("PASS", "uart", what, f"at {baud} baud, {back} bytes back through {dev}")
             return True
         self.report(status, "uart", what, f"at {baud} baud, {back} of {len(pattern)} bytes back through {dev}, {wrong} wrong")
+        return False
+
+    async def uart_far(self, c):
+        what = f"{c.console} and its far tty"
+        key = f"{c.route}/{c.console}"
+        dev = self.far_ttys.get(key)
+        if dev is None:
+            self.report("SKIP", "uart", what, f"needs --far-tty {key}=DEV, {c.port}")
+            return
+        try:
+            os.close(os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK))
+        except OSError as e:
+            self.report("FAIL", "uart", what, f"{dev}: {e.strerror}")
+            return
+        # With nobody at the bench, the tty is taken as connected
+        if self.ask is not None and not await self.hands("uart", what, f"With {dev} connected, {READY[0].lower() + READY[1:]}"):
+            return
+        out, back = [], []
+        for baud in sorted({c.baud, *c.bauds}):
+            status = "FAIL" if baud <= c.baud else "INFO"
+            out.append((baud, await self.far_send(c, dev, baud, what, status)))
+            back.append((baud, await self.far_recv(c, dev, baud, what, status)))
+        self.held("uart", f"{c.console} to the tty", out, lambda r: f"{r} baud", "the fastest tried")
+        self.held("uart", f"{c.console} from the tty", back, lambda r: f"{r} baud", "the fastest tried")
+
+    async def far_send(self, c, dev, baud, what, status):
+        """console send at the rate, the pattern read at the tty, reported; status is what a loss
+        is. Returns whether every byte came."""
+        wire = len(UART_PATTERN) * 10 / baud
+        try:
+            async with FarTty(dev, baud) as far:
+                out = await self.sh.run(f"console send {c.console} {baud} {UART_LOOP_BYTES} {UART_LOOP_PASSES}",
+                                        timeout=CMD_TIMEOUT + 2 * wire)
+                # The last bytes are off the wire once the command returns; the USB's latency remains
+                got = await far.read(len(UART_PATTERN), asyncio.get_running_loop().time() + 1)
+        except LinkLost:
+            raise
+        except CheckError as e:
+            self.report(status, "uart", what, f"at {baud} baud, to the tty: {e}")
+            return False
+        m = next((m for m in map(UART_SEND.match, out) if m), None)
+        not_put_back = any("could not put" in line for line in out)
+        if m is None or not_put_back:
+            self.report("FAIL" if m or not_put_back else status, "uart", what,
+                        f"at {baud} baud, to the tty: {' / '.join(out) if out else 'no answer'}")
+            return False
+        sent = int(m.group(2))
+        wrong = wrong_bytes(got, UART_PATTERN)
+        if sent == len(UART_PATTERN) == len(got) and not wrong:
+            self.report("PASS", "uart", what, f"at {baud} baud, {sent} bytes to the tty")
+            return True
+        short = f"{sent} of {len(UART_PATTERN)} bytes sent, " if sent != len(UART_PATTERN) else ""
+        self.report(status, "uart", what, f"at {baud} baud, {short}{len(got)} of {sent} bytes at the tty, {wrong} wrong")
+        return False
+
+    async def far_recv(self, c, dev, baud, what, status):
+        """console recv at the rate, the pattern written at the tty while it waits, reported; status
+        is what a loss is. Returns whether every byte came."""
+        wire = len(UART_PATTERN) * 10 / baud
+        timeout_ms = int(2000 + 1000 * wire)
+
+        async def feed(far):
+            await far.write(UART_PATTERN, asyncio.get_running_loop().time() + 2 + 4 * wire)
+
+        try:
+            async with FarTty(dev, baud) as far:
+                out = await self.sh.run(f"console recv {c.console} {baud} {UART_LOOP_BYTES} {UART_LOOP_PASSES} {timeout_ms}",
+                                        timeout=CMD_TIMEOUT + timeout_ms / 1000 + 2 * wire, meanwhile=feed(far),
+                                        ready=r"^\S+ at \d+ baud: waiting\r?$")
+        except LinkLost:
+            raise
+        except CheckError as e:
+            # The tty's side failing leaves console recv waiting out its timeout: its prompt first,
+            # or the next command goes to a shell that is still busy
+            try:
+                await self.sh.run(None, timeout=CMD_TIMEOUT + timeout_ms / 1000)
+            except CheckError:
+                pass
+            self.report(status, "uart", what, f"at {baud} baud, from the tty: {e}")
+            return False
+        m = next((m for m in map(UART_RECV.match, out) if m), None)
+        not_put_back = any("could not put" in line for line in out)
+        if m is None or not_put_back:
+            self.report("FAIL" if m or not_put_back else status, "uart", what,
+                        f"at {baud} baud, from the tty: {' / '.join(out) if out else 'no answer'}")
+            return False
+        _, want, back, wrong = (int(x) for x in m.groups()[:4])
+        errors = m.group(5) or ""
+        if back == want and not wrong and not errors:
+            self.report("PASS", "uart", what, f"at {baud} baud, {back} bytes from the tty")
+            return True
+        self.report(status, "uart", what, f"at {baud} baud, {back} of {want} bytes from the tty, {wrong} wrong{errors}")
         return False
 
     async def uart_run(self, src, dst, baud, status):
@@ -2074,6 +3084,7 @@ class Tester:
         await self.power_pins(c, "on", reset=0, goods=1, outs=1)
         if pmic:
             await self.power_pmic(c, "on", True)
+            await self.power_telemetry(c, "on")
         for what, where, want in c.measure:
             seen = await self.seen("power", what, f"Measure {where} with the host on: is it {want}?")
             if seen is not None:
@@ -2084,6 +3095,7 @@ class Tester:
         await self.power_pins(c, "off", reset=1, goods=0, outs=0)
         if pmic:
             await self.power_pmic(c, "off", False)
+            await self.power_telemetry(c, "off")
 
     async def power_logs(self, c, cmd):
         """Run power on or off and return the sequencer's log as (seconds, message), or None with
@@ -2109,20 +3121,18 @@ class Tester:
 
     def power_steps(self, c, logs):
         """The sequencer's step log against the expected order, with the time each step took."""
-        # The debug level's lines carry the function's name first, rail_on: P5V on
-        steps = [(t, m.group(1)) for t, msg in logs for m in [re.match(r"^(?:\w+: )?(\S+) on$", msg)] if m]
+        steps = step_gaps(logs)
         if not steps:
             self.report("FAIL", "power", "power on", "logged no steps, so the order is not checked: the sequencer's "
                         "debug log is off or lost; the board validation build compiles it in (CONFIG_APP_BOARD_TEST), "
                         "and over the network it needs an image built with "
                         "CONFIG_LOG_RUNTIME_DEFAULT_LEVEL=4, or --tty")
             return
-        names = [name for _, name in steps]
+        names = [name for name, _ in steps]
         if names != c.steps:
             self.report("FAIL", "power", "power on", f"logged the steps {', '.join(names)}; expected {', '.join(c.steps)}")
             return
-        t0 = steps[0][0]
-        gaps = ", ".join(f"{name} +{round((t - t0) * 1000)} ms" for t, name in steps)
+        gaps = ", ".join(f"{name} +{ms} ms" for name, ms in steps)
         self.report("PASS", "power", "power on", f"logged its {len(steps)} steps in order: {gaps}")
 
     async def power_pins(self, c, stage, reset, goods, outs):
@@ -2159,6 +3169,32 @@ class Tester:
             ok, text = judge(data[0], on)
             (said if ok else bad).append(f"{what} {text}")
         self.report("FAIL" if bad else "PASS", "power", "PMICs", f"{STAGE[stage]}: " + "; ".join(bad + said))
+
+    async def power_telemetry(self, c, stage):
+        """Read each PMIC reading the stage has, and judge it against its range for the stage."""
+        for g in c.pmic.telemetry:
+            if stage not in g.stages:
+                continue
+            what = f"{g.what}, {STAGE[stage]}"
+            try:
+                data = await self.sh.hexdump(f"i2c read {c.pmic.bus} {g.addr:02x} {g.reg} {g.count:x}")
+            except CheckError as e:
+                self.report("FAIL" if g.required else "INFO", "power", "telemetry", f"{what}: no answer ({e})")
+                continue
+            value = g.decode(data)
+            if value is None:
+                self.report("FAIL", "power", "telemetry", f"{what}: read {readable(data)}, not a reading")
+                continue
+            span = g.on if stage == "on" else g.off
+            seen = f"{what}: {value:.3f} {g.unit}" if abs(value) < 100 else f"{what}: {value:.1f} {g.unit}"
+            if span is None:
+                self.report("INFO", "power", "telemetry", seen)
+            elif span[0] <= value <= span[1]:
+                self.report("PASS", "power", "telemetry", f"{seen}, within {span[0]:g} to {span[1]:g}")
+            else:
+                soft = g.soft.get(stage)
+                self.report("INFO" if soft else "FAIL", "power", "telemetry",
+                            f"{seen}, wanting {span[0]:g} to {span[1]:g}" + (f" ({soft})" if soft else ""))
 
     async def power_fault(self, c):
         """Trip the fault from its far side: grounded first, since with no SoC the shifter's
@@ -2257,6 +3293,147 @@ class Tester:
         self.report("PASS", "power", f"{c.fault.signal} trip", f"{trip}, off {round((times[off] - times[trip]) * 1000)} ms later")
         return True
 
+    # The host rails on an oscilloscope, the operator reading it
+
+    async def scope(self, c):
+        await self.release()  # the sequence runs from nothing
+        state = await self.sh.value("power state")
+        if not state.endswith(": off"):
+            self.report("SKIP", "power", "scope", f"not tried: {state.lower()}; power the host off first")
+            return
+        # The idle pins as the board's power check reads them, the same reason to stop
+        power = next((p for table in BOARDS.values() if any(x is c for x in table) for p in table
+                      if isinstance(p, Power)), None)
+        if power is None:
+            self.report("SKIP", "power", "scope", "not tried: no power check on this board to read the idle pins by")
+            return
+        if not await self.power_pins(power, "idle", reset=1, goods=0, outs=0):
+            self.report("SKIP", "power", "scope", "not tried: the idle pins are wrong, and the rails must not ramp "
+                        "against a handshake that is already high")
+            return
+        ref, *others = c.probes
+        per_pass = max(1, self.scope_channels - 1)
+        groups = [others[i:i + per_pass] for i in range(0, len(others), per_pass)]
+        try:
+            for n, group in enumerate(groups, 1):
+                rails = [ref, *group]
+                probes = "; ".join(f"channel {i} on {net} at {where}" for i, (net, _, where) in enumerate(rails, 1))
+                if not await self.hands("power", "scope", f"Pass {n} of {len(groups)}: put {probes}; single shot, "
+                                        f"triggered on channel 1 rising at {ref[1] / 2:g} V, 200 ms a division; "
+                                        "then press Enter"):
+                    return
+                if not await self.scope_pass(c, rails, n):
+                    return
+        finally:
+            # Powered off whatever the passes did, as the power check does; already off, it says nothing
+            try:
+                out = await self.sh.run("power off", timeout=POWER_TIMEOUT)
+            except LinkLost:
+                raise
+            except CheckError as e:
+                out = [str(e)]
+            if out:
+                self.report("FAIL", "power", "power off", f"at the end: {' / '.join(out)}")
+
+    async def scope_pass(self, c, rails, n):
+        """One set of rails on the scope through power on, power off and the trip. Returns
+        whether the host is off and the next pass can go."""
+        what = f"rails (pass {n})"
+        logs = await self.power_logs(c, "power on")
+        if logs is None:
+            return False
+        steps = step_gaps(logs)
+        if steps:
+            self.report("INFO", "power", what, "the enables went " + ", ".join(f"{name} +{ms} ms" for name, ms in steps))
+        for net, nominal, where in rails if n == 1 else rails[1:]:  # the reference read once
+            volts = await self.scope_volts(what, net, nominal, c.tolerance)
+            if volts is None:
+                return False
+        seen = await self.seen("power", what, f"Did the rails rise in order, {c.order}, each once, with no dip or "
+                               f"overshoot past {c.tolerance:.0%}?")
+        if seen is None:
+            return False
+        self.report("PASS" if seen else "FAIL", "power", what,
+                    f"power on: the rails {'rise' if seen else 'do not rise'} in order, each once, within {c.tolerance:.0%}")
+        await self.scope_note(what, "power on")
+        if not await self.hands("power", what, "Re-arm the scope, triggered on channel 1 falling, then press Enter"):
+            return False
+        if await self.power_logs(c, "power off") is None:
+            return False
+        seen = await self.seen("power", what, f"Did every rail fall, {rails[0][0]} last, about 100 ms after the others, "
+                               "and none rise again?")
+        if seen is None:
+            return False
+        self.report("PASS" if seen else "FAIL", "power", what,
+                    f"power off: {'every rail falls, ' + rails[0][0] + ' last' if seen else 'the rails do not fall as they should'}")
+        await self.scope_note(what, "power off")
+        # The trip: the host on again, the fault's far side grounded first, as the power check does,
+        # since the shifter's pull-up holds it high and the sequencer acts on a rising edge alone
+        if not await self.hands("power", what, f"Move channel 1 to {c.trip}, the trigger on it rising at 0.9 V, 2 ms a "
+                                "division; then press Enter"):
+            return False
+        if await self.power_logs(c, "power on") is None:
+            return False
+        try:
+            # The prompt inside: the ground may be on when it is skipped or Ctrl-C ends it
+            if not await self.hands("power", what, f"Ground {c.trip}, then press Enter"):
+                return False
+            level = await self.sh.get(c.fault)
+            if level:
+                self.report("FAIL", "power", what, f"{c.fault.signal} reads 1 with its far side grounded: the drive "
+                            "does not reach it")
+                return False
+            state = await self.sh.value("power state")
+            if not state.endswith(": on"):
+                self.report("FAIL", "power", what, f"{state.lower()} once {c.fault.signal} is grounded: tripped on the way?")
+                return False
+            self.sh.take_logs()  # the trip's lines are those from here
+            if not await self.hands("power", what, "Re-arm the scope, single shot, then drive it to 1.8 V, then press "
+                                    "Enter"):
+                return False
+            off = await self.power_trip(c)
+            seen = await self.seen("power", what, f"Did the rails on channels 2 to {len(rails)} fall within a few "
+                                   f"milliseconds of the {c.fault.signal} edge?")
+            if seen is not None:
+                self.report("PASS" if seen else "FAIL", "power", what,
+                            f"trip: the rails {'fall' if seen else 'do not fall'} within milliseconds of {c.fault.signal}")
+                await self.scope_note(what, "the trip")
+            return off
+        finally:
+            # Not left on, as in the power check: the next pass and the checks after it power the host
+            # and the shifter's rails again, and the 1.8 V would feed an unpowered shifter meanwhile
+            await self.power_trip_off(c, what)
+
+    async def scope_volts(self, what, net, nominal, tolerance):
+        """The rail's settled voltage as the operator reads it off the scope, judged against its
+        nominal: the volts, 0 for a reading skipped, or None when the operator skips the check."""
+        low, high = nominal * (1 - tolerance), nominal * (1 + tolerance)
+        while True:
+            text = (await self.ask_line(f"  >> {net}: its settled voltage on the scope, in V [a number, Enter to skip "
+                                        "it, or s to skip the check] ")).strip().lower()
+            if text in ("s", "skip"):
+                self.report("SKIP", "power", what, f"{net} not read")
+                return None
+            if not text:
+                self.report("SKIP", "power", what, f"{net} not read")
+                return 0
+            try:
+                volts = float(text.rstrip("v").strip())
+                break
+            except ValueError:
+                print("  A number of volts, as 1.79")
+        if low <= volts <= high:
+            self.report("PASS", "power", what, f"{net} settles at {volts:g} V, {nominal:g} V nominal")
+        else:
+            self.report("FAIL", "power", what, f"{net} settles at {volts:g} V, outside {low:.3g} to {high:.3g} V")
+        return volts
+
+    async def scope_note(self, what, when):
+        """What the operator saw of the timing, kept as an INFO line when there is anything."""
+        note = (await self.ask_line(f"  >> Ramp times, order, or anything else seen at {when} [Enter for nothing] ")).strip()
+        if note:
+            self.report("INFO", "power", what, f"{when}, seen: {note}")
+
     # The card slot and the boot flash, through the BMC's writers: every job is typed in the shell, the
     # writes too, of test data that the BMC makes itself
 
@@ -2285,7 +3462,7 @@ class Tester:
             if not ok:
                 if ok is False:
                     self.off[cmd] = f"not run: {until}, as answered earlier in this run"
-                    self.report("SKIP", cmd, name, until)
+                    self.report("SKIP", cmd, name, f"not run: {until}")
                 return None
             self.may.add(cmd)
         self.sh.take_logs()  # what the BMC logs from here on is this check's
@@ -2724,21 +3901,37 @@ class Tester:
             self.report("FAIL", "reset", what, f"the BMC is up {up:.0f} s, longer than the {since:.0f} s since Enter: "
                         "not reset")
 
-    async def uptime(self):
-        """The BMC's uptime in seconds, from the kernel shell."""
-        line = await self.sh.value("kernel uptime")
-        m = UPTIME.match(line)
+    async def uptime(self, flush=True):
+        """The BMC's uptime in seconds, from the kernel shell; flush as Shell.run() takes it."""
+        out = await self.sh.run("kernel uptime", flush=flush)
+        m = UPTIME.match(out[0]) if len(out) == 1 else None
         if m is None:
-            raise CheckError(f"kernel uptime: {line}")
+            raise CheckError(f"kernel uptime: {' / '.join(out) or 'no answer'}")
         return int(m.group(1)) / 1000
+
+    def missing(self, check):
+        """Why a check whose far end is a device on this machine cannot run without it: said before
+        the rails are held for nothing. The check's own method says the same when called."""
+        key = f"{getattr(check, 'route', '')}/{getattr(check, 'console', '')}"
+        if isinstance(check, UartFar) and key not in self.far_ttys:
+            return f"needs --far-tty {key}=DEV, {check.port}"
+        if isinstance(check, UartPath) and key not in self.far_ttys and self.ask is None:
+            return f"needs --far-tty {key}=DEV, {check.port}, or someone with a terminal on it"
+        if isinstance(check, I2cFar) and check.bus not in self.far_i2c:
+            return f"needs --far-i2c {check.bus}=URL, {check.where}"
+        return None
 
     async def run(self, check):
         kind = KIND_OF[type(check)]
         method = METHOD.get(type(check), kind)
         try:
             rail = getattr(check, "rails", "")
-            if self.ask is None and isinstance(check, HANDS_ONLY):
+            if self.ask is None and isinstance(check, HANDS_ONLY) and not self.unattended(check):
                 self.report("SKIP", kind, describe(check), "needs hands")  # before it touches anything
+                return
+            missing = self.missing(check)
+            if missing:
+                self.report("SKIP", kind, describe(check), missing)
                 return
             if rail and not await self.hold(rail):
                 self.report("SKIP", kind, describe(check), f"needs the rails held up to {rail}")
@@ -2756,20 +3949,48 @@ class Tester:
 
 
 # The checks that are all the operator's doing: with no operator, --batch, they ask for nothing
-HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, EepromWrite, JtagLoop, JtagPath, UartLoop, UartCross, UartPath,
-              Reset, CardDetect)
+# One whose far end is a device named on the command line runs without them: Tester.unattended()
+HANDS_ONLY = (Switch, Drive, Watch, Bench, Loop, External, EepromWrite, JtagLoop, UartLoop, UartCross, Scope, Reset,
+              CardDetect, I2cLoop, I2cLoopTarget)
 
-KIND_OF = {Read: "read", Sensor: "sensor", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
+KIND_OF = {Read: "read", Sensor: "sensor", Hse: "clock", Lse: "clock", MuxLines: "mux", Switch: "switch", Drive: "drive", Watch: "drive", Bench: "drive",
            Loop: "loop", External: "external",
-           I2cBus: "i2c", I2cAlert: "i2c", Eeprom: "eeprom", EepromWrite: "eeprom", JtagLoop: "jtag", JtagPath: "jtag",
+           I2cBus: "i2c", I2cAlert: "i2c", I2cFar: "i2c", Eeprom: "eeprom", EepromWrite: "eeprom", JtagLoop: "jtag",
            UartLoop: "uart",
-           UartCross: "uart", UartPath: "uart", Power: "power", Reset: "reset",
-           CardProbe: "sd", CardDetect: "sd", CardWrite: "sd", FlashProbe: "nor", FlashWrite: "nor"}
+           UartCross: "uart", UartPath: "uart", UartFar: "uart", Power: "power", Scope: "power", Reset: "reset",
+           CardProbe: "sd", CardDetect: "sd", CardWrite: "sd", FlashProbe: "nor", FlashWrite: "nor", I2cLoop: "i2c",
+           I2cLoopTarget: "i2c"}
 # The Tester method that runs a check, where it is not the group's name
-METHOD = {MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", EepromWrite: "eeprom_write",
-          JtagPath: "jtag_path", UartCross: "uart_cross", UartPath: "uart_path",
-          CardProbe: "card_probe", CardDetect: "card_detect", CardWrite: "card_write", FlashProbe: "flash_probe",
-          FlashWrite: "flash_write"}
+METHOD = {Hse: "hse", Lse: "lse", MuxLines: "mux_lines", Watch: "watch", Bench: "bench", I2cAlert: "i2c_alert", I2cFar: "i2c_far",
+          EepromWrite: "eeprom_write", Scope: "scope", UartCross: "uart_cross", UartPath: "uart_path",
+          UartFar: "uart_far", CardProbe: "card_probe", CardDetect: "card_detect", CardWrite: "card_write",
+          FlashProbe: "flash_probe", FlashWrite: "flash_write", I2cLoop: "i2c_loop",
+          I2cLoopTarget: "i2c_loop_target"}
+
+
+def ntp_said():
+    """What this computer's clock is worth, which the HSE check is against: NTP's word through
+    timedatectl as a sentence and a space, or nothing where it cannot say."""
+    try:
+        sync = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
+                              text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if sync == "yes":
+        return "This computer's clock is NTP-synchronised. "
+    if sync == "no":
+        return "This computer's clock is not NTP-synchronised, and may be tens of ppm off itself. "
+    return ""
+
+
+def ppm_num(ppm):
+    """A ppm figure as the clock checks give it: whole, or to a tenth below 10."""
+    return f"{ppm:.0f}" if ppm >= 10 else f"{ppm:.1f}"
+
+
+def ppm_off(ppm):
+    """An error in ppm in words: 0.3 ppm fast."""
+    return f"{ppm_num(abs(ppm))} ppm {'slow' if ppm < 0 else 'fast'}"
 
 
 def connect(link):
@@ -2790,6 +4011,10 @@ def title(check):
         return f"input {named(check.pin)}{pull}, " + ("reported" if check.expect is None else f"expected {check.expect}")
     if isinstance(check, Sensor):
         return f"sensor {check.name}"
+    if isinstance(check, Hse):
+        return f"crystal {check.name} against this computer's clock"
+    if isinstance(check, Lse):
+        return f"LSE crystal {check.name} started and measured"
     if isinstance(check, MuxLines):
         return f"mux {check.mux} select lines"
     if isinstance(check, Switch):
@@ -2801,31 +4026,39 @@ def title(check):
     if isinstance(check, Bench):
         return check.name
     if isinstance(check, Loop):
-        return f"GPIO {named(check.a)} and {named(check.b)} connected"
+        return f"GPIO {named(check.a)} and {named(check.b)} connected" + (f" {check.via}" if check.via else "")
     if isinstance(check, External):
         return f"input {named(check.pin)} driven from {check.bridge}"
     if isinstance(check, I2cBus):
         return f"I2C bus {check.bus} ({check.name})"
     if isinstance(check, I2cAlert):
         return f"{check.name} alert on {named(check.pin)}"
+    if isinstance(check, I2cFar):
+        return f"I2C bus {check.bus} ({check.name}) from its far end"
+    if isinstance(check, I2cLoop):
+        return f"I2C bus {check.scan.bus} ({check.scan.name}) looped"
+    if isinstance(check, I2cLoopTarget):
+        return f"I2C bus {check.bus} ({check.name}) looped to the BMC's target on {check.target_bus}"
     if isinstance(check, Eeprom):
         return f"EEPROM {check.dev} ({check.name}) read at both ends"
     if isinstance(check, EepromWrite):
         return f"EEPROM {check.dev} ({check.name}) last 4 bytes written and made blank again"
     if isinstance(check, JtagLoop):
         return f"JTAG chain {check.chain} looped"
-    if isinstance(check, JtagPath):
-        return f"JTAG chain {check.chain} by {check.route}"
     if isinstance(check, UartLoop):
         return f"console {check.console} looped"
     if isinstance(check, UartCross):
         return f"consoles {check.a} and {check.b} connected"
     if isinstance(check, UartPath):
         return f"console {check.console} by {check.route}"
+    if isinstance(check, UartFar):
+        return f"console {check.console} with a tty at its far end"
     if isinstance(check, Reset):
         return f"reset button {check.button}"
     if isinstance(check, Power):
         return f"{check.name} on and off"
+    if isinstance(check, Scope):
+        return f"{check.name} on the scope"
     if isinstance(check, CardProbe):
         return f"SD slot {check.name} card probed"
     if isinstance(check, CardDetect):
@@ -2861,17 +4094,28 @@ def steps(check):
     elif isinstance(check, Watch):
         out.append(f"Watch {check.where}")
     elif isinstance(check, Bench):
-        out.append(check.do)
+        out.append(check.do if not check.channel else f"{check.do}, or name the channel with --ftdi {check.channel}=URL "
+                   "and it is driven from here")
         out.append(f"Answer: {check.question}")
     elif isinstance(check, Loop):
         out.append(f"Leave {check.ends[0]} and {check.ends[1]} not connected until asked")
         out.append(f"{connect(check.ends)} when asked")
+        if check.idle is not None:
+            out.append("Take the connection off when asked")
     elif isinstance(check, External):
         out.append(f"Leave {check.where} undriven until asked")
-        out.append(f"Drive {check.where} when asked, {check.how}")
+        out.append(f"Drive {check.where} when asked, {check.how}, or name the channel with --ftdi {check.channel}=URL "
+                   "and it is driven from here")
     elif isinstance(check, I2cBus):
         if check.need:
             out.append(f"Answer whether {check.need}")
+    elif isinstance(check, (I2cLoop, I2cLoopTarget)):
+        out.append(f"{check.setup} when asked")
+        out.append(f"{check.restore} when asked")
+    elif isinstance(check, I2cFar):
+        out.append(f"Connect {check.where}")
+        out.append(f"Name it with --far-i2c {check.bus}=URL")
+        out.append("Take the master off once the check has ended, before the next one wires the same pins")
     elif isinstance(check, EepromWrite):
         out.append("Answer whether its last 4 bytes may be written: a marker, read back, and ff again; n leaves them "
                    "as they are")
@@ -2882,10 +4126,10 @@ def steps(check):
             out.append(f"{connect((far, check.tdo))} when asked" if on is None else
                        f"Disconnect {on} and connect {far} to {check.tdo} when asked")
             on = far
-    elif isinstance(check, JtagPath):
-        out.append(f"{connect(check.link)}, no other line on TDO")
-        out.append(f"Drive TDI high, then low, from the SoC-side bridge when asked: {check.how}")
-        out.append("Answer whether TDO followed")
+        if check.usb:
+            out.append(f"Name {check.usb.where} with --ftdi {check.usb.channel}=URL for each line to be driven from it "
+                       f"through {check.usb.mux} on {check.usb.route} too, or drive TDI from it when asked, {check.usb.how}, "
+                       "and answer whether TDO followed")
     elif isinstance(check, UartLoop):
         out.append(connect(check.link))
     elif isinstance(check, UartCross):
@@ -2895,6 +4139,11 @@ def steps(check):
         out.append(f"Plug in {check.port}")
         out.append(f"Name that tty with --far-tty {check.route}/{check.console}=DEV and leave it free, or open it in a "
                    f"terminal at {check.baud} baud with local echo off and answer the prompts")
+    elif isinstance(check, UartFar):
+        out.append("Take the loop's wire off the console's pads first: the tty drives one of them")
+        out.append(f"Connect {check.port}")
+        out.append("Take the tty off the pads once the check has ended, before the next one wires them")
+        out.append(f"Name that tty with --far-tty {check.route}/{check.console}=DEV and leave it free")
     elif isinstance(check, Reset):
         out.append(f"Press {button(check.button, check.looks)} when asked, within {RESET_WAIT} s")
     elif isinstance(check, Power):
@@ -2907,10 +4156,17 @@ def steps(check):
             out.append(f"Measure {where} when asked: {want}")
         out.append(f"Ground {check.trip} when asked")
         out.append("Drive it to 1.8 V when asked")
+    elif isinstance(check, Scope):
+        ref, *others = check.probes
+        out.append("Turn 12 V on")
+        out.append("Put J17 at 2-5")
+        out.append("Leave the socket empty, or fit a SoC meant to run")
+        out.append(f"Put the scope's channel 1 on {ref[0]} at {ref[2]}, the trigger, and its other channels on the "
+                   f"rails each pass names (--scope-channels says how many): " +
+                   ", ".join(f"{net} at {where}" for net, _, where in others))
+        out.append("Read each rail's settled voltage off the scope when asked, and say whether the rails rose and fell in order")
+        out.append(f"Move channel 1 to {check.trip} for each pass's trip, ground it and drive it to 1.8 V when asked")
     elif isinstance(check, (CardProbe, CardDetect, CardWrite)):
-        out.append('Have the answers to questions 1 and 2 of docs/sd-slt.md, "Questions to ask first": each job powers '
-                   "part of the host with the SoC in reset, and the first probe leaves the MCU's pull-ups on the "
-                   "card's lines until the BMC is reset")
         if isinstance(check, CardProbe):
             out.append(f"Fit a card in slot {check.name} before you answer: the slot has no power then, and this "
                        "check writes nothing")
@@ -2920,20 +4176,10 @@ def steps(check):
         else:
             out.append(f"Have a card of {check.mib} MiB or more in slot {check.name}: EVERYTHING ON IT IS OVERWRITTEN "
                        "with test data")
-            out.append(f"Type yes when asked: six patterns of a megabyte, then {check.mib} MiB, about two minutes at "
-                       "the rates of the stand-in of docs/sd-nucleo.md")
-    elif isinstance(check, (FlashProbe, FlashWrite)):
-        out.append('Have the answers to questions 1 and 2 of docs/nor-slt.md, "Questions to ask first": from its first '
-                   "probe on, the BMC drives the flash's write-protect pin low and its reset pin high whenever it "
-                   "has the flash")
-        out.append("If a SoC has run since the board got its power, answer n when asked, cycle the board's power "
-                   "after this run and take this check in a run of its own, --only nor: the flash may not answer the "
-                   "BMC otherwise")
-        if isinstance(check, FlashWrite):
-            out.append("Have the host's boot images at hand: THE WHOLE FLASH IS OVERWRITTEN, and left blank")
-            out.append("Type yes when asked: four passes over every sector, about twelve minutes at the rates of the "
-                       "stand-in of docs/nor-nucleo.md")
-            out.append("Keep the host off afterwards until the boot images are written")
+            out.append(f"Type yes when asked: six patterns of a megabyte, then {check.mib} MiB, about two minutes")
+    elif isinstance(check, FlashWrite):
+        out.append("THE WHOLE FLASH IS OVERWRITTEN, and left blank")
+        out.append("Type yes when asked: four passes over every sector, about twelve minutes")
     return out
 
 
@@ -2952,18 +4198,24 @@ def describe(check):
         return f"{check.a} and {check.b}"
     if isinstance(check, UartPath):
         return f"{check.console} by {check.route}"
-    if isinstance(check, JtagPath):
-        return f"{check.chain} by {check.route}"
+    if isinstance(check, UartFar):
+        return f"{check.console} and its far tty"
     if isinstance(check, Switch):
         return f"{check.name} ({check.mux} mux)"
-    if isinstance(check, (I2cBus, I2cAlert)):
+    if isinstance(check, (I2cBus, I2cAlert, I2cFar)):
         return check.bus
     if isinstance(check, (Eeprom, EepromWrite)):
         return check.dev
     if isinstance(check, Power):
         return "power"
+    if isinstance(check, Scope):
+        return "scope"
     if isinstance(check, Reset):
         return f"{check.button} ({check.signal})"
+    if isinstance(check, I2cLoop):
+        return check.scan.bus
+    if isinstance(check, I2cLoopTarget):
+        return check.bus
     if hasattr(check, "pin"):
         return check.pin.name
     for attr in ("name", "mux", "bus", "chain", "console"):
@@ -2976,7 +4228,10 @@ def describe(check):
 # The boards. Pins are the MCU's; the signal names are the schematics'.
 
 # The SLT's console UARTs at the 1.8 V pins of their shifter U89, where they are looped: the
-# socket's contacts are out of reach at the bench, and the 1.8 V nets have no other pad (sheet 48)
+# socket's contacts are out of reach at the bench, and the 1.8 V nets have no other pad (sheet 48).
+# Each is named from the SoC's side: its TX, which U89 takes in toward the MCU's RX, then its RX,
+# which U89 drives from the MCU's TX. A tty standing in for the SoC sends on the first and listens
+# on the second
 HOST_PADS = ("U89 pin 5 (UART1_TXD_1V8)", "U89 pin 7 (UART1_RXD_1V8)")
 RCPU_PADS = ("U89 pin 4 (UART0_TXD_1V8)", "U89 pin 6 (UART0_RXD_1V8)")
 # The rail the power sequence is held up to, the host in reset, for the checks that need DVDD_1V8,
@@ -2987,6 +4242,10 @@ HOLD3 = "MPM54304_EN"
 # are for the host off, slot S2 empty and nothing on the headers: the SoC-side shifters are unpowered
 # then, so the lines through them say nothing until the host rails are up.
 ATLANTIS_SLT = [
+    # First: Y12, the 8 MHz HSE crystal, which every time and frequency the BMC measures is against,
+    # against this computer's clock; then Y13, 32.768 kHz, against Y12
+    Hse("Y12 (HSE)", 50),
+    Lse("Y13", 100),
     Read(Pin("PD10", "STM32_ID0"), 0, "board ID strap, low on the SLT"),
     Read(Pin("PD11", "STM32_ID1"), 0, "board ID strap, low on the SLT"),
     Read(Pin("PD3", "Sensor_ALERT"), 0, "TMP117 alert, active low, 4.7K pull-up: 0 is no alert", flags="l"),
@@ -3042,14 +4301,15 @@ ATLANTIS_SLT = [
     # The USB bridges' spare lines, from the computer on their USB. Both are FT4232Hs and the lines are on
     # channel A of each, beside the SoC JTAG0 lines and SYS_RSTN (U73) or the MCU's SWD lines (U42),
     # so drive them in pyftdi's bitbang mode, which makes outputs of the chosen bits alone, never in
-    # MPSSE mode, which takes ADBUS0-3 as well. With the bridge's serial number in the URL, or one
-    # bridge plugged in:
+    # MPSSE mode, which takes ADBUS0-3 as well. The script does so itself with the channel named,
+    # --ftdi U73A=ftdi://ftdi:4232h:SERIAL/1; by hand, with the bridge's serial number in the URL,
+    # or one bridge plugged in:
     #   python3 -c "from pyftdi.gpio import GpioAsyncController as G; g = G();
     #               g.configure('ftdi://ftdi:4232h/1', direction=0xc0); g.write(0x40)"
-    External(Pin("PF3", "FT4232_GPIO2"), "the SoC-side bridge", "U73 channel A ADBUS6 (J71)", "bit 6 in pyftdi"),
-    External(Pin("PF4", "FT4232_GPIO3"), "the SoC-side bridge", "U73 channel A ADBUS7 (J71)", "bit 7 in pyftdi"),
+    External(Pin("PF3", "FT4232_GPIO2"), "the SoC-side bridge", "U73 channel A ADBUS6 (J71)", "bit 6 in pyftdi", "U73A", 6),
+    External(Pin("PF4", "FT4232_GPIO3"), "the SoC-side bridge", "U73 channel A ADBUS7 (J71)", "bit 7 in pyftdi", "U73A", 7),
     External(Pin("PC0", "FT232_GPIO"), "the STM32-side bridge", "U42 channel A ADBUS5 (J39)",
-             "bit 5 in pyftdi, direction 0x20"),
+             "bit 5 in pyftdi, direction 0x20", "U42A", 5),
     # The buses, by the MCU's peripheral: I2C6 is i2c2, the SoC link I2C2 is i2c1, the PMIC bus I2C5 is i2c4
     I2cBus("i2c2", "I2C6", {0x49: "TMP117 U41", 0x56: "M24M01 U24", 0x57: "M24M01 upper half"}, [
         ("TMP117 device ID", 0x49, "0f", 2, tmp117_id),
@@ -3070,15 +4330,49 @@ ATLANTIS_SLT = [
     I2cBus("i2c1", "I2C2 to the SoC through U67", {}),
     # The PMICs run from 12 V and P3V3, so they answer with the host off. The MPM54304's registers
     # reset only on its input UVLO; whether the TPS62868s answer with their enables low is not known.
-    I2cBus("i2c4", "I2C5, the PMIC bus", {0x68: "MPM54304 U53"}, [
+    # The VCORE pair answers at 0x0D, the stack's common address, U22's 22.1K strap through J23 1-2,
+    # and U2, the secondary, at 0x1D, its own address from R172's 0R (sheet 41; the TPS546E25
+    # datasheet's Table 6-4 pairs these for two phases, Tables 6-5 and 6-6 give the addresses)
+    I2cBus("i2c4", "I2C5, the PMIC bus", {0x68: "MPM54304 U53", 0x0d: "TPS546E25 U22, the VCORE stack (J23 1-2)",
+                                          0x1d: "TPS546E25 U2, the VCORE secondary"}, [
         ("MPM54304 vendor ID", 0x68, "13", 1, mpm54304_vendor),
         ("MPM54304 MTP code", 0x68, "0f", 1, mpm54304_mtp),
         ("MPM54304 status", 0x68, "12", 1, judged(mpm54304_status)),
         ("TPS628681 status", 0x49, "05", 1, judged(tps62868_status)),
         ("TPS628682 status", 0x41, "05", 1, judged(tps62868_status)),
-        ("TPS546E25 STATUS_BYTE", 0x0d, "78", 1, readable),  # PMBus; 0x0d is hardware.rst's reading of the ADDR pins
+        ("TPS546E25 U22 status", 0x0d, "78", 1, judged(tps546_status)),
+        ("TPS546E25 U2 status", 0x1d, "78", 1, judged(tps546_secondary)),
+        # The bucks' set-up from their registers, which the MTP loads at the input's UVLO: the -0001
+        # part sets each output with its divider against FB at 0.6 V (sheet 43: R714/R715 24K/12K,
+        # R818/R819 68K/15K, R820/R821 24K/12K, R716/R717 12K/36K)
+        ("MPM54304 enables", 0x68, "0c", 1, mpm54304_enables),
+        ("MPM54304 frequency", 0x68, "0d", 1, mpm54304_freq),
+        ("MPM54304 GPIO pin", 0x68, "0e", 1, mpm54304_gpio),
+        ("MPM54304 MTP revision", 0x68, "10", 1, mpm54304_mtp_rev),
+        ("MPM54304 buck 1 (DVDD_1V8) limit", 0x68, "01", 1, mpm54304_limit(1)),
+        ("MPM54304 buck 1 (DVDD_1V8) reference", 0x68, "02", 1, mpm54304_ref(1 + 24 / 12)),
+        ("MPM54304 buck 2 (DVDD_3V3) limit", 0x68, "04", 1, mpm54304_limit(2)),
+        ("MPM54304 buck 2 (DVDD_3V3) reference", 0x68, "05", 1, mpm54304_ref(1 + 68 / 15)),
+        ("MPM54304 buck 3 (AVDD_1V8) limit", 0x68, "07", 1, mpm54304_limit(3)),
+        ("MPM54304 buck 3 (AVDD_1V8) reference", 0x68, "08", 1, mpm54304_ref(1 + 24 / 12)),
+        ("MPM54304 buck 4 (AVDD_0V8) limit", 0x68, "0a", 1, mpm54304_limit(4)),
+        ("MPM54304 buck 4 (AVDD_0V8) reference", 0x68, "0b", 1, mpm54304_ref(1 + 12 / 36)),
+        # The VCORE pair's identities, their PMBus, the voltage format the power group's readings are
+        # decoded with, and where each sits in the stack; block reads are read as their count byte
+        # and the bytes after it. The TPS62868s answer only enabled, so they are read in the power group
+        ("TPS546E25 U22 IC_DEVICE_ID", 0x0d, "ad", 7, tps546_device_id),
+        ("TPS546E25 U22 MFR_ID", 0x0d, "99", 3, tps546_mfr_id),
+        ("TPS546E25 U22 IC_DEVICE_REV", 0x0d, "ae", 2, tps546_device_rev),
+        ("TPS546E25 U22 PMBUS_REVISION", 0x0d, "98", 1, pmbus_revision),
+        ("TPS546E25 U22 VOUT_MODE", 0x0d, "20", 1, tps546_vout_mode),
+        ("TPS546E25 U22 PHASE", 0x0d, "04", 1, tps546_phase(0)),
+        ("TPS546E25 U22 STACK_CONFIG", 0x0d, "d6", 1, tps546_stack(0)),
+        ("TPS546E25 U2 IC_DEVICE_ID", 0x1d, "ad", 7, tps546_device_id),
+        ("TPS546E25 U2 IC_DEVICE_REV", 0x1d, "ae", 2, tps546_device_rev),
+        ("TPS546E25 U2 PHASE", 0x1d, "04", 1, tps546_phase(1)),
+        ("TPS546E25 U2 STACK_CONFIG", 0x1d, "d6", 1, tps546_stack(1)),
     ], need="J67 and J68 are jumpered 1-2, the MCU on the PMIC bus",
-        maybe={0x49: "TPS628681 U51", 0x41: "TPS628682 U52", 0x0d: "TPS546E25 U22, the VCORE primary"},
+        maybe={0x49: "TPS628681 U51", 0x41: "TPS628682 U52"},
         speeds=I2C_SPEEDS, speed=1),  # the PMICs take 3.4 MHz, the bus runs at 100 kHz
     # From here the rails are held to step 3, the host in reset: DVDD_1V8 for the shifters to the SoC
     # side, DVDD_3V3 for the SD slot. The PMIC bus above is read before, with its bucks off.
@@ -3087,15 +4381,52 @@ ATLANTIS_SLT = [
     Drive(Pin("PG5", "SYS_RSTN_3V3"), "the x16 slot PERST# (J81 fitted, J51 open) or U100's input, with J71 "
           "unplugged", owned=True, high="low", low="high", rails=HOLD3),
     # The bridge's half of the reset: U73 ADBUS4, FT4232_SYS_RSTN_3V3, is OR'd with PG5 into Q1, so with
-    # PG5 low it alone puts the SoC in reset. Driven in pyftdi's bitbang mode, bit 4
+    # PG5 low it alone puts the SoC in reset. Driven in pyftdi's bitbang mode, bit 4, by the script
+    # with --ftdi U73A or by the operator
     Bench("SYS_RSTN from U73", "Drive the SoC-side bridge's SYS_RSTN line, U73 channel A ADBUS4, high "
           "(pyftdi direction 0x10, write 0x10)", "is SYS_RSTN low at R533, Q1's drain (sheet 8)?",
-          pin=Pin("PG5", "SYS_RSTN_3V3"), level=0, rails=HOLD3),
+          pin=Pin("PG5", "SYS_RSTN_3V3"), level=0, rails=HOLD3, channel="U73A", bit=4),
     Read(Pin("PG0", "TJ_MAX_3V3"), 1, "U61's pull-up with no SoC driving it, DVDD_1V8 up", rails=HOLD3),
     Read(Pin("PA8", "SDIO0_DET"), None, "S1 card detect, 1 is a card, its pull-up on DVDD_3V3", flags="l", rails=HOLD3),
     Read(Pin("PA9", "SDIO1_DET"), None, "S2 card detect, 1 is a card, its pull-up on DVDD_3V3", flags="l", rails=HOLD3),
-    Drive(Pin("PA3", "GPIO2_3V3"), "U67 pin 8 (GPIO2), the SoC side of its shifter", rails=HOLD3),
-    Drive(Pin("PA4", "GPIO8_3V3"), "U67 pin 9 (GPIO8), the SoC side of its shifter", rails=HOLD3),
+    # The SoC GPIOs through their shifters, in pairs on adjacent channels, wired together on the SoC
+    # side: each driven from the MCU and read back through the other channel, both ways, so both
+    # directions of all four channels. The TXS0108Es' own pull-ups hold both sides high when
+    # nothing drives them, once OE is up on DVDD_1V8 (sheet 46), stronger than the MCU's pulls
+    Loop(Pin("PA3", "GPIO2_3V3"), Pin("PA4", "GPIO8_3V3"), ("U67 pin 8 (GPIO2)", "U67 pin 9 (GPIO8)"),
+         idle=1, via="through U67", rails=HOLD3),
+    Loop(Pin("PD1", "GPIO11_3V3"), Pin("PD0", "GPIO12_3V3"), ("U61 pin 5 (GPIO11)", "U61 pin 6 (GPIO12)"),
+         idle=1, via="through U61", rails=HOLD3),
+    # The SoC link from the SoC's side of U67, the BMC answering as the test build's EEPROM: the
+    # scan above finds nothing on it, which says nothing of the lines. The master must be at
+    # 1.8 V, DVDD_1V8 being U67's supply there, and honour clock stretching: an FT232H with its
+    # VCCIO at 1.8 V, AD0 to SCL, AD1 and AD2 to SDA, AD7 to SCL
+    I2cFar("i2c1", "I2C2 to the SoC through U67", "i2c1_target", 0x50,
+           "an I2C master at 1.8 V on the SoC side of U67: SCL to U67 pin 1 (I2C2_SCL_1V8), SDA to U67 pin 3 "
+           "(I2C2_SDA_1V8), ground to ground, an FT232H with VCCIO at 1.8 V and AD7 wired to SCL", rails=HOLD3),
+    # The same link with nothing off the board: wired on U67's SoC side to the SoC's I2C4, which J67 and
+    # J68 at 2-3 put on the PMIC bus, so the MCU's I2C1 finds the PMICs through both of the SoC's I2C
+    # paths, two TXS0108E channels in series on each line. At 2-3 the bus's only pull-ups are U67's
+    # own, as the SoC will have them; at the devicetree's 100 kHz alone. The bucks are on, the rails held
+    I2cLoop(I2cBus("i2c1", "I2C2 to the SoC through U67, to the PMIC bus",
+                   {0x68: "MPM54304 U53", 0x0d: "TPS546E25 U22, the VCORE stack",
+                    0x1d: "TPS546E25 U2, the VCORE secondary"}, [
+                       ("MPM54304 vendor ID", 0x68, "13", 1, mpm54304_vendor),
+                       ("MPM54304 MTP code", 0x68, "0f", 1, mpm54304_mtp),
+                   ], maybe={0x49: "TPS628681 U51", 0x41: "TPS628682 U52"}),
+            "Move J67 and J68 to 2-3, the SoC's I2C4 on the PMIC bus, and wire U67 pin 1 (I2C2_SCL_1V8) to U67 pin 4 "
+            "(I2C4_SCL_1V8) and U67 pin 3 (I2C2_SDA_1V8) to U67 pin 5 (I2C4_SDA_1V8)",
+            "Take the wires off U67 and put J67 and J68 back to 1-2, the MCU on the PMIC bus", rails=HOLD3),
+    # The same link the other way, the BMC its target, as the host-control protocol has it: the MCU's
+    # I2C5 reaches U67's I2C4 channels with J67 and J68 wired pin 1 to pin 3, the PMIC bus on pin 2
+    # left out, and the same two wires take it to I2C2 and back to the MCU's I2C1, where the BMC
+    # answers as the test build's EEPROM. Two TXS0108E channels in series on each line; at 100 kHz
+    I2cLoopTarget("i2c4", "I2C5, through U67 to I2C2 and the SoC link", "i2c1", "i2c1_target", 0x50,
+                  "Take the jumpers off J67 and J68 and wire pin 1 to pin 3 on each, the MCU's I2C5 to the SoC's "
+                  "I2C4, and wire U67 pin 1 (I2C2_SCL_1V8) to U67 pin 4 (I2C4_SCL_1V8) and U67 pin 3 (I2C2_SDA_1V8) "
+                  "to U67 pin 5 (I2C4_SDA_1V8)",
+                  "Take the wires off U67 and off J67 and J68, and put J67 and J68's jumpers back at 1-2, the MCU on "
+                  "the PMIC bus", rails=HOLD3),
     # U20 on SD slot S2, wired like the boot flash's, runs on DVDD_3V3: its select pins are not driven
     # high into it unpowered
     MuxLines("SD", [Pin("PG3", "SDIO_MUX_IN1"), Pin("PG4", "SDIO_MUX_IN2"), Pin("PE8", "SDIO_MUX_EN", low=True)],
@@ -3104,11 +4435,13 @@ ATLANTIS_SLT = [
     # through their muxes and the shifters U77 and U64, TDO back through U88; the console UARTs through
     # the UART mux and U89. The STM32's USART3 is the SoC's UART1, the Host console, and USART2 is
     # UART0, the RCPU console. The shifters are TSSOP-16s, 0.65 mm pitch: a micro-grabber a pin.
-    # Each chain's loop, TDI last so that it is left on TDO, then its usb route with that: the
-    # bridge U73 driving TDI and reading TDO at the same pads, in pyftdi's bitbang mode as the
-    # external checks are, which drives the chosen bits alone; its channel A is JTAG0 with SYS_RSTN
-    # on ADBUS4, channel B JTAG1 with the 12 V eFuse's disable on BDBUS7, both to be left inputs,
-    # so the direction is 0x02, TDI, and no more:
+    # Each chain's loop, and through each connection its USB route as well: the bridge U73 driving
+    # the line and reading TDO at the same pads, in pyftdi's bitbang mode as the external checks
+    # are, which drives the chosen bit alone. Its channel A is JTAG0, TCK0 ADBUS0, TDI0 ADBUS1,
+    # TDO0 ADBUS2, TMS0 ADBUS3 and TRST0 ADBUS5 (sheet 55), with SYS_RSTN on ADBUS4; channel B is
+    # JTAG1, the same bits 0 to 3 and no TRST, with the 12 V eFuse's disable on BDBUS7: both of
+    # those are left inputs. The script drives the lines with --ftdi U73A=URL and U73B=URL; by
+    # hand TDI, the last line, is left on TDO, and the direction is 0x02, TDI, and no more:
     #   python3 -c "from pyftdi.gpio import GpioAsyncController as G; g = G();
     #               g.configure('ftdi://ftdi:4232h/1', direction=0x02); g.write(2);
     #               print(g.read() >> 2 & 1); g.write(0); print(g.read() >> 2 & 1)"
@@ -3116,28 +4449,35 @@ ATLANTIS_SLT = [
                          ("tms", Pin("PG9", "STM32_JTAG1_TMS"), "U77 pin 6 (ASC_JTGTMS)"),
                          ("trst", Pin("PG13", "STM32_JTAG1_TRST"), "U77 pin 7 (ASC_JTGTRSTN)"),
                          ("tdi", Pin("PG11", "STM32_JTAG1_TDI"), "U77 pin 5 (ASC_JTGTDI)")],
-             tdo="U88 pin 5 (ASC_JTGTDO)", rails=HOLD3),
-    JtagPath("Ascalon", "JTAG-Ascalon", ("U77 pin 5 (ASC_JTGTDI)", "U88 pin 5 (ASC_JTGTDO)"),
-             "U73 channel B, ftdi://ftdi:4232h/2, TDI BDBUS1 as direction 0x02 and TDO bit 2, BDBUS7 left an input",
-             rails=HOLD3),
+             tdo="U88 pin 5 (ASC_JTGTDO)", rails=HOLD3,
+             usb=JtagUsb("JTAG-Ascalon", "U73B", {"tck": 0, "tdi": 1, "tdo": 2, "tms": 3}, "U73 channel B (J71)",
+                         "U73 channel B, ftdi://ftdi:4232h/2, TDI BDBUS1 as direction 0x02 and TDO bit 2, BDBUS7 "
+                         "left an input")),
     JtagLoop("RCPU", [("tck", Pin("PF12", "STM32_JTAG0_TCK"), "U64 pin 4 (JTAG_TCK_SOC_1V8)"),
                       ("tms", Pin("PF11", "STM32_JTAG0_TMS"), "U64 pin 6 (JTAG_TMS_SOC_1V8)"),
                       ("trst", Pin("PF15", "STM32_JTAG0_TRST"), "U64 pin 7 (JTAG_TRSTN_SOC_1V8)"),
                       ("tdi", Pin("PF13", "STM32_JTAG0_TDI"), "U64 pin 5 (JTAG_TDI_SOC_1V8)")],
-             tdo="U88 pin 4 (JTAG_TDO_SOC_1V8)", rails=HOLD3),
-    JtagPath("RCPU", "JTAG-RCPU", ("U64 pin 5 (JTAG_TDI_SOC_1V8)", "U88 pin 4 (JTAG_TDO_SOC_1V8)"),
-             "U73 channel A, ftdi://ftdi:4232h/1, TDI ADBUS1 as direction 0x02 and TDO bit 2", rails=HOLD3),
-    # Each console's loop, then the same loop with the UART mux on its other routes, the near end
+             tdo="U88 pin 4 (JTAG_TDO_SOC_1V8)", rails=HOLD3,
+             usb=JtagUsb("JTAG-RCPU", "U73A", {"tck": 0, "tdi": 1, "tdo": 2, "tms": 3, "trst": 5}, "U73 channel A (J71)",
+                         "U73 channel A, ftdi://ftdi:4232h/1, TDI ADBUS1 as direction 0x02 and TDO bit 2")),
+    # Each console's loop, then a tty at the same pads instead of the loop, each direction on its own,
+    # then the loop again with the UART mux on its other routes, the near end
     # then a tty on this machine: the SoC-side bridge U73's channels C and D, the third and fourth
     # ttyUSB the J71 cable makes, carry UART0 and UART1; headers J77 and J78 take a 3.3 V USB serial
     # cable, its TX to pin 1, RX to pin 2, GND to pin 4. Each is given with --far-tty route/console=DEV.
     # Last, the two consoles connected to each other.
     UartLoop("Host", HOST_PADS, 115200, rails=HOLD3),
+    UartFar("Host", f"a 1.8 V tty at the Host console's pads: its TX to {HOST_PADS[0]}, its RX to {HOST_PADS[1]}, "
+            "ground to ground, a J-Link's VCOM with VTref on U89 pin 1 (DVDD_1V8), or a 1.8 V serial cable",
+            115200, rails=HOLD3),
     UartPath("Host", "UART", "USB", "the J71 cable: its fourth tty is U73 channel D, the Host console", HOST_PADS, 115200,
              rails=HOLD3),
     UartPath("Host", "UART", "Header", "a 3.3 V USB serial cable on J78: TX to pin 1, RX to pin 2, GND to pin 4",
              HOST_PADS, 115200, rails=HOLD3),
     UartLoop("RCPU", RCPU_PADS, 9600, rails=HOLD3),
+    UartFar("RCPU", f"a 1.8 V tty at the RCPU console's pads: its TX to {RCPU_PADS[0]}, its RX to {RCPU_PADS[1]}, "
+            "ground to ground, a J-Link's VCOM with VTref on U89 pin 1 (DVDD_1V8), or a 1.8 V serial cable",
+            9600, rails=HOLD3),
     UartPath("RCPU", "UART", "USB", "the J71 cable: its third tty is U73 channel C, the RCPU console", RCPU_PADS, 9600,
              rails=HOLD3),
     UartPath("RCPU", "UART", "Header", "a 3.3 V USB serial cable on J77: TX to pin 1, RX to pin 2, GND to pin 4",
@@ -3159,7 +4499,34 @@ ATLANTIS_SLT = [
           pmic=Pmic("i2c4", "J67 and J68 are jumpered 1-2, the MCU on the PMIC bus", [
               ("MPM54304", 0x68, "12", mpm54304_status, True),
               ("TPS628681", 0x49, "05", tps62868_status, False),
-              ("TPS628682", 0x41, "05", tps62868_status, False)]),
+              ("TPS628682", 0x41, "05", tps62868_status, False),
+              ("TPS546E25 U22", 0x0d, "78", tps546_status, False),
+              ("TPS546E25 U2", 0x1d, "78", tps546_secondary, False)],
+              # The readings. The TPS546E25s measure: input (LINEAR11, 31.25 mV), output (ULINEAR16 at
+              # VOUT_MODE's -9), the current through their own low-side FET (LINEAR11; with no SoC the
+              # load is the caps') and their controller die (LINEAR11, 0.25 C); READ_IOUT, READ_VIN and
+              # READ_TEMPERATURE_1 are per phase, so U2 is read at its own address for its own. VOUT_COMMAND
+              # is the target from U22's VSEL strap, 7.32K for 0.8 V. The TPS62868s measure nothing; their
+              # VOUT registers are the targets, VID low through the VSET resistor picking register 1, the
+              # start-up voltage from 56.2K (0.80 V, 0x49) and 86.6K (2 x 0.90 V, 0x41), Table 8-1
+              telemetry=[
+                  Gauge("VCORE U22 input", 0x0d, "88", 2, linear11, "V", (11.4, 12.6), (11.4, 12.6)),
+                  Gauge("VCORE U22 target", 0x0d, "21", 2, tps546_vout, "V", (0.76, 0.84), (0.76, 0.84)),
+                  Gauge("VCORE U22 output", 0x0d, "8b", 2, tps546_vout, "V", (0.76, 0.84), (0, 0.1),
+                        soft={"off": "the output, with no load, can take a while to fall"}),
+                  Gauge("VCORE U22 current", 0x0d, "8c", 2, linear11, "A"),
+                  Gauge("VCORE U22 die", 0x0d, "8d", 2, linear11, "C", (0, 85), (0, 85)),
+                  Gauge("VCORE U2 input", 0x1d, "88", 2, linear11, "V", (11.4, 12.6), (11.4, 12.6)),
+                  Gauge("VCORE U2 output", 0x1d, "8b", 2, tps546_vout, "V"),
+                  Gauge("VCORE U2 current", 0x1d, "8c", 2, linear11, "A"),
+                  Gauge("VCORE U2 die", 0x1d, "8d", 2, linear11, "C", (0, 85), (0, 85)),
+                  Gauge("PCIE_0V8 U51 VOUT register 1", 0x49, "01", 1, tps62868_vout(1), "V", (0.795, 0.805),
+                        stages=("on",), soft={"on": "the datasheet does not say register 1 reads back the start-up voltage"}),
+                  Gauge("PCIE_0V8 U51 VOUT register 2", 0x49, "02", 1, tps62868_vout(1), "V", stages=("on",)),
+                  Gauge("PCIE_1V8 U52 VOUT register 1", 0x41, "01", 1, tps62868_vout(2), "V", (1.79, 1.81),
+                        stages=("on",), soft={"on": "the datasheet does not say register 1 reads back the start-up voltage"}),
+                  Gauge("PCIE_1V8 U52 VOUT register 2", 0x41, "02", 1, tps62868_vout(2), "V", stages=("on",)),
+              ]),
           # The handshakes the MCU drives, at the ground legs of their dividers: the links into the shifters
           # are unfitted (R868, R869, R872 NONE), so PWR1_GD and PWR2_GD go through R864/R866 and R865/R867,
           # 200 R a leg, and OTP_PWRRDY through R870/R871, 470 R (sheets 46, 47), the MCU's 3.3 V halved;
@@ -3169,6 +4536,24 @@ ATLANTIS_SLT = [
                    ("PWR2_GD at the SoC", "across R867 (PWR2_GD_1V8 to ground)", "about 1.65 V, not 3.3 V"),
                    ("OTP_PWRRDY at the SoC", "across R871 (OTP_PWRRDY to ground)", "about 1.65 V, not 3.3 V"),
                    ("PG_PH1", "PC7 (PG_PH1, clamped by DS2)", "at least 2.3 V, the MCU's input high level")]),
+    # The rails themselves, on a scope, where the regulators' outputs can be reached: the inductor's
+    # output side, or the MPM54304's VOUT pins (power.md of the schematic notes, sheets 41 to 45).
+    # Nominals are the dividers' (DVDD_3V3 is set to 3.32 V, DDR_VDD2L to 0.898 V); P5V, the first
+    # up and the last down, is the reference on channel 1
+    Scope("host rails", [("P5V", 5.0, "L54's output side (sheet 45)"),
+                         ("VCORE_0V8", 0.8, "L17's output side (sheet 41)"),
+                         ("DVDD_1V8", 1.8, "U53 pin 15 (VOUT1, sheet 43)"),
+                         ("DVDD_3V3", 3.32, "U53 pin 9 (VOUT2, sheet 43)"),
+                         ("AVDD_1V8", 1.8, "U53 pin 32 (VOUT3, sheet 43)"),
+                         ("AVDD_0V8", 0.8, "U53 pin 23 (VOUT4, sheet 43)"),
+                         ("DDR_VDD1", 1.8, "L23's output side (sheet 44)"),
+                         ("DDR_VDD2H", 1.05, "L24's output side (sheet 44)"),
+                         ("DDR_VDD2L", 0.9, "U27's output (sheet 44)"),
+                         ("DDR_VDDQ", 0.5, "U26's VDDQ output (sheet 44)"),
+                         ("PCIE_0V8", 0.8, "L45's output side (sheet 42)"),
+                         ("PCIE_1V8", 1.8, "L46's output side (sheet 42)")],
+          fault=Pin("PG0", "TJ_MAX_3V3"), trip="U61 pin 7 (TJ_MAX_1V8)",
+          order="P5V, VCORE_0V8, the MPM54304's four together, DDR_VDD1 then VDD2H, DDR_VDD2L, DDR_VDDQ, PCIE_0V8, PCIE_1V8"),
     # The card slot and the boot flash through the BMC's writers (docs/sd-slt.md, docs/nor-slt.md): jobs typed
     # in the shell, the test data made by the BMC itself with sd fill and nor fill. A job
     # takes the host power lockout itself, and the card writer brings the slot's three rails up for each job,
@@ -3185,6 +4570,9 @@ ATLANTIS_SLT = [
 # The Nucleo F767ZI: Arduino header pins that WallaBMC leaves alone. D7 and D8 are the Atlantis
 # variant's UART mux, so they are left out of the loop.
 NUCLEO = [
+    # First, as on the SLT; HSE is the ST-LINK's 8 MHz, from its own crystal, on MCO
+    Hse("of the ST-LINK (HSE, through its MCO)", 50),
+    Lse("X2", 100),
     Read(Pin("PC13", "user button B1"), 0, "high while pressed, pull-down on the board", hold="B1", held=1,
          looks="the blue USER button"),
     Sensor("die temperature", "the STM32's own sensor", 0, 80),
@@ -3193,13 +4581,18 @@ NUCLEO = [
     Drive(Pin("PE9", "D6"), "CN10 D6"),
     Loop(Pin("PF15", "D2"), Pin("PF14", "D4"), ("CN10 D2", "CN10 D4")),
     I2cBus("i2c1", "Arduino D14 SDA, D15 SCL", {}),
+    I2cFar("i2c1", "Arduino D14 SDA, D15 SCL", "i2c1_target", 0x50,
+           "an I2C master at 3.3 V on the Arduino header: SCL to D15, SDA to D14, GND to GND, 4.7K pull-ups to 3.3 V "
+           "unless the master has them, an FT232H with AD7 wired to SCL", speed=400000),
     UartLoop("Host", ("CN10 D1 (USART6 TX)", "CN10 D0 (USART6 RX)"), 115200),
+    UartFar("Host", "a 3.3 V USB serial cable: its RX to CN10 D1 (USART6 TX), its TX to CN10 D0 (USART6 RX), GND to GND",
+            115200),
     Reset("B2", "the black RESET button"),
 ]
 
 # The Nucleo F767ZI as Atlantis: the Nucleo's checks with the variant's UART mux
-NUCLEO_ATLANTIS = NUCLEO[:2] + [MuxLines("UART", [Pin("PF12", "D8"), Pin("PF13", "D7")], {"BMC": 0, "USB": 1, "Header": 2},
-                                         at=("Arduino D8", "Arduino D7"))] + NUCLEO[2:-1] + [
+NUCLEO_ATLANTIS = NUCLEO[:4] + [MuxLines("UART", [Pin("PF12", "D8"), Pin("PF13", "D7")], {"BMC": 0, "USB": 1, "Header": 2},
+                                         at=("Arduino D8", "Arduino D7"))] + NUCLEO[4:-1] + [
     UartLoop("RCPU", ("CN9 PD5 (USART2 TX)", "CN9 PD6 (USART2 RX)"), 115200),
     UartCross("Host", "RCPU", (("CN10 D1 (USART6 TX)", "CN9 PD6 (USART2 RX)"),
                                ("CN9 PD5 (USART2 TX)", "CN10 D0 (USART6 RX)")), 115200),
@@ -3216,7 +4609,7 @@ TARGETS = {"atlantis_slt_mcu": "atlantis_slt", "nucleo_f767zi/stm32f767xx/atlant
 
 
 # What a check group's result lines call the thing checked
-NOUN = {"read": "input", "sensor": "sensor", "mux": "mux", "switch": "switch", "drive": "GPIO", "loop": "GPIO", "external": "input",
+NOUN = {"read": "input", "sensor": "sensor", "clock": "crystal", "mux": "mux", "switch": "switch", "drive": "GPIO", "loop": "GPIO", "external": "input",
         "i2c": "I2C bus", "eeprom": "EEPROM", "jtag": "JTAG chain", "uart": "console",
         "power": "host", "reset": "reset", "sd": "SD slot", "nor": "boot flash"}
 # The power group's stages, as its lines say them
@@ -3425,9 +4818,10 @@ def prompt_ctrl_c():
 
 
 async def read_key(prompt):
-    """A key pressed at the prompt, echoed: "" for Enter, else the character. A line, as input()
-    gives it, when stdin is not a terminal. Ctrl-C and Ctrl-D raise as input() would. The key
-    is read on the event loop, not a thread, so nothing is left to wait for at exit."""
+    """A key pressed at the prompt, echoed: "" for Enter, "\x1b" for Esc, else the character, or
+    the whole sequence that a key such as an arrow sends, which starts with Esc too. A line, as
+    input() gives it, when stdin is not a terminal. Ctrl-C and Ctrl-D raise as input() would.
+    The key is read on the event loop, not a thread, so nothing is left to wait for at exit."""
     if not sys.stdin.isatty():
         return await asyncio.to_thread(input, prompt)
     # A key typed before the prompt is up is not its answer. Dropped before the prompt is printed:
@@ -3447,6 +4841,9 @@ async def read_key(prompt):
     try:
         await ready
         key = os.read(fd, 1).decode(errors="replace")
+        # The rest of an arrow's or other key's sequence follows at once; Esc alone has none
+        while key.startswith("\x1b") and select.select([fd], [], [], 0.05)[0]:
+            key += os.read(fd, 16).decode(errors="replace")
     finally:
         loop.remove_reader(fd)
         termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
@@ -3547,10 +4944,27 @@ async def main():
                         help="the BMC's serial console, /dev/ttyUSB2: the shell is driven there, with no network")
     parser.add_argument("--baud", type=int, default=115200, help="the console tty's rate (default 115200)")
     parser.add_argument("--far-tty", metavar="ROUTE/CONSOLE=DEV", action="append", default=[],
-                        help="a tty on this machine at the far end of a console's mux route, for the uart group's loops "
-                        "through it: USB/Host=/dev/ttyUSB7 is the USB bridge's channel for the Host console, "
-                        "Header/RCPU=/dev/ttyUSB8 a serial cable on the RCPU console's header; without it the "
-                        "operator answers for a terminal on the tty")
+                        help="a tty on this machine at the far end of a console's mux route, for the uart group: "
+                        "USB/Host=/dev/ttyUSB7 is the USB bridge's channel for the Host console, Header/RCPU=/dev/ttyUSB8 "
+                        "a serial cable on the RCPU console's header, each looped through; without it the operator "
+                        "answers for a terminal on the tty; BMC/Host=/dev/ttyACM0 a tty at the console's own far end, "
+                        "its pads, which the BMC sends to and receives from")
+    parser.add_argument("--ftdi", metavar="NAME=URL", action="append", default=[],
+                        help="a USB bridge channel on this machine, as the tables name it, U73A, U73B or U42A on the SLT, "
+                        "and its pyftdi URL, ftdi://ftdi:4232h:SERIAL/1 for channel A of the FT4232H with that serial "
+                        "number, /2 for B: the script drives its lines itself, in bitbang mode, where the prompts would "
+                        "ask for a one-liner, and reads TDO there for the jtag group")
+    parser.add_argument("--far-i2c", metavar="BUS=URL", action="append", default=[],
+                        help="an I2C master on this machine at the far end of a bus the BMC can answer on, the SoC link: "
+                        "i2c1=ftdi://ftdi:232h/1, an FTDI in pyftdi's I2C mode, AD0 SCL, AD1 and AD2 SDA, AD7 to SCL for "
+                        "clock stretching, at the bus's level, 1.8 V on the SLT; the script makes the BMC a target and "
+                        "writes and reads it from there")
+    parser.add_argument("--scope-channels", type=int, default=SCOPE_CHANNELS, metavar="N",
+                        help=f"the oscilloscope's channels, for the power group's rails check: the reference rail and N-1 "
+                        f"others a pass (default {SCOPE_CHANNELS})")
+    parser.add_argument("--hse-minutes", type=int, metavar="MINUTES",
+                        help="measure HSE in the clock group for this long, in place of about five minutes, where the "
+                        "MCU's timing is in doubt: 100 give about 1 ppm for each 6 ms of the uptime read's round trip")
     parser.add_argument("--board", choices=sorted(BOARDS), help="the board, when the BMC's board target does not say")
     parser.add_argument("--only", metavar="GROUPS", help="run these check groups alone, comma separated")
     parser.add_argument("--skip", metavar="GROUPS", help="leave these check groups out, comma separated")
@@ -3586,6 +5000,22 @@ async def main():
         if not dev or key.count("/") != 1:
             parser.error(f"--far-tty takes route/console=DEV, not {arg!r}")
         far_ttys[key] = dev
+    ftdis = {}
+    for arg in args.ftdi:
+        name, _, url = arg.partition("=")
+        if not name or not url.startswith("ftdi://"):
+            parser.error(f"--ftdi takes NAME=ftdi://..., not {arg!r}")
+        ftdis[name] = url
+    far_i2c = {}
+    for arg in args.far_i2c:
+        bus, _, url = arg.partition("=")
+        if not bus or not url.startswith("ftdi://"):
+            parser.error(f"--far-i2c takes BUS=ftdi://..., not {arg!r}")
+        far_i2c[bus] = url
+    if args.scope_channels < 2:
+        parser.error("--scope-channels takes 2 or more")
+    if args.hse_minutes is not None and args.hse_minutes < 1:
+        parser.error("--hse-minutes takes 1 or more")
     tests = [t.lower() for t in args.test]
     selected = lambda check: ((not only or KIND_OF[type(check)] in only) and KIND_OF[type(check)] not in skip
                               and (not tests or any(t in title(check).lower() for t in tests)))
@@ -3636,7 +5066,8 @@ async def main():
     interrupts = Interrupts(asyncio.current_task())
     loop.add_signal_handler(signal.SIGINT, interrupts)
     try:
-        rc = await run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts, overwrite)
+        rc = await run_checks(link, args, selected, report, counts, far_ttys, ftdis, far_i2c, campaign, interrupts,
+                              overwrite)
     except CheckError as e:
         print(f"{link.name}: {e}", file=sys.stderr)
         if isinstance(e, LinkLost):
@@ -3654,7 +5085,7 @@ async def main():
 async def choose(campaign, checks, args):
     """What this run does: the menu's answer, or the command line's with --all or --test, or the
     never-passed checks with --batch or no terminal. Returns the mode's word, the titles when
-    picked, and the checks chosen, none when nothing stands to run."""
+    picked, and the checks chosen, none when nothing stands to run or the menu was quit."""
     last = campaign.runs[-1] if campaign.runs else None
     default = next((k for k, (word, _, _) in MODES.items() if last and word == last["mode"]), "2")
     again = [check for check in checks if title(check) in (last or {}).get("picked", [])]  # last time's picks
@@ -3672,6 +5103,7 @@ async def choose(campaign, checks, args):
             print("  0  show where each check stands")
             for k, (_, what, _) in MODES.items():
                 print(f"  {k}  {what}")
+            print("  q  quit, running nothing (or Esc)")
             if again:
                 print(f"  Enter [run the same {len(again)} check{'s' if len(again) != 1 else ''} as last time]")
             else:
@@ -3680,6 +5112,8 @@ async def choose(campaign, checks, args):
             if key == "0":
                 print("\n".join(standing_lines(campaign, checks)))
                 continue
+            if key.strip().lower() in ("q", "\x1b"):
+                return None, None, []
             if key == "" and again:
                 return "picked", [title(check) for check in again], again
             key = key or default
@@ -3820,7 +5254,8 @@ async def host_off(sh, name, nucleo):
     return True
 
 
-async def run_checks(link, args, selected, report, counts, far_ttys, campaign, interrupts, overwrite=()):
+async def run_checks(link, args, selected, report, counts, far_ttys, ftdis, far_i2c, campaign, interrupts,
+                     overwrite=()):
     """Open the shell, name the board, run what the menu chooses, keeping each check's result as it
     ends; 0, 130 when stopped by Ctrl-C, or 2 when the board or the build is not one to test."""
     async with Shell(link) as sh:
@@ -3869,7 +5304,9 @@ async def run_checks(link, args, selected, report, counts, far_ttys, campaign, i
             lines.append(report_text(status, kind, what, detail))
             report(status, kind, what, detail)
 
-        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, overwrite)
+        tester = Tester(sh, collect, None if args.batch else ask_operator, far_ttys, ftdis, far_i2c,
+                        None if args.batch else read_line, args.scope_channels, overwrite,
+                        args.hse_minutes * 60 if args.hse_minutes else None)
         stopped = None  # what stopped the run short: a Ctrl-C, or the link lost
         try:
             await tester.start()
